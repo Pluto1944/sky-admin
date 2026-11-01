@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from collections import Counter, defaultdict, deque
 from typing import Any
 
@@ -30,6 +31,29 @@ def normalize_roster_name(value: Any, category: str) -> str:
     if category == "shell":
         name = _SHELL_SCORE_SUFFIX.sub("", name).strip()
     return name
+
+
+def normalize_member_match_name(value: Any) -> str:
+    """返回用于集结核对的稳定昵称键。
+
+    COC 昵称允许大小写、全角半角、空格、标点和 Emoji 混用；正式名单通常
+    只保存昵称文本，不能因为这些展示差异就把同一玩家判成缺席。这里仅做
+    确定性的字符标准化，不做拼写纠错或模糊相似度匹配，避免把不同玩家
+    自动合并。
+    """
+    text = unicodedata.normalize("NFKC", "" if value is None else str(value))
+    result: list[str] = []
+    for char in text.casefold():
+        codepoint = ord(char)
+        category = unicodedata.category(char)
+        # Emoji 组合中的变体选择符和零宽连接符没有可见名称语义。
+        if codepoint == 0x200D or 0xFE00 <= codepoint <= 0xFE0F:
+            continue
+        # 空白、标点和符号（包括常见 Emoji）只影响展示，不参与匹配。
+        if char.isspace() or category.startswith("P") or category.startswith("S"):
+            continue
+        result.append(char)
+    return "".join(result)
 
 
 def normalize_roster_heading(value: Any, label: str) -> str:
@@ -142,21 +166,23 @@ def compare_roster_members(
     current_members: list[dict],
     substitute_names: list[str] | None = None,
 ) -> dict:
-    """按精确昵称和出现次数比较正式名单、替补与当前成员。"""
+    """按标准化昵称和出现次数比较正式名单、替补与当前成员。"""
     by_name: dict[str, deque] = defaultdict(deque)
     for member in current_members:
         name = str(member.get("account_name") or member.get("name") or "").strip()
-        if name:
-            by_name[name].append(member)
+        match_name = normalize_member_match_name(name)
+        if match_name:
+            by_name[match_name].append(member)
 
     present = []
     missing = []
     consumed = Counter()
     for position, roster_name in enumerate(roster_names, start=1):
         name = str(roster_name or "").strip()
-        if by_name[name]:
-            member = by_name[name].popleft()
-            consumed[name] += 1
+        match_name = normalize_member_match_name(name)
+        if match_name and by_name[match_name]:
+            member = by_name[match_name].popleft()
+            consumed[match_name] += 1
             present.append(_member_view(member, "present", position, name))
         else:
             missing.append({
@@ -174,9 +200,10 @@ def compare_roster_members(
         name = str(substitute_name or "").strip()
         if not name:
             continue
-        if by_name[name]:
-            member = by_name[name].popleft()
-            consumed[name] += 1
+        match_name = normalize_member_match_name(name)
+        if match_name and by_name[match_name]:
+            member = by_name[match_name].popleft()
+            consumed[match_name] += 1
             substitute_present.append(
                 _member_view(member, "substitute_present", position, name)
             )
@@ -194,10 +221,11 @@ def compare_roster_members(
     seen_occurrences = Counter()
     for member in current_members:
         name = str(member.get("account_name") or member.get("name") or "").strip()
-        if not name:
+        match_name = normalize_member_match_name(name)
+        if not match_name:
             continue
-        seen_occurrences[name] += 1
-        if seen_occurrences[name] > consumed[name]:
+        seen_occurrences[match_name] += 1
+        if seen_occurrences[match_name] > consumed[match_name]:
             extras.append(_member_view(member, "extra", None, name))
 
     return {

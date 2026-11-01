@@ -6,6 +6,7 @@ from fastapi import HTTPException
 import api_server.routes as routes
 from modules.coc_sync.cwl_assembly import (
     compare_roster_members,
+    normalize_member_match_name,
     normalize_roster_name,
     parse_published_roster,
     published_sheet_name,
@@ -30,6 +31,27 @@ def test_sheet_name_and_shell_score_normalization():
     assert published_sheet_name("2026-10") == "26.10月联赛 报名结果"
     assert normalize_roster_name(" 玩家 A 123.5 ", "shell") == "玩家 A"
     assert normalize_roster_name(" 玩家 A 123.5 ", "combat") == "玩家 A 123.5"
+
+
+def test_member_match_name_normalizes_width_case_spacing_symbols_and_emoji():
+    assert normalize_member_match_name("Ｍｒ．Ａｌｖｉｎ❤") == "mralvin"
+    assert normalize_member_match_name("♠️♥️Polaris♦️♣️") == "polaris"
+    assert normalize_member_match_name("I'm fine thanks") == "imfinethanks"
+
+
+def test_compare_roster_members_matches_display_variants():
+    result = compare_roster_members(
+        ["Mr.Alvin", "Orange", "♠♥Polaris♦♣", "I'm fine thanks"],
+        [
+            {"account_name": "Mr Alvin", "player_tag": "#A"},
+            {"account_name": "orange", "player_tag": "#B"},
+            {"account_name": "♠️♥️Polaris♦️♣️", "player_tag": "#C"},
+            {"account_name": "Im fine thanks❤", "player_tag": "#D"},
+        ],
+    )
+    assert result["present_count"] == 4
+    assert result["missing_count"] == 0
+    assert result["extra_count"] == 0
 
 
 def test_parse_published_roster_uses_part4_member_rows():
@@ -142,6 +164,9 @@ def test_assembly_summary_and_detail_read_only_cache(db, monkeypatch):
     assert summary["summary"]["missing_count"] == 1
     assert summary["summary"]["substitute_present_count"] == 1
     assert summary["teams"][0]["present_count"] == 1
+    assert summary["teams"][0]["clan_tag"] == "#AAA"
+    assert summary["teams"][0]["leader_name"] == "首领完整昵称"
+    assert summary["teams"][0]["manager_names"] == "管A、管B"
 
     league = routes.cwl_live("2026-10", db)
     assert league["clans"][0]["leader_name"] == "首领完整昵称"
@@ -149,6 +174,9 @@ def test_assembly_summary_and_detail_read_only_cache(db, monkeypatch):
 
     detail = routes.cwl_assembly_detail("#aaa", db)
     assert detail["snapshot_revision"] == 1
+    assert detail["clan_tag"] == "#AAA"
+    assert detail["leader_name"] == "首领完整昵称"
+    assert detail["manager_names"] == "管A、管B"
     assert detail["missing_members"][0]["name"] == "乙"
     assert detail["present_members"][0]["town_hall_level"] == 18
     assert detail["substitute_present_members"][0]["name"] == "替补"

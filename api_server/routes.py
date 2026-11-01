@@ -901,6 +901,8 @@ def _cwl_assembly_item(team: dict, cache: dict | None) -> dict:
         "team_name": team.get("team_name") or team.get("team_alias") or team.get("clan_tag"),
         "clan_tag": team.get("clan_tag"),
         "category": team.get("category"),
+        "leader_name": payload.get("leader_name") or team.get("leader_name") or team.get("leader") or "",
+        "manager_names": payload.get("manager_names") or team.get("manager_names") or "",
         "status": status,
         "official_count": payload.get("official_count", 0),
         "current_count": payload.get("current_count", 0),

@@ -21,6 +21,11 @@
                 <text class="arrival-detail-title">{{ arrivalDetail.team_name || arrivalDetail.team_alias }}</text>
                 <text class="team-alias">{{ arrivalDetail.team_alias }}</text>
               </view>
+              <view class="arrival-team-meta arrival-detail-meta">
+                <view class="arrival-meta-line"><text class="arrival-meta-label">标签</text><text class="clan-tag-copy" @tap.stop="copyClanTag(arrivalDetail.clan_tag)">{{ arrivalDetail.clan_tag || '-' }}</text></view>
+                <view class="arrival-meta-line"><text class="arrival-meta-label">首领</text><text class="arrival-meta-value">{{ arrivalDetail.leader_name || '-' }}</text></view>
+                <view class="arrival-meta-line"><text class="arrival-meta-label">管理</text><text class="arrival-meta-value">{{ arrivalDetail.manager_names || '-' }}</text></view>
+              </view>
               <view class="summary-metrics">
                 <view class="summary-metric"><text class="metric-number">{{ arrivalDetail.official_count || 0 }}</text><text class="metric-label">正式名单</text></view>
                 <view class="summary-metric"><text class="metric-number success-number">{{ arrivalDetail.present_count || 0 }}</text><text class="metric-label">已到位</text></view>
@@ -64,6 +69,11 @@
                   <text class="team-alias">{{ team.team_alias }}</text>
                 </view>
                 <text class="arrival-arrow">›</text>
+              </view>
+              <view class="arrival-team-meta">
+                <view class="arrival-meta-line"><text class="arrival-meta-label">标签</text><text class="clan-tag-copy" @tap.stop="copyClanTag(team.clan_tag)">{{ team.clan_tag || '-' }}</text></view>
+                <view class="arrival-meta-line"><text class="arrival-meta-label">首领</text><text class="arrival-meta-value">{{ team.leader_name || '-' }}</text></view>
+                <view class="arrival-meta-line"><text class="arrival-meta-label">管理</text><text class="arrival-meta-value">{{ team.manager_names || '-' }}</text></view>
               </view>
               <view class="arrival-card-body">
                 <view class="arrival-count"><text class="arrival-count-number">{{ team.official_count || 0 }}</text><text>正式</text></view>
@@ -308,6 +318,14 @@ export default {
       this.arrivalDetail = null
       this.fetchArrivalData()
     },
+    copyClanTag(tag) {
+      if (!tag) return
+      uni.setClipboardData({
+        data: tag,
+        success: () => uni.showToast({ title: '部落标签已复制', icon: 'none' }),
+        fail: () => uni.showToast({ title: '复制失败，请稍后重试', icon: 'none' })
+      })
+    },
     startTimers() {
       this.stopTimers()
       this.nowMs = Date.now()
@@ -405,6 +423,7 @@ export default {
 .team-status-placeholder { margin: 0 18rpx 18rpx; padding: 22rpx 18rpx; border-radius: 9rpx; color: #8d95a8; background: #141428; font-size: 23rpx; text-align: center; }
 .status-footer { margin: 6rpx 0 20rpx; color: #66708a; font-size: 21rpx; text-align: center; }.bottom-space { height: 100rpx; }
 .arrival-team-card { cursor: pointer; }.arrival-arrow { margin-left: auto; color: #66708a; font-size: 38rpx; line-height: 1; }.arrival-card-body { padding: 20rpx 12rpx 14rpx; display: flex; }.arrival-count { flex: 1; display: flex; flex-direction: column; align-items: center; color: #747c91; font-size: 20rpx; }.arrival-count-number { margin-bottom: 4rpx; color: #f0f0f5; font-size: 29rpx; font-weight: 600; }.arrival-card-footer { padding: 0 18rpx 16rpx; display: flex; justify-content: space-between; color: #66708a; font-size: 20rpx; }
+.arrival-team-meta { padding: 12rpx 18rpx 0; color: #8d95a8; font-size: 20rpx; }.arrival-detail-meta { padding: 16rpx 0 0; }.arrival-meta-line { min-width: 0; display: flex; align-items: baseline; line-height: 1.55; }.arrival-meta-line + .arrival-meta-line { margin-top: 4rpx; }.arrival-meta-label { width: 62rpx; flex-shrink: 0; color: #66708a; }.arrival-meta-value { min-width: 0; flex: 1; color: #aab4c8; word-break: break-all; }.clan-tag-copy { min-width: 0; overflow: hidden; color: #74b9ff; text-decoration: underline; text-overflow: ellipsis; white-space: nowrap; }
 .detail-back { height: 58rpx; margin-bottom: 16rpx; display: flex; align-items: center; color: #74b9ff; font-size: 24rpx; }.detail-back-icon { margin-right: 8rpx; font-size: 40rpx; line-height: 1; }.arrival-detail-title { min-width: 0; overflow: hidden; color: #f0f0f5; font-size: 28rpx; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .member-list-card { overflow: hidden; border: 1rpx solid #2a2a4a; border-radius: 14rpx; background: #18182d; }.member-list-header, .arrival-member-row { min-height: 64rpx; padding: 10rpx 16rpx; display: flex; align-items: center; box-sizing: border-box; }.member-list-header { color: #747c91; background: #202037; font-size: 21rpx; }.arrival-member-row { border-top: 1rpx solid #292943; color: #d8dce8; font-size: 23rpx; }.arrival-name-col { min-width: 0; flex: 1; }.arrival-name-wrap { display: flex; align-items: center; }.arrival-role-col { width: 112rpx; color: #8d95a8; text-align: center; }.arrival-th-col { width: 82rpx; color: #aab4c8; text-align: right; }.arrival-dot { width: 10rpx; height: 10rpx; margin-right: 10rpx; flex-shrink: 0; border-radius: 50%; background: #66708a; }.arrival-member-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.arrival-status-label { margin-left: 10rpx; flex-shrink: 0; color: #fdcb6e; font-size: 18rpx; }.arrival-missing { color: #ff8a86; background: rgba(255,118,117,.06); }.arrival-missing .arrival-dot { background: #ff7675; }.arrival-extra { color: #65d6a7; background: rgba(0,184,148,.06); }.arrival-extra .arrival-dot { background: #00b894; }.arrival-substitute_present { color: #f5d783; background: rgba(253,203,110,.08); }.arrival-substitute_present .arrival-dot { background: #fdcb6e; }.arrival-substitute_missing { color: #a89b78; background: rgba(253,203,110,.04); }.arrival-substitute_missing .arrival-dot { border: 1rpx solid #c8a957; background: transparent; }.arrival-present .arrival-dot { background: #66708a; }.arrival-empty { padding: 70rpx 20rpx; color: #66708a; font-size: 24rpx; text-align: center; }
 </style>
