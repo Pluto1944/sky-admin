@@ -159,6 +159,7 @@ cwl_registration:
     - misael
     - AltriaPendragon
     - 葉丶
+    - CJ❤✨Holmelun
 
   # 已弃用（兼容历史）
   camp_sheet_name: 战营名单
@@ -245,7 +246,7 @@ cwl_registration:
     - name: 定级一队
       clan_tag: "#2CUYYVVV2"
       leader: 登悟
-      member_count: 30
+      member_count: 15
       league_level: "Unranked"
       manager: ""
       category: combat
