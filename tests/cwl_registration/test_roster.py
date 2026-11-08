@@ -141,6 +141,46 @@ def test_rerun_clears_stale_assignment_for_new_blacklist(
     assert after["#B"]["team_info"] is None
 
 
+def test_arrange_applies_graylist_only_to_registered_members(
+    player_service, reg_repo, monkeypatch
+):
+    _seed(player_service, reg_repo)
+    arranger = _arranger(player_service, reg_repo)
+    monkeypatch.setattr(
+        "modules.cwl_registration.roster.GRAY_LIST",
+        [
+            {
+                "account_name": "丙",
+                "target": {"category": "combat", "position": 1},
+            },
+            {
+                "account_name": "未报名",
+                "target": {"category": "combat", "position": 1},
+            },
+        ],
+    )
+
+    ordered, team_results, _movements, _stars = arranger.arrange(
+        "2026-08", teams=_teams(), combat_min_match_value=0
+    )
+
+    locations = {
+        member["account_name"]: team["clan_tag"]
+        for team in team_results
+        for member in team["members"]
+    }
+    assert locations["丙"] == "#TEST1"
+    assert "未报名" not in locations
+    assert "未报名" not in {item["account_name"] for item in ordered}
+
+    arranged = {item["account_name"]: item for item in ordered}
+    assert arranged["丙"]["league_type"] == LEAGUE_COMBAT
+
+    regs = {r["player_tag"]: r for r in reg_repo.get_registrations("2026-08")}
+    assert regs["#C"]["league_type"] == LEAGUE_COMBAT
+    assert regs["#C"]["team_info"].endswith("#TEST1")
+
+
 def test_load_previous_combat_includes_final_rank_order(
     player_service, reg_repo
 ):

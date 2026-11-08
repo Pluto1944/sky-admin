@@ -14,7 +14,7 @@ v3.1 数据流（基准升降级与稳定重排保护）：
    - 阶段4：插入战营新增（编号30），并兜底保护升级边界
    - 阶段5：插入普通营新增（实战区末尾），并兜底保护升级边界
    - 阶段6：追加壳子名单
-5. 【队伍填充】build_teams：贪心填充队伍 + 白名单处理
+5. 【队伍填充】build_teams：贪心填充队伍 + 灰名单 + 白名单处理
 6. 最终名单确定后，回写每条报名的 league_type / rank_order / team_info 到 registrations 表。
 7. 通过 ExcelIO 输出名单表（Part1 排序名单 + Part2 队伍明细 + Part3 离队 + Part4 排布）。
 """
@@ -26,6 +26,7 @@ from config import (
     ARRANGEMENT_OUTPUT_HEADERS,
     BLACK_LIST,
     EXCLUDED_CAMP_NAMES,
+    GRAY_LIST,
     LEAGUE_COMBAT,
     LEAGUE_SHELL,
     MANAGER_CANDIDATES,
@@ -454,10 +455,16 @@ class LeagueArranger:
             new_normal_insert_start=NEW_NORMAL_INSERT_START,
         )
 
-        # === 阶段 7~9：贪心填充队伍 + 白名单处理 + 管理员分配 ===
+        # === 阶段 7~9：贪心填充 + 灰/白名单处理 + 管理员分配 ===
         team_results = build_teams(
             final_list=final_list,
             teams=teams_cfg,
+            gray_list=[
+                item for item in GRAY_LIST
+                if item and (
+                    item.get("account_name") if isinstance(item, dict) else item[0]
+                ) not in substitute_names
+            ],
             white_list=[
                 item for item in WHITE_LIST
                 if item and item[0] not in substitute_names
@@ -494,9 +501,8 @@ class LeagueArranger:
                 name = member.get("account_name")
                 if not name:
                     continue
-                # 修正 league_type：老兵来自 league_results 表，按队伍 category 设置
-                if member.get("league_type") is None:
-                    member["league_type"] = tr["category"]
+                # 定向安排可能跨越实战/壳子边界，最终类型必须以实际队伍为准。
+                member["league_type"] = tr["category"]
                 # 优先按 player_tag 匹配，回退到 account_name
                 tag = member.get("player_tag")
                 label = movement_map.get(tag) if tag else None

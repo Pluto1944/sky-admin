@@ -321,8 +321,9 @@ flowchart TD
     end
 
     subgraph P3["队伍分配 阶段7-9<br/>team_builder.py"]
-        K["阶段7: fill_teams_from_final_list()"] --> L["阶段8: apply_whitelist()"]
-        L --> M["阶段9: _assign_managers()"]
+        K["阶段7: fill_teams_from_final_list()"] --> L["阶段8: apply_graylist()"]
+        L --> M["阶段8.5: apply_whitelist()"]
+        M --> Q["阶段9: _assign_managers()"]
     end
 
     subgraph P4["回写与输出"]
@@ -454,11 +455,34 @@ for team_index, team in enumerate(teams):
 
 由于实战和壳子共用同一个线性池，实战人数不足时，壳子成员会向前填充实战队伍；实战人数超过实战队伍总容量时，实战成员会继续进入壳子队伍。该行为保持现有规则不变。
 
-队伍填充后会再次校验升降级边界，防止容量切分、壳子补位或白名单级联造成升级成员跌破升级目标，或降级成员回到原队伍。
+队伍填充后会再次校验升降级边界，防止容量切分、壳子补位或灰/白名单级联造成升级成员跌破升级目标，或降级成员回到原队伍。
 
 总人数超过配置容量时，最后一支配置队伍继续按旧规则吸收超员，并在 stderr 输出容量告警；边界保护无法同时满足时另行输出冲突告警。
 
-### 阶段 8：白名单（`apply_whitelist`）
+### 阶段 8：灰名单（`apply_graylist`）
+
+灰名单使用 `account_name` 和队伍位置选择器。选择器先按 `category`，再按可选的
+`league_level` 过滤当月 `teams`，最后用从 1 开始的 `position` 选中目标；`last`
+表示最后一支匹配队伍。部落 Tag 每月变化时无需修改灰名单：
+
+```yaml
+- account_name: 溯光
+  target: {category: combat, league_level: "Champion League III", position: 2}
+- account_name: 蛮人留着扬家江边鸟
+  target: {category: combat, position: last}
+- account_name: Smile
+  target: {category: shell, position: 1}
+```
+
+灰名单只处理已经进入当月报名快照、且经过黑名单等前置过滤后仍在最终名单中的成员：
+
+1. 已报名成员被移动到指定队伍开头，超员按现有规则连锁后移；
+2. 未报名成员直接跳过，不创建占位账号，也不写入最终名单；
+3. 灰名单目标优先于普通排序和升降级边界；同一成员同时命中灰、白名单时，以白名单为准。
+4. 当月已报名成员的选择器无匹配、位置越界、目标队伍缺少 Tag 或同一账号重复配置时，
+   编排直接失败，禁止部分生效；未报名成员不解析目标。
+
+### 阶段 8.5：白名单（`apply_whitelist`）
 
 对白名单每一项 `(account_name, clan_tag)`：
 1. 找到 `clan_tag` 对应的队伍
@@ -468,7 +492,7 @@ for team_index, team in enumerate(teams):
 
 白名单是最高优先级。白名单插入完成后仍会尝试维持升降级边界：普通成员优先被挤压和顺延；如果白名单目标与升降级边界无法同时满足，以白名单目标为准并打印告警日志。展示字段保持不变，仍按现有规则标记 `↑升级` / `↓降级`、`新` 等，不新增内部补位标签。
 
-### 阶段 8.5：额外替补（`attach_substitutes`）
+### 阶段 8.6：额外替补（`attach_substitutes`）
 
 `substitutes` 每项指定 `(account_name, clan_tag)`。替补会在正式队伍完成后
 附加到目标队伍的 `substitutes` 列表，不进入 `members`，因此：
@@ -498,11 +522,15 @@ NEW_COMBAT_INSERT_START = 30     # 战营新增插入位置
 NEW_NORMAL_INSERT_START = 45     # 已废弃（改为追加到实战末尾）
 ```
 
-### 黑白名单
+### 黑白灰名单
 
 ```python
 BLACK_LIST = {"账号昵称"}                         # 阶段0按 account_name 精确过滤，区分大小写
-WHITE_LIST = [("账号昵称", "#目标部落TAG")]        # 阶段8强制插入
+GRAY_LIST = [{                                      # 阶段8仅定向安排已报名成员
+    "account_name": "账号昵称",
+    "target": {"category": "combat", "position": "last"},
+}]
+WHITE_LIST = [("账号昵称", "#目标部落TAG")]        # 阶段8.5强制插入
 EXCLUDED_CAMP_NAMES = {"战营账号昵称", ...}        # 导入与排序双阶段过滤
 SUBSTITUTES = [{"account_name": "替补昵称", "clan_tag": "#目标部落TAG"}]
 ```
@@ -576,6 +604,7 @@ registrations.team_name 回写格式：`"{team_index} {team_alias} {coc_name} {c
 | 本月队少 | final_list 超出实战容量，溢出的人进入壳子队伍 |
 | 冷启动（无上月数据） | 名单1 为空，全部由名单2/3 的新人构成 |
 | 无星数数据 | 跳过升降级，名单1 直接展开 |
+| 灰名单成员未报名 | 跳过，不创建占位、不改变队伍人数 |
 | 白名单超员 | 连锁后移，直到最后一支壳子队伍 |
 | 编号插入点超出长度 | 追加到末尾 |
 
@@ -588,7 +617,7 @@ registrations.team_name 回写格式：`"{team_index} {team_alias} {coc_name} {c
 | `sorter.py` | 综合分计算 + 初次排序分组 | 纯函数 |
 | `rank_score.py` | 综合分公式 | 纯函数 |
 | `baseline_rebuilder.py` | 阶段 0-6：基准重建+升降级+增删 | 纯函数 |
-| `team_builder.py` | 阶段 7-9：贪心填充+白名单+管理员 | 纯函数 |
+| `team_builder.py` | 阶段 7-9：贪心填充+灰/白名单+管理员 | 纯函数 |
 | `roster.py` | 编排主控 + Part4 输出 + 公示发布 | 编排器 |
 | `config/settings.yaml` | 所有配置项 | 配置 |
 
@@ -610,6 +639,7 @@ registrations.team_name 回写格式：`"{team_index} {team_alias} {coc_name} {c
 | 普通营新增插入 | 追加到实战区末尾 | 新人放后面 |
 | 队伍数变化 | 不特殊处理 | 贪心填充自然消化 |
 | 黑名单 | 前置过滤 | 最早排除 |
+| 灰名单 | 填队后处理 | 只移动已报名成员，不创建占位 |
 | 白名单 | 填队后处理 | 强制插入，溢出连锁 |
 | 额外替补 | 正式分队后附加 | 不占容量，不顺延正式成员 |
 
@@ -635,7 +665,7 @@ v2.x 的排序流程是：`sort_accounts()` 完全重排 → `fill_teams()` 贪�
 - **稳定性**：老兵除非升降级或未报名，否则位置不变
 - **分层插入**：战营新人从第3队（编号30）插入，普通营新人追加到实战末尾
 - **明确语义**：7 个临时名单（名单1~7）清晰定义了"缺失"和"新增"
-- **黑/白名单**：前置过滤 + 后置强制插入，两步处理
+- **黑/灰/白名单**：前置过滤 + 已报名定向安排 + 后置强制插入
 
 ### 新旧流程对照
 
@@ -645,8 +675,9 @@ v2.x 的排序流程是：`sort_accounts()` 完全重排 → `fill_teams()` 贪�
 | 填队 | `fill_teams` 完全重排 | 贪心填充线性名单 |
 | 升降级 | `apply_promotion_relegation` 局部微调（历史） | 阶段2 在上月分组上配对交换 |
 | 黑名单 | 无 | 阶段0 前置过滤 |
-| 白名单 | 无 | 阶段8 填队后强制插入 |
-| 额外替补 | 无 | 阶段8.5 附加到目标队伍右侧 |
+| 灰名单 | 无 | 阶段8 仅定向安排已报名成员 |
+| 白名单 | 无 | 阶段8.5 填队后强制插入 |
+| 额外替补 | 无 | 阶段8.6 附加到目标队伍右侧 |
 | 新人安排 | 按综合分填空位 | 战营从编号30插入，普通营追加到实战末尾 |
 
 ---

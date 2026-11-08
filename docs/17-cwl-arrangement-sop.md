@@ -29,6 +29,8 @@
 - `category` 仅使用 `combat` 或 `shell`；
 - `excluded_camp_names`：战营成员排除名单；
 - `black_list`：本月不参加联赛的账号；
+- `gray_list`：按 `category`、可选 `league_level` 和从 1 开始的 `position`
+  定向安排已报名账号；`last` 表示最后一支匹配队伍，未报名时跳过；
 - `white_list`：确需强制安排的账号，确认后再填写。
 - `substitutes`：按 `account_name` + 目标 `clan_tag` 指定额外替补；替补不占
   `member_count`，不参与排序和升降级。
@@ -102,6 +104,9 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 - 关键账号没有重复 Tag 或错误部落归属。
 
 特别检查：黑名单账号不应出现在最终名单；`excluded_camp_names` 不应进入战营名单。
+灰名单应只移动当月已报名成员，未报名灰名单成员不得生成占位；同一成员同时命中灰、白名单时应以白名单目标为准。
+每月更新 `teams` 后必须先验证当月已报名灰名单成员的位置选择器均能唯一落到预期队伍；
+这些选择器无匹配或越界时编排应直接失败，未报名成员直接跳过。
 如有替补，还要确认正式成员人数未改变，Part4 第 6 列显示正确的替补及目标队伍，
 并且没有因替补导致后续队伍成员顺延。
 

@@ -340,8 +340,33 @@ cwl_registration:
     - 苏瞬卿
     - "虚伪、"
 
-  # 黑白名单
+  # 黑白灰名单
   black_list: []
+  # 灰名单仅定向安排已进入当月报名快照的账号；未报名时不创建占位。
+  # position 在 category + 可选 league_level 筛选结果中从 1 开始，last 表示最后一支。
+  gray_list:
+    - account_name: 烬灭祸祖
+      target: {category: combat, league_level: "Master League I", position: 1}
+    - account_name: 帝弓司命
+      target: {category: combat, league_level: "Master League I", position: 1}
+    - account_name: lord
+      target: {category: combat, league_level: "Master League I", position: 1}
+    - account_name: 蛮人留着扬家江边鸟
+      target: {category: combat, position: last}
+    - account_name: "✨可圈可点✨"
+      target: {category: combat, league_level: "Master League I", position: 1}
+    - account_name: 可歌可泣
+      target: {category: combat, league_level: "Master League I", position: 1}
+    - account_name: 溯光
+      target: {category: combat, league_level: "Champion League III", position: 2}
+    - account_name: 小小龙
+      target: {category: combat, league_level: "Champion League III", position: 2}
+    - account_name: "水瓶座♥升"
+      target: {category: combat, league_level: "Champion League III", position: 2}
+    - account_name: 孤芳时自赏
+      target: {category: combat, league_level: "Champion League III", position: 1}
+    - account_name: Smile
+      target: {category: shell, position: 1}
   white_list:
     - [belial95, "#CYYL"]
     - ["10°C✨Godwin", "#2GGGGGGG"]

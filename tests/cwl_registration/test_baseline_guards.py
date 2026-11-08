@@ -1,6 +1,8 @@
 """升降级边界保护与稳定重排测试。"""
 from __future__ import annotations
 
+import pytest
+
 from modules.cwl_registration.baseline_rebuilder import (
     _apply_promotion_relegation_on_slots,
     build_final_list,
@@ -320,3 +322,124 @@ def test_whitelist_target_wins_over_promotion_metadata(capsys):
     }
     assert locations["X"] == 1
     assert "白名单调整与升降级保护冲突" in capsys.readouterr().err
+
+
+def test_graylist_moves_registered_member_and_skips_missing_member():
+    teams = _combat_teams(2, 2)
+    final_list = [_member("G"), _member("A"), _member("B"), _member("C")]
+
+    results = build_teams(
+        final_list,
+        teams,
+        gray_list=[
+            {
+                "account_name": "G",
+                "target": {"category": "combat", "position": 2},
+            },
+            {
+                "account_name": "未报名",
+                "target": {"category": "combat", "position": 1},
+            },
+        ],
+    )
+
+    locations = {
+        member["account_name"]: team_index
+        for team_index, team in enumerate(results)
+        for member in team["members"]
+    }
+    assert locations["G"] == 1
+    assert "未报名" not in locations
+    assert set(locations) == {"G", "A", "B", "C"}
+
+
+def test_graylist_position_is_relative_to_category_and_league_level():
+    teams = _combat_teams(1, 1, 1)
+    teams[0]["league_level"] = "Champion League III"
+    teams[1]["league_level"] = "Master League I"
+    teams[2]["league_level"] = "Champion League III"
+    final_list = [_member("G"), _member("A"), _member("B")]
+
+    results = build_teams(
+        final_list,
+        teams,
+        gray_list=[{
+            "account_name": "G",
+            "target": {
+                "category": "combat",
+                "league_level": "Champion League III",
+                "position": 2,
+            },
+        }],
+    )
+
+    locations = {
+        member["account_name"]: team_index
+        for team_index, team in enumerate(results)
+        for member in team["members"]
+    }
+    assert locations["G"] == 2
+
+
+def test_graylist_last_position_stays_within_selected_category():
+    teams = _combat_teams(1, 1)
+    teams.append({
+        "name": "S0",
+        "category": "shell",
+        "member_count": 1,
+        "reserved_slots": 0,
+        "clan_tag": "#S0",
+    })
+    final_list = [_member("G"), _member("A"), _member("B")]
+
+    results = build_teams(
+        final_list,
+        teams,
+        gray_list=[{
+            "account_name": "G",
+            "target": {"category": "combat", "position": "last"},
+        }],
+    )
+
+    locations = {
+        member["account_name"]: team_index
+        for team_index, team in enumerate(results)
+        for member in team["members"]
+    }
+    assert locations["G"] == 1
+
+
+def test_graylist_invalid_position_fails_arrangement():
+    teams = _combat_teams(1, 1)
+
+    with pytest.raises(ValueError, match="灰名单目标位置越界"):
+        build_teams(
+            [_member("G"), _member("A")],
+            teams,
+            gray_list=[{
+                "account_name": "G",
+                "target": {"category": "combat", "position": 3},
+            }],
+        )
+
+
+def test_whitelist_target_overrides_graylist_target():
+    teams = _combat_teams(1, 1)
+    final_list = [_member("X"), _member("A")]
+
+    results = build_teams(
+        final_list,
+        teams,
+        gray_list=[{
+            "account_name": "X",
+            "target": {"category": "combat", "position": 1},
+        }],
+        white_list=[("X", "#T1")],
+    )
+
+    locations = {
+        member["account_name"]: team_index
+        for team_index, team in enumerate(results)
+        for member in team["members"]
+    }
+    assert locations["X"] == 1

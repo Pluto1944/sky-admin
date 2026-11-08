@@ -2,11 +2,14 @@
 
 实现设计文档 v3.1 的阶段 7~8：
   阶段 7：贪心填充队伍（先实战后壳子）
-  阶段 8：白名单处理（最高优先级强制插入，超员连锁后移，冲突告警）
+  阶段 8：灰名单处理（仅定向安排已报名成员）
+  阶段 8.5：白名单处理（最高优先级强制插入，超员连锁后移，冲突告警）
 
 输入：
   - final_list: baseline_rebuilder.build_final_list() 的输出线性名单
   - teams: TEAMS 配置
+  - gray_list: 按队伍类别、联赛等级和位置选择目标的灰名单，仅对
+    final_list 中已有成员生效
   - white_list: [(account_name, clan_tag)] 白名单
   - substitutes: 不占正式容量的额外替补（由编排器在正式分队后附加）
 
@@ -116,14 +119,21 @@ def _rebalance_team_guards(
     for tr in team_results:
         flattened.extend(tr["members"])
 
-    # White-list placement is the highest-priority business rule.  Keep the
-    # requested full team index while translating promotion/relegation targets.
+    # Fixed list placements outrank promotion/relegation targets.  White-list
+    # placement wins if an account is present in both lists.
     fixed_targets: dict[str, int] = {}
+    fixed_target_kinds: dict[str, str] = {}
     for member in flattened:
         name = member.get("account_name")
-        target = member.get("_whitelist_target_team_index")
+        white_target = member.get("_whitelist_target_team_index")
+        gray_target = member.get("_graylist_target_team_index")
+        target = white_target if white_target is not None else gray_target
         if name and target is not None:
             fixed_targets[name] = target
+            fixed_target_kinds[name] = (
+                "whitelist_target"
+                if white_target is not None else "graylist_target"
+            )
 
     translated: list[dict] = []
     for member in flattened:
@@ -199,7 +209,7 @@ def _rebalance_team_guards(
             if fixed_target is not None and team_index != fixed_target:
                 warnings.append({
                     "account_name": name,
-                    "kind": "whitelist_target",
+                    "kind": fixed_target_kinds.get(name, "fixed_target"),
                     "target_team_index": fixed_target,
                     "actual_team_index": team_index,
                 })
@@ -207,35 +217,28 @@ def _rebalance_team_guards(
 
 
 # ---------------------------------------------------------------------------
-# 阶段 8：白名单处理
+# 阶段 8：灰名单和白名单处理
 # ---------------------------------------------------------------------------
 
-def apply_whitelist(
+def _apply_fixed_list(
     team_results: list[dict],
-    white_list: list[tuple[str, str]],
+    fixed_list: list[tuple[str, str]],
     teams: list[dict],
+    *,
+    list_label: str,
+    target_field: str,
+    insert_missing: bool,
 ) -> list[dict]:
-    """处理白名单：强制插入到指定队伍开头，超员连锁后移。
+    """把名单内成员定向安排到指定队伍，并连锁处理超员。
 
-    白名单是最高优先级。插入完成后由 ``build_teams`` 复用升降级
-    边界保护；如果目标容量不足以同时满足白名单和升降级约束，保留
-    白名单目标并打印告警。
-
-    对白名单中每一项 (account_name, clan_tag)：
+    对名单中每一项 (account_name, clan_tag)：
       1. 找到 clan_tag 对应的队伍
       2. 如果 account_name 已在队伍中 → 移到该队伍开头
-      3. 如果 account_name 不在最终名单中 → 强制插入到该队伍开头
+      3. 如果 account_name 不在最终名单中 → 按 insert_missing 决定插入或跳过
       4. 该队伍其他成员后移
       5. 队伍超员 → 末尾溢出到下一支队伍开头，连锁后移
-
-    参数:
-        team_results: fill_teams_from_final_list() 的输出
-        white_list: [(account_name, clan_tag)]
-        teams: TEAMS 配置（用于查找 clan_tag 对应队伍）
-
-    返回调整后的 team_results。
     """
-    if not white_list:
+    if not fixed_list:
         return team_results
 
     # 构建 clan_tag → team_index 映射
@@ -253,11 +256,11 @@ def apply_whitelist(
             if name:
                 name_to_team_idx[name] = idx
 
-    for account_name, clan_tag in white_list:
+    for account_name, clan_tag in fixed_list:
         target_idx = clan_tag_to_idx.get(clan_tag)
         if target_idx is None:
             print(
-                f"[WARNING] 白名单目标部落未在队伍配置中："
+                f"[WARNING] {list_label}目标部落未在队伍配置中："
                 f"account={account_name}, clan_tag={clan_tag}",
                 file=sys.stderr,
             )
@@ -274,7 +277,7 @@ def apply_whitelist(
                     member = m
                     break
             if member:
-                member["_whitelist_target_team_index"] = target_idx
+                member[target_field] = target_idx
                 target_team["members"].remove(member)
                 target_team["members"].insert(0, member)
             continue
@@ -290,19 +293,22 @@ def apply_whitelist(
             if member:
                 source_team["members"].remove(member)
                 source_team["filled_count"] = len(source_team["members"])
-        else:
+        elif insert_missing:
             # 不在名单中 → 创建新成员
             member = {
                 "account_name": account_name,
                 "player_tag": None,
                 "player_name": None,
-                "movement": "白名单",
+                "movement": list_label,
                 "league_type": target_team["category"],
             }
+        else:
+            # 灰名单只处理本月已报名、并经过黑名单等前置过滤的成员。
+            continue
 
         # 插入到目标队伍开头
         member["cur_team"] = f"{target_idx} {target_team['team_name']}"
-        member["_whitelist_target_team_index"] = target_idx
+        member[target_field] = target_idx
         target_team["members"].insert(0, member)
         target_team["filled_count"] = len(target_team["members"])
         name_to_team_idx[account_name] = target_idx
@@ -311,6 +317,144 @@ def apply_whitelist(
         _cascade_overflow(team_results, teams, target_idx, name_to_team_idx)
 
     return team_results
+
+
+def _resolve_graylist(
+    gray_list: list[dict | tuple[str, str] | list[str]],
+    teams: list[dict],
+) -> list[tuple[str, str]]:
+    """把灰名单的位置选择器解析为当月实际部落 Tag。
+
+    ``position`` 从 1 开始，并在 ``category`` 与可选 ``league_level``
+    过滤后的队伍中计数；``last`` 表示最后一支匹配队伍。旧的
+    ``(account_name, clan_tag)`` 形式仅保留为调用兼容，不再用于正式配置。
+    所有条目会在移动成员前一次性校验，避免部分生效。
+    """
+    resolved: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+
+    for spec in gray_list:
+        if isinstance(spec, (list, tuple)):
+            if len(spec) != 2:
+                raise ValueError(f"灰名单旧格式必须包含昵称和部落 Tag：{spec!r}")
+            account_name = str(spec[0] or "").strip()
+            clan_tag = str(spec[1] or "").strip()
+        elif isinstance(spec, dict):
+            account_name = str(spec.get("account_name") or "").strip()
+            target = spec.get("target")
+            if not isinstance(target, dict):
+                raise ValueError(f"灰名单目标必须是位置选择器：account={account_name or spec!r}")
+
+            category = str(target.get("category") or "").strip()
+            league_level = str(target.get("league_level") or "").strip()
+            position = target.get("position")
+            if not category:
+                raise ValueError(f"灰名单目标缺少 category：account={account_name or spec!r}")
+
+            candidates = [
+                (team_index, team)
+                for team_index, team in enumerate(teams)
+                if str(team.get("category") or "").strip() == category
+                and (
+                    not league_level
+                    or str(team.get("league_level") or "").strip() == league_level
+                )
+            ]
+            selector = f"category={category}"
+            if league_level:
+                selector += f", league_level={league_level}"
+            if not candidates:
+                raise ValueError(
+                    f"灰名单目标没有匹配队伍：account={account_name or spec!r}, {selector}"
+                )
+
+            if position == "last":
+                target_index, target_team = candidates[-1]
+            elif isinstance(position, int) and not isinstance(position, bool) and position >= 1:
+                if position > len(candidates):
+                    raise ValueError(
+                        f"灰名单目标位置越界：account={account_name or spec!r}, "
+                        f"{selector}, position={position}, matches={len(candidates)}"
+                    )
+                target_index, target_team = candidates[position - 1]
+            else:
+                raise ValueError(
+                    f"灰名单 position 必须是从1开始的整数或 last："
+                    f"account={account_name or spec!r}, position={position!r}"
+                )
+
+            clan_tag = str(target_team.get("clan_tag") or "").strip()
+            if not clan_tag:
+                raise ValueError(
+                    f"灰名单目标队伍缺少 clan_tag：account={account_name}, "
+                    f"team_index={target_index}"
+                )
+        else:
+            raise ValueError(f"灰名单配置格式无效：{spec!r}")
+
+        if not account_name or not clan_tag:
+            raise ValueError(f"灰名单配置缺少昵称或目标：{spec!r}")
+        if account_name in seen_names:
+            raise ValueError(f"灰名单账号重复：{account_name}")
+        seen_names.add(account_name)
+        resolved.append((account_name, clan_tag))
+
+    return resolved
+
+
+def _graylist_account_name(spec: object) -> str:
+    """读取灰名单条目的昵称，并拒绝无法安全判断是否报名的格式。"""
+    if isinstance(spec, dict):
+        account_name = str(spec.get("account_name") or "").strip()
+    elif isinstance(spec, (list, tuple)) and len(spec) == 2:
+        account_name = str(spec[0] or "").strip()
+    else:
+        raise ValueError(f"灰名单配置格式无效：{spec!r}")
+    if not account_name:
+        raise ValueError(f"灰名单配置缺少昵称：{spec!r}")
+    return account_name
+
+
+def apply_graylist(
+    team_results: list[dict],
+    gray_list: list[dict | tuple[str, str] | list[str]],
+    teams: list[dict],
+) -> list[dict]:
+    """按当月队伍位置定向安排已报名成员；缺席成员不会被创建。"""
+    registered_names = {
+        str(member.get("account_name") or "").strip()
+        for team in team_results
+        for member in team.get("members", [])
+        if str(member.get("account_name") or "").strip()
+    }
+    active_gray_list = [
+        spec for spec in gray_list
+        if _graylist_account_name(spec) in registered_names
+    ]
+    return _apply_fixed_list(
+        team_results,
+        _resolve_graylist(active_gray_list, teams),
+        teams,
+        list_label="灰名单",
+        target_field="_graylist_target_team_index",
+        insert_missing=False,
+    )
+
+
+def apply_whitelist(
+    team_results: list[dict],
+    white_list: list[tuple[str, str]],
+    teams: list[dict],
+) -> list[dict]:
+    """强制安排白名单成员；未报名成员也会创建并插入目标队伍。"""
+    return _apply_fixed_list(
+        team_results,
+        white_list,
+        teams,
+        list_label="白名单",
+        target_field="_whitelist_target_team_index",
+        insert_missing=True,
+    )
 
 
 def attach_substitutes(
@@ -474,8 +618,9 @@ def build_teams(
     teams: list[dict],
     white_list: list[tuple[str, str]] | None = None,
     manager_candidates: list[str] | None = None,
+    gray_list: list[dict | tuple[str, str] | list[str]] | None = None,
 ) -> list[dict]:
-    """执行阶段 7~9：贪心填充队伍 + 白名单处理 + 管理员分配。
+    """执行阶段 7~9：贪心填充 + 灰/白名单处理 + 管理员分配。
 
     返回 team_results 列表。
     """
@@ -486,7 +631,22 @@ def build_teams(
     # 队伍容量校验，确保壳子补位和最终切队没有让升降级成员越过边界。
     guard_warnings = _rebalance_team_guards(team_results, teams)
 
-    # 阶段 8：白名单处理
+    # 阶段 8：灰名单只移动已报名成员，不创建缺席账号。灰名单目标
+    # 优先于普通排序和升降级边界，但低于随后执行的白名单。
+    if gray_list:
+        team_results = apply_graylist(team_results, gray_list, teams)
+        graylist_guard_warnings = _rebalance_team_guards(team_results, teams)
+        for warning in graylist_guard_warnings:
+            print(
+                "[WARNING] 灰名单调整与升降级保护冲突："
+                f"{warning.get('account_name')} "
+                f"target_team={warning.get('target_team_index')} "
+                f"actual_team={warning.get('actual_team_index')} "
+                f"kind={warning.get('kind')}",
+                file=sys.stderr,
+            )
+
+    # 阶段 8.5：白名单处理
     if white_list:
         team_results = apply_whitelist(team_results, white_list, teams)
         # 白名单是强制操作，但仍须优先尝试维持升降级边界；无法同时
