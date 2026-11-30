@@ -462,12 +462,15 @@ for team_index, team in enumerate(teams):
 ### 阶段 8：灰名单（`apply_graylist`）
 
 灰名单使用 `account_name` 和队伍位置选择器。选择器先按 `category`，再按可选的
-`league_level` 过滤当月 `teams`，最后用从 1 开始的 `position` 选中目标；`last`
-表示最后一支匹配队伍。部落 Tag 每月变化时无需修改灰名单：
+`league_family` 或 `league_level` 过滤当月 `teams`，最后用从 1 开始的 `position`
+选中目标；`last` 表示最后一支匹配队伍。`league_family: Champion` 会同时匹配
+`Champion League I/II/III`，`league_family: Master` 会匹配大师一、二、三以及
+`Unranked` 定级实战队；`league_level` 保留给必须精确匹配某一级别的场景，两者
+不能同时配置。部落 Tag 和具体小段位每月变化时无需修改按大类配置的灰名单：
 
 ```yaml
 - account_name: 溯光
-  target: {category: combat, league_level: "Champion League III", position: 2}
+  target: {category: combat, league_family: Champion, position: 2}
 - account_name: 蛮人留着扬家江边鸟
   target: {category: combat, position: last}
 - account_name: Smile

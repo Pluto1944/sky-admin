@@ -8,7 +8,7 @@
 输入：
   - final_list: baseline_rebuilder.build_final_list() 的输出线性名单
   - teams: TEAMS 配置
-  - gray_list: 按队伍类别、联赛等级和位置选择目标的灰名单，仅对
+  - gray_list: 按队伍类别、联赛段位大类/精确等级和位置选择目标的灰名单，仅对
     final_list 中已有成员生效
   - white_list: [(account_name, clan_tag)] 白名单
   - substitutes: 不占正式容量的额外替补（由编排器在正式分队后附加）
@@ -325,8 +325,11 @@ def _resolve_graylist(
 ) -> list[tuple[str, str]]:
     """把灰名单的位置选择器解析为当月实际部落 Tag。
 
-    ``position`` 从 1 开始，并在 ``category`` 与可选 ``league_level``
-    过滤后的队伍中计数；``last`` 表示最后一支匹配队伍。旧的
+    ``position`` 从 1 开始，并在 ``category`` 与可选 ``league_family``
+    或 ``league_level`` 过滤后的队伍中计数；``league_family=Champion``
+    可同时匹配冠军一、二、三，``league_family=Master`` 还包含尚未定级的
+    实战队，``league_level`` 用于精确等级匹配，两者不能同时配置。``last``
+    表示最后一支匹配队伍。旧的
     ``(account_name, clan_tag)`` 形式仅保留为调用兼容，不再用于正式配置。
     所有条目会在移动成员前一次性校验，避免部分生效。
     """
@@ -346,22 +349,47 @@ def _resolve_graylist(
                 raise ValueError(f"灰名单目标必须是位置选择器：account={account_name or spec!r}")
 
             category = str(target.get("category") or "").strip()
+            league_family = str(target.get("league_family") or "").strip()
             league_level = str(target.get("league_level") or "").strip()
             position = target.get("position")
             if not category:
                 raise ValueError(f"灰名单目标缺少 category：account={account_name or spec!r}")
+            if league_family and league_level:
+                raise ValueError(
+                    "灰名单目标不能同时配置 league_family 和 league_level："
+                    f"account={account_name or spec!r}"
+                )
+
+            normalized_family = league_family.casefold()
+
+            def matches_league(team: dict) -> bool:
+                current_level = " ".join(
+                    str(team.get("league_level") or "").split()
+                )
+                if league_level:
+                    return current_level == league_level
+                if league_family:
+                    normalized_level = current_level.casefold()
+                    return (
+                        normalized_level == normalized_family
+                        or normalized_level.startswith(f"{normalized_family} league ")
+                        or (
+                            normalized_family == "master"
+                            and normalized_level == "unranked"
+                        )
+                    )
+                return True
 
             candidates = [
                 (team_index, team)
                 for team_index, team in enumerate(teams)
                 if str(team.get("category") or "").strip() == category
-                and (
-                    not league_level
-                    or str(team.get("league_level") or "").strip() == league_level
-                )
+                and matches_league(team)
             ]
             selector = f"category={category}"
-            if league_level:
+            if league_family:
+                selector += f", league_family={league_family}"
+            elif league_level:
                 selector += f", league_level={league_level}"
             if not candidates:
                 raise ValueError(

@@ -381,6 +381,83 @@ def test_graylist_position_is_relative_to_category_and_league_level():
     assert locations["G"] == 2
 
 
+def test_graylist_position_can_span_a_league_family():
+    teams = _combat_teams(1, 1, 1, 1)
+    teams[0]["league_level"] = "Champion League I"
+    teams[1]["league_level"] = "Master League I"
+    teams[2]["league_level"] = "Champion League III"
+    teams[3]["league_level"] = "Champion League II"
+    final_list = [_member("G"), _member("A"), _member("B"), _member("C")]
+
+    results = build_teams(
+        final_list,
+        teams,
+        gray_list=[{
+            "account_name": "G",
+            "target": {
+                "category": "combat",
+                "league_family": "Champion",
+                "position": 2,
+            },
+        }],
+    )
+
+    locations = {
+        member["account_name"]: team_index
+        for team_index, team in enumerate(results)
+        for member in team["members"]
+    }
+    assert locations["G"] == 2
+
+
+def test_graylist_master_family_includes_unranked_placement_teams():
+    teams = _combat_teams(1, 1, 1)
+    teams[0]["league_level"] = "Master League I"
+    teams[1]["league_level"] = "Unranked"
+    teams[2]["league_level"] = "Unranked"
+    final_list = [_member("G"), _member("A"), _member("B")]
+
+    results = build_teams(
+        final_list,
+        teams,
+        gray_list=[{
+            "account_name": "G",
+            "target": {
+                "category": "combat",
+                "league_family": "Master",
+                "position": 2,
+            },
+        }],
+    )
+
+    locations = {
+        member["account_name"]: team_index
+        for team_index, team in enumerate(results)
+        for member in team["members"]
+    }
+    assert locations["G"] == 1
+
+
+def test_graylist_rejects_family_and_exact_level_together():
+    teams = _combat_teams(1)
+    teams[0]["league_level"] = "Champion League III"
+
+    with pytest.raises(ValueError, match="不能同时配置"):
+        build_teams(
+            [_member("G")],
+            teams,
+            gray_list=[{
+                "account_name": "G",
+                "target": {
+                    "category": "combat",
+                    "league_family": "Champion",
+                    "league_level": "Champion League III",
+                    "position": 1,
+                },
+            }],
+        )
+
+
 def test_graylist_last_position_stays_within_selected_category():
     teams = _combat_teams(1, 1)
     teams.append({

@@ -114,6 +114,26 @@ def test_arrange_writes_back_to_repo(player_service, reg_repo):
     assert regs["#C"]["team_info"] is not None
 
 
+def test_rerun_replaces_stale_monthly_teams_when_team_count_shrinks(
+    player_service, reg_repo
+):
+    """同月缩减队伍后，旧尾部快照不得残留或与新顺序产生重复 Tag。"""
+    _seed(player_service, reg_repo)
+    arranger = _arranger(player_service, reg_repo)
+    teams = _teams()
+    arranger.arrange("2026-08", teams=teams, combat_min_match_value=0)
+
+    arranger.arrange("2026-08", teams=[teams[1]], combat_min_match_value=0)
+
+    rows = reg_repo.conn.execute(
+        """SELECT team_index, clan_tag FROM league_teams
+           WHERE period = '2026-08' ORDER BY team_index"""
+    ).fetchall()
+    assert [(row["team_index"], row["clan_tag"]) for row in rows] == [
+        (0, "#TEST2")
+    ]
+
+
 def test_rerun_clears_stale_assignment_for_new_blacklist(
     player_service, reg_repo, monkeypatch
 ):

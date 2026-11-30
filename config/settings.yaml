@@ -227,15 +227,15 @@ cwl_registration:
       manager: ""
       category: combat
       reserved_slots: 0
-    - name: 冠三
-      clan_tag: "#2C822CJJC"
-      leader: Plutoleader6
+    - name: 大一定级
+      clan_tag: "#2CV2V2029"
+      leader: 南门
       member_count: 15
-      league_level: "Champion League III"
+      league_level: "Unranked"
       manager: ""
       category: combat
       reserved_slots: 0
-    - name: 大一晋级队
+    - name: 大一
       clan_tag: "#UUP2"
       leader: leader
       member_count: 15
@@ -243,52 +243,44 @@ cwl_registration:
       manager: ""
       category: combat
       reserved_slots: 0
-    - name: 定级一队
+    - name: 大一
       clan_tag: "#2CUYYVVV2"
       leader: 登悟
-      member_count: 15
-      league_level: "Unranked"
-      manager: ""
-      category: combat
-      reserved_slots: 0
-    - name: 定级二队
-      clan_tag: "#2CRRRUU2Q"
-      leader: 鄂
       member_count: 30
-      league_level: "Unranked"
+      league_level: "Master League I"
       manager: ""
       category: combat
       reserved_slots: 0
     # === 壳子队伍 ===
     - name: 大一
-      clan_tag: "#2R9Y209LY"
-      leader: leader10
-      member_count: 30
-      league_level: "Master League I"
-      manager: ""
-      category: shell
-      reserved_slots: 0
-    - name: 大一
-      clan_tag: "#2R8RCPY0J"
-      leader: 官
+      clan_tag: "#2CRRRUU2Q"
+      leader: 鄂
       member_count: 30
       league_level: "Master League I"
       manager: ""
       category: shell
       reserved_slots: 0
     - name: 大二
-      clan_tag: "#2JQ8GC2UY"
-      leader: leader8
+      clan_tag: "#2R9Y209LY"
+      leader: leader10
       member_count: 30
       league_level: "Master League II"
       manager: ""
       category: shell
       reserved_slots: 0
-    - name: 水一
-      clan_tag: "#2CU9JPYU8"
-      leader: 南门
+    - name: 大二
+      clan_tag: "#2R8RCPY0J"
+      leader: 官
       member_count: 30
-      league_level: "Crystal League I"
+      league_level: "Master League II"
+      manager: ""
+      category: shell
+      reserved_slots: 0
+    - name: 大三
+      clan_tag: "#2JQ8GC2UY"
+      leader: leader8
+      member_count: 30
+      league_level: "Master League III"
       manager: ""
       category: shell
       reserved_slots: 0
@@ -343,28 +335,34 @@ cwl_registration:
   # 黑白灰名单
   black_list: []
   # 灰名单仅定向安排已进入当月报名快照的账号；未报名时不创建占位。
-  # position 在 category + 可选 league_level 筛选结果中从 1 开始，last 表示最后一支。
+  # position 在 category + 可选 league_family/league_level 筛选结果中从 1 开始；
+  # league_family 匹配 Champion、Master 等整个段位大类；定级实战队计入 Master。
+  # last 表示最后一支匹配队伍。
   gray_list:
     - account_name: 烬灭祸祖
-      target: {category: combat, league_level: "Master League I", position: 1}
+      target: {category: combat, league_family: Master, position: 2}
     - account_name: 帝弓司命
-      target: {category: combat, league_level: "Master League I", position: 1}
+      target: {category: combat, league_family: Master, position: 2}
     - account_name: lord
-      target: {category: combat, league_level: "Master League I", position: 1}
+      target: {category: shell, position: 1}
     - account_name: 蛮人留着扬家江边鸟
-      target: {category: combat, position: last}
+      target: {category: shell, position: 1}
     - account_name: "✨可圈可点✨"
-      target: {category: combat, league_level: "Master League I", position: 1}
+      target: {category: combat, league_family: Master, position: 2}
     - account_name: 可歌可泣
-      target: {category: combat, league_level: "Master League I", position: 1}
+      target: {category: combat, league_family: Master, position: 2}
     - account_name: 溯光
-      target: {category: combat, league_level: "Champion League III", position: 2}
+      target: {category: combat, league_family: Champion, position: 2}
     - account_name: 小小龙
-      target: {category: combat, league_level: "Champion League III", position: 2}
+      target: {category: combat, league_family: Champion, position: 2}
     - account_name: "水瓶座♥升"
-      target: {category: combat, league_level: "Champion League III", position: 2}
+      target: {category: combat, league_family: Champion, position: 2}
     - account_name: 孤芳时自赏
-      target: {category: combat, league_level: "Champion League III", position: 1}
+      target: {category: combat, league_family: Champion, position: 1}
+    - account_name: ghost
+      target: {category: combat, position: last}
+    - account_name: Eatchel
+      target: {category: combat, league_family: Champion, position: 1}
     - account_name: Smile
       target: {category: shell, position: 1}
   white_list:
@@ -375,9 +373,9 @@ cwl_registration:
   # 额外替补不占正式名额，按目标部落显示在 Part4 右侧。
   substitutes:
     - account_name: 飞的煎饼
-      clan_tag: "#2R9Y209LY"
+      clan_tag: "#2QQQQ2G"
     - account_name: MiSi
-      clan_tag: "#2R8RCPY0J"
+      clan_tag: "#2CUYYVVV2"
 
   new_combat_insert_start: 30
   new_normal_insert_start: 45    # 已废弃

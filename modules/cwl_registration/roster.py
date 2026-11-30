@@ -302,27 +302,32 @@ class LeagueArranger:
         teams_cfg 已通过 _fetch_clan_info 注入了 coc_name（COC 真实名称），
         直接写入即可。
         """
-        for team_index, team in enumerate(teams_cfg):
-            coc_name = team.get("coc_name", "")
+        with self.reg_repo.conn:
+            # 同月重排可能减少队伍或改变顺序；先替换整个月度快照，避免旧的尾部
+            # team_index 残留并在联盟配置同步时与新 Tag 产生唯一键冲突。
             self.reg_repo.conn.execute(
-                """INSERT OR REPLACE INTO league_teams
-                   (period, team_index, team_alias, team_name, clan_tag, category,
-                    member_count, leader, league_level, reserved_slots)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    period,
-                    team_index,
-                    team["name"],
-                    coc_name,
-                    team.get("clan_tag"),
-                    team["category"],
-                    team["member_count"],
-                    team.get("leader"),
-                    team.get("league_level"),
-                    team.get("reserved_slots", 0),
-                ),
+                "DELETE FROM league_teams WHERE period = ?", (period,)
             )
-        self.reg_repo.conn.commit()
+            for team_index, team in enumerate(teams_cfg):
+                coc_name = team.get("coc_name", "")
+                self.reg_repo.conn.execute(
+                    """INSERT INTO league_teams
+                       (period, team_index, team_alias, team_name, clan_tag, category,
+                        member_count, leader, league_level, reserved_slots)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        period,
+                        team_index,
+                        team["name"],
+                        coc_name,
+                        team.get("clan_tag"),
+                        team["category"],
+                        team["member_count"],
+                        team.get("leader"),
+                        team.get("league_level"),
+                        team.get("reserved_slots", 0),
+                    ),
+                )
         # 苍穹报名编排继续以 league_teams 为兼容快照，同时把结果映射到通用的
         # 联盟月度配置。已冻结月份会被同步器安全跳过。
         sync_sky_league_teams(self.reg_repo.conn, period, source="arrangement")
