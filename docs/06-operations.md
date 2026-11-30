@@ -41,7 +41,8 @@ venv/bin/python scripts/backup_to_cos.py
 1. 先确认上月原始 CWL 档案完整：分组目录的所有 `war_tag` 均为最终战争；
 2. 运行 `venv/bin/python scripts/fetch_cwl_data.py --period N-1`，它只从本地完整档案重建
    `league_results`，不会访问第三方 API；
-3. 导入报名并编排：`scripts/register_and_arrange.sh N`；
+3. 导入报名并编排：`scripts/register_and_arrange.sh N`；脚本会先同步战营 `#2QQ`，
+   同步失败时停止，不能用旧成员快照继续编排；
 4. 审核 Part1–4 和升降级结果；外部公示是独立操作，确认后才运行发布脚本。
 
 若缺少历史原始档案，先执行：

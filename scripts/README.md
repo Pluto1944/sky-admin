@@ -33,10 +33,12 @@
 scripts/register_and_arrange.sh 2026-08
 ```
 
-内部三步：
-1. 导入报名表 → `registrations`（联赛月份 = 2026-08；sheet 名按报名月 2026-07 推算）
-2. 从完整本地 CWL 原始档案重建星数 → `league_results` 表（CWL 月 = 2026-07，自动推算 = 联赛-1）
-3. 编排名单 + 基准重建 + 升降级 → 腾讯在线文档（联赛月份 = 2026-08）
+内部四步：
+1. 同步 `CAMP_CLAN_TAG` 的实时成员并完成退部对账；同步失败会停止，避免把旧账号快照
+   自动并入实战。
+2. 导入报名表 → `registrations`（联赛月份 = 2026-08；sheet 名按报名月 2026-07 推算）
+3. 从完整本地 CWL 原始档案重建星数 → `league_results` 表（CWL 月 = 2026-07，自动推算 = 联赛-1）
+4. 编排名单 + 基准重建 + 升降级 → 腾讯在线文档（联赛月份 = 2026-08）
 
 前置：`.env` 中配置 `COC_API_TOKEN`、`REG_DOC_FILE_ID`、`ROSTER_DOC_FILE_ID`，并选择腾讯文档后端。推荐使用 `TENCENT_DOC_BACKEND=mcp` + `TENCENT_DOCS_TOKEN`；MCP 故障时可切为 `TENCENT_DOC_BACKEND=openapi`，继续使用保留的 OpenAPI 凭证。程序不会在写入中途自动跨后端重试。
 

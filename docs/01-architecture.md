@@ -15,7 +15,7 @@
 |------|---------|---------|
 | `scheduler.py` | 常驻 | COC 同步、当前普通战归档、CWL 原始档案与业务窗口任务 |
 | `fetch_cwl_data.py` | 按需 / 月度 | 完整本地 CWL 原始档案 → `league_results` 投影 |
-| `register_and_arrange.sh` | 每月底 | 报名导入 → 编排+升降级 → 发布联赛安排 |
+| `register_and_arrange.sh` | 每月底 | 战营同步 → 报名导入 → 编排+升降级 → 发布联赛安排 |
 
 运维详情见 `06-operations.md`。
 
@@ -345,6 +345,7 @@ flowchart TD
     end
 
     subgraph S3["register_and_arrange.sh（每月底）"]
+        COC3["COC API：同步战营"] --> ACC
         TD2["腾讯文档 报名表"] --> REG["registrations 表"]
         ACC -.-> REG
         REG --> ARR["编排算法"]
@@ -501,13 +502,16 @@ coc-sync 默认"只增量、只写当前在部落的人"，退出部落的账号
 flowchart TD
     A["本轮成功同步的部落集合<br/>(抓取失败的不参与, 避免误伤)"] --> B["候选 = 上次 clan_tag 属于这些部落<br/>但本轮成员列表里消失的真实账号"]
     B --> C{"对每个候选调<br/>get_player 查当前部落"}
-    C -->|查询失败/限流| S["本轮跳过, 不改判定<br/>下次同步再对账"]
+    C -->|玩家资料 404| L["mark_left_alliance<br/>membership_status=left<br/>清空旧部落归属"]
+    C -->|网络失败/限流| S["本轮跳过, 不改判定<br/>下次同步再对账"]
     C -->|新部落仍属联盟<br/>(含 enabled=False/本轮未同步)| M["relocate_within_alliance<br/>只更新归属, 保持 member"]
     C -->|新部落是联盟外 / 已无部落| L["mark_left_alliance<br/>membership_status=left<br/>记录新部落 tag"]
 ```
 
 - **联盟判定**：由 `config.alliance_clan_tags()` 给出联盟全部落 tag（含 `enabled=False`）
 - **只对本次成功同步的部落对账**：某部落抓取失败时，其成员本轮不出现在成员列表，但不能据此判退部
+- **玩家资料 404 是确定退部**：成员列表中消失且 `/players/{tag}` 返回 404 时，清除旧部落归属并标记
+  `left`；网络、鉴权和限流故障仍只告警跳过，避免误伤
 - **专用显式 UPDATE**：`set_clan_membership` 与 upsert 的 COALESCE 语义不同，只动 `clan_tag`/`clan_role`/`membership_status` 三列
 - **回归自愈**：玩家若回到联盟部落，下次同步会重新出现在成员列表，`update_from_coc` 会把 `membership_status` 写回 `member`
 
@@ -540,7 +544,6 @@ flowchart TD
 
 ### 脚本优化
 
-- **#18** `register_and_arrange.sh` 第 1 步 `coc-sync` 已注释
 - **#19** 硬编码 `--to tencent`，无法回退到本地 xlsx
 - **#20** 脚本缺少步骤间状态校验（导入 0 条仍会继续生成空名单）
 

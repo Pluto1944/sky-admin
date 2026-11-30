@@ -5,9 +5,10 @@
 # 参数 PERIOD = 联赛时间（实际打 CWL 的月）。
 #
 # 步骤：
-#   [1] 导入报名表（--period = 联赛时间；sheet 名按报名月 = 联赛-1 推算）
-#   [2] fetch_cwl_data.py --period CWL月（= 联赛-1，拉取星数 → league_results 表）
-#   [3] cli.py arrange（编排 + 升降级，星数从 league_results 表自动读取上月 CWL）
+#   [1] 同步战营实时成员，避免已离开账号由旧 accounts 快照自动带入实战
+#   [2] 导入报名表（--period = 联赛时间；sheet 名按报名月 = 联赛-1 推算）
+#   [3] fetch_cwl_data.py --period CWL月（= 联赛-1，拉取星数 → league_results 表）
+#   [4] cli.py arrange（编排 + 升降级，星数从 league_results 表自动读取上月 CWL）
 #
 # 用法：
 #   scripts/register_and_arrange.sh 2026-08
@@ -28,6 +29,7 @@ if [[ ! "$LEAGUE_PERIOD" =~ ^[0-9]{4}-[0-9]{2}$ ]]; then
 fi
 
 PY="${PYTHON:-python3}"
+CAMP_CLAN_TAG="$("$PY" -c 'import config; print(config.CAMP_CLAN_TAG)')"
 
 # CWL 月 = 联赛时间 - 1（用于 fetch_cwl_data 和报名表 sheet 名推算）
 REG_PERIOD="$("$PY" - "$LEAGUE_PERIOD" <<'PYEOF'
@@ -53,25 +55,30 @@ fi
 
 echo "=== 联赛时间: ${LEAGUE_PERIOD}  →  CWL 月: ${REG_PERIOD} ==="
 
-# [1] 导入报名表（--period = 联赛时间；sheet 名按报名月 = 联赛-1 推算）
+# [1] 刷新战营成员。同步失败即停止，不能使用旧 accounts 快照自动并入实战。
 echo ""
-echo "[1] 导入报名表（联赛时间=${LEAGUE_PERIOD}）..."
+echo "[1] 同步战营成员（${CAMP_CLAN_TAG}）..."
+"$PY" cli.py coc-sync --clan "$CAMP_CLAN_TAG" --require-success
+
+# [2] 导入报名表（--period = 联赛时间；sheet 名按报名月 = 联赛-1 推算）
+echo ""
+echo "[2] 导入报名表（联赛时间=${LEAGUE_PERIOD}）..."
 "$PY" cli.py import-reg "$REG_DOC_FILE_ID" --period "$LEAGUE_PERIOD" --to tencent --sheet "$REG_SHEET"
 
 
-# [2] 拉取星数 → league_results 表（CWL 月 = 联赛-1）
+# [3] 拉取星数 → league_results 表（CWL 月 = 联赛-1）
 # 三级降级：Supercell API → ClashKing → 本地 JSON
 echo ""
-echo "[2] 拉取 CWL 星数 → league_results 表..."
+echo "[3] 拉取 CWL 星数 → league_results 表..."
 if "$PY" scripts/fetch_cwl_data.py --period "$REG_PERIOD"; then
-  echo "[2] ✅ 星数就绪"
+  echo "[3] ✅ 星数就绪"
 else
-  echo "[2] ⚠️ 无星数数据，编排时自动跳过升降级（所有人员保持原队）"
+  echo "[3] ⚠️ 无星数数据，编排时自动跳过升降级（所有人员保持原队）"
 fi
 echo ""
 
-# [3] 编排名单
-echo "[3] 编排名单（联赛时间=${LEAGUE_PERIOD}）..."
+# [4] 编排名单
+echo "[4] 编排名单（联赛时间=${LEAGUE_PERIOD}）..."
 arrange_cmd=("$PY" cli.py arrange --period "$LEAGUE_PERIOD" --to tencent -o "$ROSTER_DOC_FILE_ID")
 [[ -n "${ROSTER_SHEET:-}" ]] && arrange_cmd+=(--sheet "$ROSTER_SHEET")
 "${arrange_cmd[@]}"

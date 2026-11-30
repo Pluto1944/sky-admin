@@ -160,6 +160,8 @@ cwl_registration:
     - AltriaPendragon
     - 葉丶
     - CJ❤✨Holmelun
+    - Nike
+    - 黄金圣甲兔
 
   # 已弃用（兼容历史）
   camp_sheet_name: 战营名单
@@ -363,8 +365,6 @@ cwl_registration:
       target: {category: combat, position: last}
     - account_name: Eatchel
       target: {category: combat, league_family: Champion, position: 1}
-    - account_name: Smile
-      target: {category: shell, position: 1}
   white_list:
     - [belial95, "#CYYL"]
     - ["10°C✨Godwin", "#2GGGGGGG"]

@@ -293,6 +293,8 @@ def cmd_coc_sync(args) -> None:
     )
     if stats["failed_clans"]:
         print(f"[warn] 以下部落同步失败：{', '.join(stats['failed_clans'])}", file=sys.stderr)
+        if args.require_success:
+            raise SystemExit(1)
 
 
 def cmd_publish_results(args) -> None:
@@ -409,6 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="按玩家 Tag 同步单个账号；可多次指定，不执行部落批量同步",
+    )
+    p5.add_argument(
+        "--require-success",
+        action="store_true",
+        help="指定的任一部落同步失败时返回非零状态，用于依赖实时成员名单的流程",
     )
     p5.set_defaults(func=cmd_coc_sync)
 

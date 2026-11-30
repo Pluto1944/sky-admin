@@ -27,6 +27,10 @@ DEFAULT_TIMEOUT = 15  # 秒
 class CocApiError(RuntimeError):
     """COC API 调用失败（网络、鉴权、HTTP 错误码等）。"""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class CocApiClient:
     """Clash of Clans 官方 API 客户端。"""
@@ -131,7 +135,7 @@ class CocApiClient:
                 expected_http_statuses=(404,),
             )
         except CocApiError as e:
-            if "404" in str(e):
+            if e.status_code == 404:
                 return None
             # 403 等错误原样上抛，让调用方看到具体原因（如 IP 白名单问题）
             raise
@@ -189,7 +193,9 @@ class CocApiClient:
                     body = resp.read().decode("utf-8")
             except HTTPError as e:
                 detail = e.read().decode("utf-8", errors="replace") if e.fp else ""
-                raise CocApiError(f"COC API 返回错误 {e.code}: {detail}") from e
+                raise CocApiError(
+                    f"COC API 返回错误 {e.code}: {detail}", status_code=e.code
+                ) from e
             except URLError as e:
                 raise CocApiError(f"请求 COC API 失败：{e.reason}") from e
 

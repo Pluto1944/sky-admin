@@ -85,11 +85,13 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
     bash scripts/register_and_arrange.sh YYYY-MM
 ```
 
-脚本包含三步：
+脚本包含四步：
 
-1. 清理目标月份 `registrations` 旧快照，导入当前报名 Sheet，并合并当前 `#2QQ` 战营成员；
-2. 拉取上月 CWL 星数，写入 `league_results`；
-3. 执行 `arrange`，更新安排文档 `ROSTER_DOC_FILE_ID`。
+1. 同步 `#2QQ` 战营的实时成员并完成退部对账；该步任一请求失败即停止，不能以旧
+   `accounts` 快照继续导入；
+2. 清理目标月份 `registrations` 旧快照，导入当前报名 Sheet，并合并刚同步的战营成员；
+3. 拉取上月 CWL 星数，写入 `league_results`；
+4. 执行 `arrange`，更新安排文档 `ROSTER_DOC_FILE_ID`。
 
 导入时同一 COC Tag 对应多个报名昵称只告警并继续，不会中止；需在输出中记录并人工核对。
 

@@ -247,7 +247,24 @@ class CocSyncService:
                 continue  # 本轮仍在成员列表 -> 未退部
             try:
                 player = self.api_client.get_player(tag)
-            except (CocApiError, ValueError) as e:
+            except CocApiError as e:
+                # 玩家详情 404 表示该 Tag 已不能被官方 API 查询。与网络、限流等
+                # 暂态故障不同，继续保留原部落 Tag 会让已离开战营的旧账号在下月
+                # 导入时再次被自动并入实战名单。
+                if e.status_code == 404:
+                    self.player_service.mark_left_alliance(tag)
+                    stats["left"] += 1
+                    print(
+                        f"[info] {acc.get('account_name')}({tag}) 官方资料不存在，已标记退出联盟部落。",
+                        file=sys.stderr,
+                    )
+                    continue
+                print(
+                    f"[warn] 退部对账查询 {acc.get('account_name')}({tag}) 失败，本轮跳过：{e}",
+                    file=sys.stderr,
+                )
+                continue
+            except ValueError as e:
                 print(
                     f"[warn] 退部对账查询 {acc.get('account_name')}({tag}) 失败，本轮跳过：{e}",
                     file=sys.stderr,

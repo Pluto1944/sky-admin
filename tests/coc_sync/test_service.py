@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 
 import config
+from modules.coc_sync.official.api_client import CocApiError
 from modules.coc_sync.service import CocSyncService
 from tests.fakes import FakeCocApiClient, coc_member
 
@@ -141,6 +142,25 @@ def test_member_leaves_with_no_clan_marked_left(player_service):
     assert a["membership_status"] == "left"
     assert a["clan_tag"] is None
     assert player_service.get("#B")["membership_status"] == "member"
+
+
+def test_member_with_missing_official_profile_marked_left(player_service):
+    CocSyncService(
+        player_service, FakeCocApiClient({"#C1": [coc_member("#A", "已注销")]})
+    ).sync_clans([{"tag": "#C1"}])
+
+    class MissingProfileApi(FakeCocApiClient):
+        def get_player(self, player_tag: str) -> dict:
+            raise CocApiError("模拟玩家不存在", status_code=404)
+
+    stats = CocSyncService(
+        player_service, MissingProfileApi({"#C1": []})
+    ).sync_clans([{"tag": "#C1"}])
+
+    assert stats["left"] == 1
+    account = player_service.get("#A")
+    assert account["membership_status"] == "left"
+    assert account["clan_tag"] is None
 
 
 def test_member_moves_to_external_clan_marked_left(player_service):

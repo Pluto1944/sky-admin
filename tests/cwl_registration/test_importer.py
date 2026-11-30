@@ -166,6 +166,19 @@ def test_camp_merge_priority_and_forced_combat(player_service, reg_repo):
     assert n == 3
 
 
+def test_camp_merge_excludes_account_marked_left(player_service, reg_repo):
+    _seed_camp_members(player_service, ["已离开战营"])
+    player_service.mark_left_alliance("#CAMP1")
+
+    RegistrationImporter(
+        player_service, reg_repo, FakeExcelIO([_reg_row("自行报名", 700, "是")])
+    ).import_from("d.xlsx", "2026-07")
+
+    assert {
+        row["account_name"] for row in reg_repo.get_registrations("2026-07")
+    } == {"自行报名"}
+
+
 def test_dedup_keeps_latest_submit(player_service, reg_repo, capsys):
     rows = [
         _reg_row("重名", 100, "是", submit_time="2026-06-01 09:00:00"),
