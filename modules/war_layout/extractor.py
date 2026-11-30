@@ -27,7 +27,9 @@ def extract_layouts(posts: Iterable[PostPayload], limit: int = MAX_LAYOUTS_PER_P
         links = LAYOUT_URL_RE.findall(post.text)
         if not links or not post.image_urls:
             continue
-        urls = tuple(normalize_layout_url(raw) for raw in links)
+        # SocialData may include a fully expanded URL in both the post text
+        # and its URL entity. Keep one copy while preserving source order.
+        urls = tuple(dict.fromkeys(normalize_layout_url(raw) for raw in links))
         fingerprint = layout_fingerprint("|".join(urls) + "|" + "|".join(post.image_urls))
         if fingerprint in seen:
             continue

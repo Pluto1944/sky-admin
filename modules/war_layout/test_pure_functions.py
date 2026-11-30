@@ -29,6 +29,15 @@ def test_unrelated_posts_without_official_layout_link_are_skipped():
     assert layouts[0].post_id == "layout"
 
 
+def test_duplicate_layout_urls_in_one_post_are_rendered_once():
+    url = "https://link.clashofclans.com/en?action=OpenLayout&id=1"
+    post = PostPayload("p1", "author", f"{url} {url}", ("https://img/1.jpg",))
+
+    layouts = extract_layouts([post])
+
+    assert layouts[0].layout_urls == (url,)
+
+
 def test_compose_uses_first_image_as_cover_and_blank_line_between_layouts():
     layouts = [LayoutCandidate("https://img/1.jpg", "https://link.clashofclans.com/a", author="alice")]
     article = compose_article(layouts, date(2026, 9, 3))

@@ -58,8 +58,9 @@ class SocialDataSource:
             # apply the same official-link rule to both response shapes.
             entity_urls = item.get("entities", {}).get("urls", [])
             expanded = [u.get("expanded_url") or u.get("unwound_url") or u.get("url") for u in entity_urls if isinstance(u, dict)]
-            if expanded:
-                text = f"{text} {' '.join(url for url in expanded if url)}"
+            missing_urls = [url for url in expanded if url and url not in text]
+            if missing_urls:
+                text = f"{text} {' '.join(missing_urls)}"
             media = item.get("extended_entities", {}).get("media", [])
             if not media:
                 media = item.get("entities", {}).get("media", [])

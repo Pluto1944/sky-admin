@@ -28,6 +28,18 @@ def test_socialdata_source_requires_id_and_returns_one_page():
         source("bob", None)
 
 
+def test_socialdata_source_preserves_expanded_url_when_text_already_has_it():
+    url = "https://link.clashofclans.com/en?action=OpenLayout&id=1"
+
+    class DuplicateUrlSession:
+        def get(self, _url, **_kwargs):
+            return Response({"tweets": [{"id_str": "1", "full_text": url, "entities": {"urls": [{"expanded_url": url}]}}]})
+
+    page = SocialDataSource("key", session=DuplicateUrlSession(), user_ids={"alice": "42"})("alice", None)
+
+    assert page.posts[0].text == url
+
+
 def test_socialdata_source_rejects_pagination_and_budget():
     source = SocialDataSource("key", session=Session())
     with pytest.raises(Exception): source("alice", "cursor")
