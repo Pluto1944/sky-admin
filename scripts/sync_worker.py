@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import sqlite3
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -93,12 +94,21 @@ class SyncWorker:
         capacity = self.concurrency - len(self.active)
         if capacity <= 0:
             return 0
-        tasks = self.queue.claim_tasks(
-            self.worker_id,
-            limit=capacity,
-            lease_seconds=self.lease_seconds,
-            resource_types=self.resource_types,
-        )
+        try:
+            tasks = self.queue.claim_tasks(
+                self.worker_id,
+                limit=capacity,
+                lease_seconds=self.lease_seconds,
+                resource_types=self.resource_types,
+            )
+        except sqlite3.OperationalError as exc:
+            # claim_tasks is atomic and rolls back if its transaction started.
+            # Do not restart the process (and interrupt active work) merely
+            # because another writer outlived SQLite's busy timeout.
+            if str(exc) not in ("database is locked", "database table is locked"):
+                raise
+            print("sync worker: database busy; task claim deferred", file=sys.stderr, flush=True)
+            return 0
         for task in tasks:
             job_id = f"sync_worker:{task['resource_type']}"
             run_id = start_job_run(

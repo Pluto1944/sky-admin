@@ -1,5 +1,8 @@
 from datetime import datetime, timezone
 import sys
+import sqlite3
+
+import pytest
 
 import config
 from modules.sync_queue.repository import SyncQueueRepository
@@ -97,3 +100,42 @@ def test_worker_marks_non_retryable_handler_error_failed(monkeypatch, tmp_path):
     task = check.conn.execute("SELECT status, attempt_count FROM sync_tasks").fetchone()
     check.close()
     assert dict(task) == {"status": "failed", "attempt_count": 1}
+
+
+def test_worker_defers_claim_on_write_lock_and_recovers(monkeypatch, tmp_path):
+    path = tmp_path / "worker-contention.db"
+    _queued_database(path)
+    monkeypatch.setattr(config, "DB_PATH", str(path))
+    monkeypatch.setattr(sync_worker, "execute_resource_task", lambda *_: {"status": "success"})
+    worker = sync_worker.SyncWorker(resource_types=("current_war",), poll_seconds=0.01)
+    blocker = sqlite3.connect(str(path))
+    try:
+        worker.db.conn.execute("PRAGMA busy_timeout = 1")
+        blocker.execute("BEGIN IMMEDIATE")
+        assert worker._claim() == 0
+        assert not worker.active
+        assert not worker.db.conn.in_transaction
+        assert worker.db.conn.execute("SELECT COUNT(*) FROM sync_attempts").fetchone()[0] == 0
+        blocker.rollback()
+        assert worker.run(once=True) == {"claimed": 1, "settled": 1}
+        assert worker.db.conn.execute("SELECT status FROM sync_tasks").fetchone()[0] == "succeeded"
+    finally:
+        blocker.close()
+        worker.close()
+
+
+def test_worker_does_not_hide_other_claim_errors(monkeypatch, tmp_path):
+    path = tmp_path / "worker-sql-error.db"
+    _queued_database(path)
+    monkeypatch.setattr(config, "DB_PATH", str(path))
+    worker = sync_worker.SyncWorker(resource_types=("current_war",))
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("no such table: sync_tasks")
+
+    monkeypatch.setattr(worker.queue, "claim_tasks", fail)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            worker._claim()
+    finally:
+        worker.close()
