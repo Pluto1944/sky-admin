@@ -337,6 +337,7 @@ cwl_registration:
   # 黑白灰名单
   black_list: []
   # 灰名单仅定向安排已进入当月报名快照的账号；未报名时不创建占位。
+  # account_name 使用 COC 规范昵称；报名昵称不同但确定为同一账号时，可用 aliases 显式登记。
   # position 在 category + 可选 league_family/league_level 筛选结果中从 1 开始；
   # league_family 匹配 Champion、Master 等整个段位大类；定级实战队计入 Master。
   # last 表示最后一支匹配队伍。
@@ -350,6 +351,7 @@ cwl_registration:
     - account_name: 蛮人留着扬家江边鸟
       target: {category: shell, position: 1}
     - account_name: "✨可圈可点✨"
+      aliases: [可圈可点]
       target: {category: combat, league_family: Master, position: 2}
     - account_name: 可歌可泣
       target: {category: combat, league_family: Master, position: 2}

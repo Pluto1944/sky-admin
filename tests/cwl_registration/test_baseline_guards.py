@@ -353,6 +353,42 @@ def test_graylist_moves_registered_member_and_skips_missing_member():
     assert set(locations) == {"G", "A", "B", "C"}
 
 
+def test_graylist_alias_moves_registered_member():
+    teams = _combat_teams(1, 1)
+
+    results = build_teams(
+        [_member("A"), _member("可圈可点")],
+        teams,
+        gray_list=[{
+            "account_name": "✨可圈可点✨",
+            "aliases": ["可圈可点"],
+            "target": {"category": "combat", "position": 1},
+        }],
+    )
+
+    locations = {
+        member["account_name"]: team["clan_tag"]
+        for team in results
+        for member in team["members"]
+    }
+    assert locations["可圈可点"] == "#T0"
+
+
+def test_graylist_alias_rejects_multiple_registered_names():
+    teams = _combat_teams(1, 1)
+
+    with pytest.raises(ValueError, match="同时命中多个已报名账号"):
+        build_teams(
+            [_member("✨可圈可点✨"), _member("可圈可点")],
+            teams,
+            gray_list=[{
+                "account_name": "✨可圈可点✨",
+                "aliases": ["可圈可点"],
+                "target": {"category": "combat", "position": 1},
+            }],
+        )
+
+
 def test_graylist_position_is_relative_to_category_and_league_level():
     teams = _combat_teams(1, 1, 1)
     teams[0]["league_level"] = "Champion League III"

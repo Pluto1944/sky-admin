@@ -443,6 +443,35 @@ def _graylist_account_name(spec: object) -> str:
     return account_name
 
 
+def _graylist_account_names(spec: object) -> list[str]:
+    """返回灰名单的 COC 昵称及已确认的报名别名。
+
+    ``account_name`` 保留为 COC 侧的规范昵称；报名人若省略装饰符或使用已确认的
+    别名，可通过 ``aliases`` 显式列出。这里不做模糊去符号匹配，避免把相似昵称
+    错误绑定到同一条灰名单规则。
+    """
+    account_name = _graylist_account_name(spec)
+    if not isinstance(spec, dict):
+        return [account_name]
+
+    raw_aliases = spec.get("aliases", [])
+    if raw_aliases is None:
+        raw_aliases = []
+    if not isinstance(raw_aliases, (list, tuple)):
+        raise ValueError(
+            f"灰名单 aliases 必须是昵称列表：account={account_name}, aliases={raw_aliases!r}"
+        )
+
+    names = [account_name]
+    for alias in raw_aliases:
+        normalized = str(alias or "").strip()
+        if not normalized:
+            raise ValueError(f"灰名单 aliases 不能包含空昵称：account={account_name}")
+        if normalized not in names:
+            names.append(normalized)
+    return names
+
+
 def apply_graylist(
     team_results: list[dict],
     gray_list: list[dict | tuple[str, str] | list[str]],
@@ -455,10 +484,29 @@ def apply_graylist(
         for member in team.get("members", [])
         if str(member.get("account_name") or "").strip()
     }
-    active_gray_list = [
-        spec for spec in gray_list
-        if _graylist_account_name(spec) in registered_names
-    ]
+    active_gray_list: list[dict | tuple[str, str] | list[str]] = []
+    for spec in gray_list:
+        names = _graylist_account_names(spec)
+        matched_names = [name for name in names if name in registered_names]
+        if not matched_names:
+            continue
+        if len(matched_names) > 1:
+            raise ValueError(
+                "灰名单规范昵称及别名同时命中多个已报名账号："
+                f"account={names[0]}, matches={matched_names}"
+            )
+
+        matched_name = matched_names[0]
+        if matched_name == names[0]:
+            active_gray_list.append(spec)
+            continue
+
+        # _apply_fixed_list 以本月报名昵称定位成员；别名命中时只在本次运行中
+        # 替换待匹配昵称，原始配置仍保留 COC 侧的规范昵称和 aliases。
+        normalized_spec = dict(spec) if isinstance(spec, dict) else spec
+        if isinstance(normalized_spec, dict):
+            normalized_spec["account_name"] = matched_name
+        active_gray_list.append(normalized_spec)
     return _apply_fixed_list(
         team_results,
         _resolve_graylist(active_gray_list, teams),

@@ -461,7 +461,8 @@ for team_index, team in enumerate(teams):
 
 ### 阶段 8：灰名单（`apply_graylist`）
 
-灰名单使用 `account_name` 和队伍位置选择器。选择器先按 `category`，再按可选的
+灰名单使用 COC 规范 `account_name` 和队伍位置选择器。报名表把装饰符省略或使用其他
+已确认昵称时，可用 `aliases` 显式列出报名别名；系统不会自行做模糊昵称匹配。选择器先按 `category`，再按可选的
 `league_family` 或 `league_level` 过滤当月 `teams`，最后用从 1 开始的 `position`
 选中目标；`last` 表示最后一支匹配队伍。`league_family: Champion` 会同时匹配
 `Champion League I/II/III`，`league_family: Master` 会匹配大师一、二、三以及
@@ -471,6 +472,9 @@ for team_index, team in enumerate(teams):
 ```yaml
 - account_name: 溯光
   target: {category: combat, league_family: Champion, position: 2}
+- account_name: "✨可圈可点✨"
+  aliases: [可圈可点]
+  target: {category: combat, league_family: Master, position: 2}
 - account_name: 蛮人留着扬家江边鸟
   target: {category: combat, position: last}
 - account_name: Smile

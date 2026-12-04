@@ -29,8 +29,9 @@
 - `category` 仅使用 `combat` 或 `shell`；
 - `excluded_camp_names`：战营成员排除名单；
 - `black_list`：本月不参加联赛的账号；
-- `gray_list`：按 `category`、可选 `league_family`（如 Champion、Master）或精确
-  `league_level`，以及从 1 开始的 `position` 定向安排已报名账号；`last` 表示
+- `gray_list`：以 COC 规范 `account_name`，可选已确认报名别名 `aliases`，按 `category`、
+  可选 `league_family`（如 Champion、Master）或精确 `league_level`，以及从 1 开始的
+  `position` 定向安排已报名账号；`last` 表示
   最后一支匹配队伍，未报名时跳过；Master 大类包含 `Unranked` 定级实战队；
 - `white_list`：确需强制安排的账号，确认后再填写。
 - `substitutes`：按 `account_name` + 目标 `clan_tag` 指定额外替补；替补不占
