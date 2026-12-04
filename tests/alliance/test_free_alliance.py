@@ -8,6 +8,9 @@ from fastapi import HTTPException
 import api_server.alliance_operations_routes as alliance_operations_routes
 import api_server.alliance_routes as alliance_routes
 import scripts.scheduler as scheduler
+import modules.alliance.cwl_config as cwl_config
+import modules.alliance.free_alliance as free_alliance
+import modules.alliance.operations as alliance_operations
 from modules.alliance.access import resolve_alliance_context
 from modules.alliance.cwl_config import add_team, confirm_season, create_season
 from modules.alliance.free_alliance import (
@@ -33,6 +36,12 @@ NOW_TEXT = NOW.isoformat(timespec="seconds")
 SKY_CLANS = [{"tag": "#2QQ", "name": "苍穹战营", "category": "combat", "enabled": True}]
 
 
+class FrozenDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+
 def _user(db, openid: str) -> int:
     cursor = db.conn.execute(
         """INSERT INTO wechat_users (openid, role, created_at, updated_at)
@@ -45,6 +54,10 @@ def _user(db, openid: str) -> int:
 
 @pytest.fixture
 def m5(db, monkeypatch):
+    # Route calls do not accept a clock argument. Keep their expiry/month checks
+    # on the same clock as the fixtures, without bypassing validation rules.
+    for module in (alliance_operations, cwl_config, free_alliance):
+        monkeypatch.setattr(module, "datetime", FrozenDateTime)
     apply_sky_migration(db.conn, SKY_CLANS, now=NOW_TEXT)
     monkeypatch.setenv("M5_FREE_ALLIANCE_ENABLED", "true")
     monkeypatch.setenv("M5_FREE_ALLIANCE_OPENIDS", "")
