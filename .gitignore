@@ -20,6 +20,7 @@ tools/miniprogram-ci/node_modules/
 *.db.*
 
 # 数据文件
+/data/backups/
 /data/coc_members.xlsx
 /data/cwl_*/
 /data/cwl_* copy/
