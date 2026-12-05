@@ -49,7 +49,7 @@ const farmCache = {}
 
 export default {
   name: 'ClanFarm',
-  data() { return { loading: true, error: '', clans: [], updatedAt: '', memberUpdatedAt: '', thLevels: ['18', '17', '16', '15', '14', '13', '12', '11'], tab: 'clans', rushedDegreeThreshold: RUSHED_DEGREE_THRESHOLD } },
+  data() { return { loading: true, error: '', clans: [], updatedAt: '', memberUpdatedAt: '', thLevels: ['19', '18', '17', '16', '15', '14', '13', '12', '11'], tab: 'clans', rushedDegreeThreshold: RUSHED_DEGREE_THRESHOLD } },
   computed: {
     displayUpdatedAt() { return this.tab === 'members' ? (this.memberUpdatedAt || this.updatedAt) : this.updatedAt },
     memberClans() {

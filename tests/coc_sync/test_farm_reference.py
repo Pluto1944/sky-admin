@@ -62,6 +62,42 @@ def test_fixed_reference_does_not_raise_lower_town_hall():
     })[0]["rushed_degree"] == 0
 
 
+def test_town_hall_19_is_included_in_realtime_distribution():
+    result = farm_stats.calc_realtime_config([
+        {"townHallLevel": 19},
+        {"townHallLevel": 19},
+        {"townHallLevel": 18},
+        {"townHallLevel": 17},
+    ])
+
+    assert result["avg_th"] == 18.2
+    assert result["distribution"]["19"] == 2
+    assert result["distribution"]["18"] == 1
+    assert result["distribution"]["17"] == 1
+    assert sum(result["distribution"].values()) == 4
+
+
+def test_position_despeed_distribution_preserves_town_hall_19():
+    result = farm_stats.calc_position_despeed_config({
+        "clan": {"members": [_member(1, 19), _member(3, 18)]},
+        "opponent": {"members": [_member(2, 19), _member(4, 17)]},
+    })
+
+    assert result["distribution"]["19"] == 1
+    assert result["distribution"]["18"] == 1
+    assert sum(result["distribution"].values()) == 2
+
+
+def test_fixed_reference_counts_town_hall_19_against_existing_th18_benchmark():
+    result = farm_stats.calc_fixed_reference_despeed_config({
+        "clan": {"members": [_member(1, 19)]},
+    })
+
+    assert result["distribution"]["18"] == 1
+    assert result["distribution"]["19"] == 0
+    assert sum(result["distribution"].values()) == 1
+
+
 def test_farm_stats_can_select_fixed_algorithm_without_changing_api(monkeypatch):
     monkeypatch.setattr(farm_stats, "fetch_clan_members", lambda _tag: [
         {"townHallLevel": 18},

@@ -16,7 +16,7 @@ from typing import Optional
 from config import FARM_DESPEED_ALGORITHM
 from modules.coc_sync.official.api_client import CocApiClient
 
-TH_KEYS = ["18", "17", "16", "15", "14", "13", "12", "11", "10", "below_10"]
+TH_KEYS = ["19", "18", "17", "16", "15", "14", "13", "12", "11", "10", "below_10"]
 DESPEED_ALGORITHM_POSITION = "position"
 DESPEED_ALGORITHM_FIXED_REFERENCE = "fixed_reference"
 DESPEED_ALGORITHMS = {
@@ -360,7 +360,7 @@ def _build_distribution(th_list: list[int]) -> dict[str, int]:
         th_list: [17, 16, 16, 14, ...]
 
     Returns:
-        {"18": 0, "17": 1, "16": 2, "15": 0, ..., "below_10": 0}
+        {"19": 0, "18": 0, "17": 1, "16": 2, ..., "below_10": 0}
     """
     counter: dict[int, int] = defaultdict(int)
     for th in th_list:
