@@ -56,6 +56,11 @@ def test_worker_completes_claimed_task_and_attempt(monkeypatch, tmp_path):
             "status": "success", "reason": f"{resource_type}:{resource_key}",
         },
     )
+    monkeypatch.setattr(
+        Database,
+        "init_schema",
+        lambda *_: pytest.fail("Worker must consume the shared bootstrapped schema"),
+    )
     worker = sync_worker.SyncWorker(
         resource_types=("current_war",), concurrency=1, poll_seconds=0.01,
         worker_id="test-worker",

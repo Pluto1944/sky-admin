@@ -13,6 +13,9 @@ from shared.db.connection import Database
 def test_capital_member_job_writes_ended_seasons(tmp_path, monkeypatch):
     db_path = str(tmp_path / "capital.sqlite3")
     monkeypatch.setattr(config, "DB_PATH", db_path)
+    db = Database(db_path)
+    db.init_schema()
+    db.close()
     monkeypatch.setattr(config, "CLANS", [
         {"tag": "#OWN", "name": "自有部落", "enabled": True},
     ])

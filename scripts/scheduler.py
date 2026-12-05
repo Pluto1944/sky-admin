@@ -102,7 +102,6 @@ def _run_farm_stats() -> dict:
 
     stats_list = get_all_farm_stats(farm_clans, delay=0.3)
     db = Database(config.DB_PATH)
-    db.init_schema()
     ts = now_iso()
     success = 0
     for stats in stats_list:
@@ -139,7 +138,6 @@ def _run_farm_monitor() -> dict:
     from modules.farm_system.monitoring import FarmMonitoringService
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     try:
         return FarmMonitoringService(db.conn, CocApiClient()).run_due()
     finally:
@@ -381,7 +379,6 @@ def _run_current_wars(
     current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     attempted_at = current_time.isoformat(timespec="seconds")
     db = Database(config.DB_PATH)
-    db.init_schema()
     cached_by_tag = {
         row["clan_tag"]: dict(row)
         for row in db.conn.execute("SELECT * FROM current_war_cache").fetchall()
@@ -637,7 +634,6 @@ def _run_cwl_live(
         return {"status": "skipped", "reason": "cwl_live 已由 M4 Worker 接管"}
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     teams = _cwl_live_teams_for_period(db, period) if teams is None else teams
     if not teams:
         db.close()
@@ -999,7 +995,6 @@ def _run_coc_sync(
     from modules.player.service import PlayerService
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     live_types = _queue_live_types() if clans is None else set()
     if sync_members is None:
         sync_members = "clan_members" not in live_types
@@ -1085,7 +1080,6 @@ def _run_player_details() -> dict:
     from modules.player.service import PlayerService
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     repo = PlayerRepository(db.conn)
     player_service = PlayerService(repo)
     service = CocSyncService(api_client=None)
@@ -1149,7 +1143,6 @@ def _run_capital_raid_status(force: bool = False, now: datetime | None = None) -
     active = current < weekend_end
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     cached_by_tag = {
         row["clan_tag"]: dict(row)
         for row in db.conn.execute("SELECT * FROM capital_raid_status_cache").fetchall()
@@ -1280,7 +1273,6 @@ def _run_capital_member_stats(force: bool = False, now: datetime | None = None) 
         return {"status": "skipped", "reason": "不在周二03:00至周三的都城统计窗口"}
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     week_start = (local_now - timedelta(days=local_now.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
@@ -1388,7 +1380,6 @@ def _run_clan_games_stats(force: bool = False, now: datetime | None = None) -> d
     period = _previous_period(local_now) if baseline_only else local_now.strftime("%Y-%m")
     fetched_at = current.astimezone(timezone.utc).isoformat(timespec="seconds")
     db = Database(config.DB_PATH)
-    db.init_schema()
     repo = PlayerRepository(db.conn)
     members = db.conn.execute(
         "SELECT player_tag FROM accounts WHERE membership_status = 'member' ORDER BY player_tag"
@@ -1457,7 +1448,6 @@ def _run_member_combat_stats() -> dict:
     from modules.player.member_stats import materialize_cached_war_facts
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     count = materialize_cached_war_facts(db.conn)
     db.conn.commit()
     db.close()
@@ -1485,7 +1475,6 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
         return {"status": "skipped", "reason": f"{period} 集结检查将在 1 日 14:00 开始"}
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     teams = [dict(row) for row in db.conn.execute(
         """SELECT period, team_index, team_alias, team_name, clan_tag,
                   category, member_count, league_level, leader
@@ -1719,7 +1708,6 @@ def _run_cwl(force: bool = False) -> dict:
         return {"status": "skipped", "reason": f"非12号（今天{today.day}号），跳过"}
     period = today.strftime("%Y-%m")
     db = Database(config.DB_PATH)
-    db.init_schema()
     teams = [dict(row) for row in db.conn.execute(
         """SELECT period, team_index, team_alias, team_name, clan_tag,
                   category, member_count, league_level
@@ -1781,7 +1769,6 @@ def _run_sync_shadow_plan() -> dict:
             "reason": "已有 live 资源类型，请使用 sync_queue_plan 避免回滚目标模式",
         }
     db = Database(config.DB_PATH)
-    db.init_schema()
     try:
         result = ShadowSyncPlanner(db.conn).run()
     finally:
@@ -1799,7 +1786,6 @@ def _run_sync_queue_plan() -> dict:
     from modules.sync_queue.planner import SyncPlanner, format_planner_reason
 
     db = Database(config.DB_PATH)
-    db.init_schema()
     try:
         result = SyncPlanner(db.conn).run(
             live_resource_types=active_live_resource_types(),

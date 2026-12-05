@@ -10,6 +10,9 @@ from shared.db.connection import Database
 def test_scheduler_writes_success_and_error_cache(tmp_path, monkeypatch):
     db_path = str(tmp_path / "current-war.sqlite3")
     monkeypatch.setattr(config, "DB_PATH", db_path)
+    db = Database(db_path)
+    db.init_schema()
+    db.close()
 
     class FakeService:
         def fetch_current_wars(self, clans):

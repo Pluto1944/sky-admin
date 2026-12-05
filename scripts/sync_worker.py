@@ -77,7 +77,6 @@ class SyncWorker:
         self.poll_seconds = max(0.2, float(poll_seconds))
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
         self.db = Database(config.DB_PATH)
-        self.db.init_schema()
         self.queue = SyncQueueRepository(self.db.conn)
         self.executor = ThreadPoolExecutor(
             max_workers=self.concurrency,
@@ -203,7 +202,9 @@ def main() -> int:
         return 2
     identity = capture_runtime_identity("sync_worker")
     runtime_db = Database(config.DB_PATH)
-    runtime_db.init_schema()
+    # Schema bootstrap is owned by the API and Scheduler.  The Worker only
+    # consumes that schema; rerunning the large idempotent migration here
+    # creates avoidable SQLite writer contention during service restarts.
     interrupt_running_job_runs(
         runtime_db.conn,
         interrupted_at=identity.started_at,

@@ -34,6 +34,9 @@ def test_capital_status_uses_latest_started_weekend():
 def test_capital_status_scheduler_stops_polling_opened_clans(tmp_path, monkeypatch):
     db_path = str(tmp_path / "capital-status.sqlite3")
     monkeypatch.setattr(config, "DB_PATH", db_path)
+    db = Database(db_path)
+    db.init_schema()
+    db.close()
     monkeypatch.setattr(config, "CLANS", [
         {"tag": "#OPEN", "name": "已开启", "enabled": True},
         {"tag": "#WAIT", "name": "未开启", "enabled": True},
