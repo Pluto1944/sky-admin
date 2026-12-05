@@ -1,6 +1,6 @@
 """player 数据访问层：accounts 表。
 
-只负责 accounts 表的 CRUD，所有 SQL 参数绑定。持有 shared.db 的共享连接。
+只负责 accounts 表的 CRUD，所有 SQL 参数绑定。持有 shared.db 注入的连接，不拥有提交权。
 业务模块不直接用本类，而是通过 PlayerService。
 
 字段分组（COC 权威组 vs 报名/战绩组）互不覆盖，靠 upsert 的 COALESCE 语义实现：
@@ -11,10 +11,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Optional
 
 from shared.db.connection import now_iso
+from shared.db.sql import execute_sql, row_to_dict
 
 # upsert 覆盖的列（不含主键 player_tag / history_score / updated_at，另行处理）
 # 瘦身后：account_type/camp_order/latest_match_value/join_combat 已下沉 registrations，
@@ -48,7 +48,7 @@ _SELECT_ACCOUNT = f"SELECT accounts.*, {_LAST_REG_PERIOD} FROM accounts"
 
 
 class PlayerRepository:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn):
         self.conn = conn
 
     def upsert(self, account: dict) -> None:
@@ -88,40 +88,38 @@ class PlayerRepository:
         set_clause = ", ".join(
             f"{c} = COALESCE(excluded.{c}, accounts.{c})" for c in _UPSERT_COLS
         )
+        insert_values = {"player_tag": account["player_tag"], **values, "updated_at": now_iso()}
         sql = f"""
         INSERT INTO accounts ({", ".join(insert_cols)})
-        VALUES ({", ".join("?" for _ in insert_cols)})
+        VALUES ({", ".join(f":{column}" for column in insert_cols)})
         ON CONFLICT(player_tag) DO UPDATE SET
             {set_clause},
             updated_at = excluded.updated_at
         """
-        # 参数顺序须与 SQL 中 ? 出现顺序一致：player_tag + 各列 + updated_at。
-        params = [
-            account["player_tag"],
-            *(values[c] for c in _UPSERT_COLS),
-            now_iso(),
-        ]
-        self.conn.execute(sql, params)
-        self.conn.commit()
+        execute_sql(self.conn, sql, insert_values)
 
     def get(self, player_tag: str) -> Optional[dict]:
-        row = self.conn.execute(
-            f"{_SELECT_ACCOUNT} WHERE player_tag = ?", (player_tag,)
+        row = execute_sql(
+            self.conn,
+            f"{_SELECT_ACCOUNT} WHERE player_tag = :player_tag",
+            {"player_tag": player_tag},
         ).fetchone()
-        return dict(row) if row else None
+        return row_to_dict(row)
 
     def find_by_name(self, account_name: str) -> list[dict]:
         """按游戏昵称查账号（可能有多个：改名/重名/临时+真实并存）。"""
         if not account_name:
             return []
-        rows = self.conn.execute(
-            f"{_SELECT_ACCOUNT} WHERE account_name = ?", (account_name,)
+        rows = execute_sql(
+            self.conn,
+            f"{_SELECT_ACCOUNT} WHERE account_name = :account_name",
+            {"account_name": account_name},
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [row_to_dict(row) for row in rows]
 
     def list_all(self) -> list[dict]:
-        rows = self.conn.execute(_SELECT_ACCOUNT).fetchall()
-        return [dict(r) for r in rows]
+        rows = execute_sql(self.conn, _SELECT_ACCOUNT).fetchall()
+        return [row_to_dict(row) for row in rows]
 
     def list_by_clan_tags(self, clan_tags) -> list[dict]:
         """按当前所在部落批量查真实账号（退部对账用）。
@@ -131,12 +129,14 @@ class PlayerRepository:
         tags = [t for t in dict.fromkeys(clan_tags) if t]
         if not tags:
             return []
-        placeholders = ", ".join("?" for _ in tags)
-        rows = self.conn.execute(
+        binds = {f"clan_tag_{index}": tag for index, tag in enumerate(tags)}
+        placeholders = ", ".join(f":{name}" for name in binds)
+        rows = execute_sql(
+            self.conn,
             f"{_SELECT_ACCOUNT} WHERE clan_tag IN ({placeholders})",
-            tags,
+            binds,
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [row_to_dict(row) for row in rows]
 
     def set_clan_membership(
         self, player_tag: str, clan_tag: Optional[str],
@@ -148,33 +148,49 @@ class PlayerRepository:
         清空为 NULL（玩家已无部落）。仅动这三列，不触碰 COC 属性(等级/奖杯)、
         报名/战绩组与 history_score。
         """
-        self.conn.execute(
-            "UPDATE accounts SET clan_tag = ?, clan_role = ?, "
-            "membership_status = ?, updated_at = ? WHERE player_tag = ?",
-            (clan_tag, clan_role, membership_status, now_iso(), player_tag),
+        execute_sql(
+            self.conn,
+            "UPDATE accounts SET clan_tag = :clan_tag, clan_role = :clan_role, "
+            "membership_status = :membership_status, updated_at = :updated_at "
+            "WHERE player_tag = :player_tag",
+            {
+                "clan_tag": clan_tag,
+                "clan_role": clan_role,
+                "membership_status": membership_status,
+                "updated_at": now_iso(),
+                "player_tag": player_tag,
+            },
         )
-        self.conn.commit()
 
     def update_status(self, player_tag: str, status: str) -> None:
-        self.conn.execute(
-            "UPDATE accounts SET status = ?, updated_at = ? WHERE player_tag = ?",
-            (status, now_iso(), player_tag),
+        execute_sql(
+            self.conn,
+            "UPDATE accounts SET status = :status, updated_at = :updated_at "
+            "WHERE player_tag = :player_tag",
+            {"status": status, "updated_at": now_iso(), "player_tag": player_tag},
         )
-        self.conn.commit()
 
     def update_history_score(self, player_tag: str, score: float) -> None:
-        self.conn.execute(
-            "UPDATE accounts SET history_score = ?, updated_at = ? WHERE player_tag = ?",
-            (score, now_iso(), player_tag),
+        execute_sql(
+            self.conn,
+            "UPDATE accounts SET history_score = :score, updated_at = :updated_at "
+            "WHERE player_tag = :player_tag",
+            {"score": score, "updated_at": now_iso(), "player_tag": player_tag},
         )
-        self.conn.commit()
 
     def mark_activity(self, player_tag: str, at: str, reasons: list[str]) -> None:
         """记录由战争等公开事实检测到的活动，不改动账号其它字段。"""
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """UPDATE accounts
-               SET last_activity_at = ?, last_activity_reason = ?, updated_at = ?
-               WHERE player_tag = ?""",
-            (at, json.dumps(reasons, ensure_ascii=False), now_iso(), player_tag),
+               SET last_activity_at = :last_activity_at,
+                   last_activity_reason = :last_activity_reason,
+                   updated_at = :updated_at
+               WHERE player_tag = :player_tag""",
+            {
+                "last_activity_at": at,
+                "last_activity_reason": json.dumps(reasons, ensure_ascii=False),
+                "updated_at": now_iso(),
+                "player_tag": player_tag,
+            },
         )
-        self.conn.commit()

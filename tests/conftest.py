@@ -30,8 +30,8 @@ def player_repo(db) -> PlayerRepository:
 
 
 @pytest.fixture
-def player_service(player_repo) -> PlayerService:
-    return PlayerService(player_repo)
+def player_service(player_repo, db) -> PlayerService:
+    return PlayerService(player_repo, db.transaction)
 
 
 @pytest.fixture

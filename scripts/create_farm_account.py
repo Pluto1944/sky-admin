@@ -43,7 +43,7 @@ def main() -> int:
     ensure_farm_system_schema(Path(args.db_path))
     db = Database(args.db_path)
     try:
-        account = FarmAuthService(FarmAccountRepository(db.conn)).create_account(
+        account = FarmAuthService(FarmAccountRepository(db)).create_account(
             username=args.username,
             display_name=args.display_name,
             password=password,

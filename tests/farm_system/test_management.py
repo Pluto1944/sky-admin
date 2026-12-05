@@ -19,7 +19,7 @@ from modules.farm_system.service import FarmAuthService
 
 def _account(db, username: str, role: str):
     email = username if "@" in username else f"{username}@example.com"
-    return FarmAuthService(FarmAccountRepository(db.conn)).create_account(
+    return FarmAuthService(FarmAccountRepository(db)).create_account(
         username=email,
         display_name=username,
         password="strong-password",
@@ -49,7 +49,7 @@ def test_admin_cannot_modify_creator_or_promote_member(db):
     creator = dict(_account(db, "creator.one", "creator"))
     admin = dict(_account(db, "admin.one", "admin"))
     member = dict(_account(db, "member.one", "member"))
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
 
     with pytest.raises(FarmPermissionError):
         service.update_account(admin, creator["id"], {"status": "disabled"})
@@ -68,7 +68,7 @@ def test_admin_cannot_modify_creator_or_promote_member(db):
 def test_create_clan_requires_cached_official_profile_and_normalizes_o_to_zero(db):
     creator = dict(_account(db, "creator.one", "creator"))
     member = dict(_account(db, "member.one", "member"))
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
 
     with pytest.raises(ClanProfileUnavailableError):
         service.create_clan(creator, {"clan_tag": "#YCOC", "account_id": member["id"]})
@@ -91,7 +91,7 @@ def test_transfer_keeps_score_and_member_only_sees_own_clans(db):
     first = dict(_account(db, "member.one", "member"))
     second = dict(_account(db, "member.two", "member"))
     _cache_profile(db)
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
     clan = service.create_clan(
         creator, {"clan_tag": "#YCOC", "account_id": first["id"]}
     )
@@ -109,12 +109,12 @@ def test_transfer_rejects_missing_or_disabled_target(db):
     creator = dict(_account(db, "creator.one", "creator"))
     member = dict(_account(db, "member.one", "member"))
     _cache_profile(db)
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
     service.create_clan(creator, {"clan_tag": "#YC0C", "account_id": member["id"]})
 
     with pytest.raises(LookupError):
         service.transfer_clan(creator, "#YC0C", 99999)
-    FarmAccountRepository(db.conn).set_status(member["id"], "disabled")
+    FarmAccountRepository(db).set_status(member["id"], "disabled")
     with pytest.raises(ValueError):
         service.transfer_clan(creator, "#YC0C", member["id"])
 
@@ -133,7 +133,7 @@ def test_clan_list_sorts_by_last_enabled_and_transfer_does_not_change_it(db, mon
         "2026-10-24T05:00:00+00:00",
     ])
     monkeypatch.setattr("modules.farm_system.repository.now_iso", lambda: next(timestamps))
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
 
     early = service.create_clan(
         creator, {"clan_tag": "#2QQ", "account_id": first_account["id"]}
@@ -173,11 +173,11 @@ def test_account_reads_cached_clan_detail_without_live_api(db):
         official_member_count=45,
         clan_level=18,
     )
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
     clan = service.create_clan(
         creator, {"clan_tag": "#YCOC", "account_id": member["id"]}
     )
-    round_row = FarmRoundService(db.conn).create_round(
+    round_row = FarmRoundService(db).create_round(
         creator, {"scheduled_at": "2026-10-24T20:20:00+08:00"}
     )
     db.conn.execute(
@@ -231,11 +231,11 @@ def test_clan_detail_does_not_use_normal_war_as_farm_opponent(db):
     creator = dict(_account(db, "creator.one", "creator"))
     member = dict(_account(db, "member.one", "member"))
     _cache_profile(db)
-    service = FarmManagementService(db.conn)
+    service = FarmManagementService(db)
     clan = service.create_clan(
         creator, {"clan_tag": "#YCOC", "account_id": member["id"]}
     )
-    round_row = FarmRoundService(db.conn).create_round(
+    round_row = FarmRoundService(db).create_round(
         creator, {"scheduled_at": "2026-10-24T20:20:00+08:00"}
     )
     db.conn.execute(

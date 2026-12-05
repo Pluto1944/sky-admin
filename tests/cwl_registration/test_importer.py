@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import pytest
+
 from modules.cwl_registration.importer import (
     RegistrationImporter,
     _fill_player_name_forward,
@@ -198,6 +200,31 @@ def test_reimport_same_period_no_duplicate(player_service, reg_repo):
     RegistrationImporter(player_service, reg_repo, FakeExcelIO(rows)).import_from("d.xlsx", "2026-07")
     RegistrationImporter(player_service, reg_repo, FakeExcelIO(rows)).import_from("d.xlsx", "2026-07")
     assert len(reg_repo.get_registrations("2026-07")) == 1
+
+
+def test_import_replacement_rolls_back_as_one_transaction(
+    player_service, reg_repo, monkeypatch
+):
+    RegistrationImporter(
+        player_service, reg_repo, FakeExcelIO([_reg_row("旧账号", 50, "否")])
+    ).import_from("d.xlsx", "2026-07")
+    original_add = reg_repo.add_registration
+
+    def fail_on_second_row(registration):
+        if registration["account_name"] == "乙":
+            raise RuntimeError("simulated import failure")
+        return original_add(registration)
+
+    monkeypatch.setattr(reg_repo, "add_registration", fail_on_second_row)
+    with pytest.raises(RuntimeError, match="simulated import failure"):
+        RegistrationImporter(
+            player_service,
+            reg_repo,
+            FakeExcelIO([_reg_row("甲", 60, "是"), _reg_row("乙", 70, "否")]),
+        ).import_from("d.xlsx", "2026-07")
+
+    rows = reg_repo.get_registrations("2026-07")
+    assert [row["account_name"] for row in rows] == ["旧账号"]
 
 
 def test_import_updates_status_for_registered_coc_accounts(player_service, reg_repo):

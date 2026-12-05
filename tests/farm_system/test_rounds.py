@@ -11,7 +11,7 @@ from modules.farm_system.service import FarmAuthService
 
 def _account(db, username: str, role: str):
     email = username if "@" in username else f"{username}@example.com"
-    return FarmAuthService(FarmAccountRepository(db.conn)).create_account(
+    return FarmAuthService(FarmAccountRepository(db)).create_account(
         username=email,
         display_name=username,
         password="strong-password",
@@ -20,7 +20,7 @@ def _account(db, username: str, role: str):
 
 
 def _clan(db, actor, owner, tag, name):
-    return FarmClanRepository(db.conn).create_clan(
+    return FarmClanRepository(db).create_clan(
         clan_tag=tag,
         clan_name=name,
         account_id=owner["id"],
@@ -30,7 +30,7 @@ def _clan(db, actor, owner, tag, name):
 
 def test_dashboard_without_round_has_stable_empty_state(db):
     member = dict(_account(db, "member.one", "member"))
-    assert FarmRoundService(db.conn).dashboard(member) == {
+    assert FarmRoundService(db).dashboard(member) == {
         "round": None,
         "registered_count": 0,
         "total_count": 0,
@@ -43,11 +43,11 @@ def test_dashboard_without_round_still_lists_bound_active_clans(db):
     member = dict(_account(db, "member.one", "member"))
     first = _clan(db, creator, member, "#AAA", "一部落")
     disabled = _clan(db, creator, member, "#BBB", "二部落")
-    FarmClanRepository(db.conn).update_clan(
+    FarmClanRepository(db).update_clan(
         disabled["clan_tag"], status="disabled", actor_account_id=creator["id"]
     )
 
-    dashboard = FarmRoundService(db.conn).dashboard(member)
+    dashboard = FarmRoundService(db).dashboard(member)
 
     assert dashboard["round"] is None
     assert dashboard["total_count"] == 1
@@ -78,15 +78,15 @@ def test_create_round_snapshots_only_active_clans_and_uses_utc(db):
     member = dict(_account(db, "member.one", "member"))
     first = _clan(db, creator, member, "#AAA", "一部落")
     second = _clan(db, creator, member, "#BBB", "二部落")
-    FarmClanRepository(db.conn).update_clan(
+    FarmClanRepository(db).update_clan(
         second["clan_tag"], status="disabled", actor_account_id=creator["id"]
     )
 
-    round_row = FarmRoundService(db.conn).create_round(
+    round_row = FarmRoundService(db).create_round(
         creator,
         {"scheduled_at": "2026-10-12T11:15:00+08:00"},
     )
-    dashboard = FarmRoundService(db.conn).dashboard(member)
+    dashboard = FarmRoundService(db).dashboard(member)
 
     assert round_row["scheduled_at"] == "2026-10-12T03:15:00+00:00"
     assert round_row["business_time_kind"] == "preparation_start"
@@ -102,7 +102,7 @@ def test_round_rejects_any_time_kind_other_than_search_start(db, kind):
     _clan(db, creator, member, "#AAA", "一部落")
 
     with pytest.raises(ValueError, match="固定为开始搜战时间"):
-        FarmRoundService(db.conn).create_round(
+        FarmRoundService(db).create_round(
             creator,
             {
                 "scheduled_at": "2026-10-12T11:15:00+08:00",
@@ -115,7 +115,7 @@ def test_only_one_current_round_is_allowed(db):
     creator = dict(_account(db, "creator.one", "creator"))
     member = dict(_account(db, "member.one", "member"))
     _clan(db, creator, member, "#AAA", "一部落")
-    service = FarmRoundService(db.conn)
+    service = FarmRoundService(db)
     service.create_round(creator, {"scheduled_at": "2026-10-12T11:15:00+08:00"})
 
     with pytest.raises(sqlite3.IntegrityError):
@@ -127,9 +127,9 @@ def test_round_ownership_snapshot_does_not_change_after_transfer(db):
     first = dict(_account(db, "member.one", "member"))
     second = dict(_account(db, "member.two", "member"))
     clan = _clan(db, creator, first, "#AAA", "一部落")
-    rounds = FarmRoundService(db.conn)
+    rounds = FarmRoundService(db)
     rounds.create_round(creator, {"scheduled_at": "2026-10-12T11:15:00+08:00"})
-    FarmClanRepository(db.conn).transfer(
+    FarmClanRepository(db).transfer(
         clan["clan_tag"], account_id=second["id"], actor_account_id=creator["id"]
     )
 
@@ -141,7 +141,7 @@ def test_locked_round_time_cannot_be_changed(db):
     creator = dict(_account(db, "creator.one", "creator"))
     member = dict(_account(db, "member.one", "member"))
     _clan(db, creator, member, "#AAA", "一部落")
-    service = FarmRoundService(db.conn)
+    service = FarmRoundService(db)
     row = service.create_round(creator, {"scheduled_at": "2026-10-12T11:15:00+08:00"})
     db.conn.execute(
         "UPDATE farm_rounds SET time_locked_at = '2026-10-12T04:00:00+00:00' WHERE id = ?",
@@ -159,7 +159,7 @@ def test_open_round_time_can_be_changed_before_first_final_registration(db):
     creator = dict(_account(db, "creator.one", "creator"))
     member = dict(_account(db, "member.one", "member"))
     _clan(db, creator, member, "#AAA", "一部落")
-    service = FarmRoundService(db.conn)
+    service = FarmRoundService(db)
     row = service.create_round(creator, {"scheduled_at": "2026-10-12T11:15:00+08:00"})
     service.update_round(creator, row["id"], {"status": "open"})
 

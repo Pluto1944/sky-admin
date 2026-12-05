@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 
 def test_resolve_finds_coc_account(player_service):
     player_service.update_from_coc({"player_tag": "#A", "account_name": "甲"})
@@ -64,3 +66,42 @@ def test_activity_observation_ignores_first_snapshot_then_tracks_increase(player
         "coc_raw": {"name": "活跃玩家", "donations": 0, "donationsReceived": 0},
     })
     assert player_service.get("#ACT")["last_activity_at"] == previous_activity
+
+
+def test_player_service_rolls_back_repository_failure(player_service, player_repo, db, monkeypatch):
+    original_upsert = player_repo.upsert
+
+    def write_then_fail(account):
+        original_upsert(account)
+        raise RuntimeError("simulated write failure")
+
+    monkeypatch.setattr(player_repo, "upsert", write_then_fail)
+    with pytest.raises(RuntimeError, match="simulated write failure"):
+        player_service.update_from_coc({"player_tag": "#ROLLBACK", "account_name": "测试"})
+
+    assert player_repo.get("#ROLLBACK") is None
+    assert not db.conn.in_transaction
+
+
+def test_player_service_commits_repository_write(player_service, player_repo, db):
+    player_service.update_from_coc({"player_tag": "#COMMIT", "account_name": "测试"})
+
+    assert player_repo.get("#COMMIT") is not None
+    assert not db.conn.in_transaction
+
+
+def test_nested_database_transaction_uses_savepoint(db):
+    db.conn.execute("INSERT INTO accounts(player_tag) VALUES (?)", ("#OUTER",))
+
+    with pytest.raises(RuntimeError, match="rollback inner work"):
+        with db.transaction():
+            db.conn.execute("INSERT INTO accounts(player_tag) VALUES (?)", ("#INNER",))
+            raise RuntimeError("rollback inner work")
+
+    assert db.conn.execute(
+        "SELECT 1 FROM accounts WHERE player_tag = ?", ("#OUTER",)
+    ).fetchone()
+    assert db.conn.execute(
+        "SELECT 1 FROM accounts WHERE player_tag = ?", ("#INNER",)
+    ).fetchone() is None
+    db.conn.rollback()

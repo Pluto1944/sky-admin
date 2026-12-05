@@ -12,7 +12,7 @@ from tests.farm_system.test_registration import FakeCocClient, _setup_pair, _war
 
 def _account(db, username: str, role: str = "member"):
     email = username if "@" in username else f"{username}@example.com"
-    return FarmAuthService(FarmAccountRepository(db.conn)).create_account(
+    return FarmAuthService(FarmAccountRepository(db)).create_account(
         username=email,
         display_name=username,
         password="strong-password",
@@ -22,11 +22,11 @@ def _account(db, username: str, role: str = "member"):
 
 def test_revoke_match_restores_scores_with_reversal_and_is_idempotent(db):
     creator, first, _, clan_a, clan_b, round_row = _setup_pair(db)
-    registration = FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB")))
+    registration = FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB")))
     registration.register(first, round_row["id"], "#AAA")
     match_id = db.conn.execute("SELECT id FROM farm_matches").fetchone()[0]
 
-    operations = FarmCreatorOperations(db.conn)
+    operations = FarmCreatorOperations(db)
     result = operations.revoke_match(creator, match_id, "官方数据登记错误")
     repeated = operations.revoke_match(creator, match_id, "重复请求不会再次冲销")
 
@@ -49,24 +49,24 @@ def test_revoke_match_restores_scores_with_reversal_and_is_idempotent(db):
 
 def test_non_creator_cannot_revoke(db):
     creator, first, _, _, _, round_row = _setup_pair(db)
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB"))).register(
         first, round_row["id"], "#AAA"
     )
     match_id = db.conn.execute("SELECT id FROM farm_matches").fetchone()[0]
     with pytest.raises(CreatorPermissionError):
-        FarmCreatorOperations(db.conn).revoke_match(first, match_id, "无权撤销测试")
+        FarmCreatorOperations(db).revoke_match(first, match_id, "无权撤销测试")
 
 
 def test_revoked_match_stays_blocked_until_creator_reopens(db):
     creator, first, _, clan_a, clan_b, round_row = _setup_pair(db)
     first_client = FakeCocClient(_war("#AAA", "#BBB"))
-    FarmRegistrationService(db.conn, first_client).register(first, round_row["id"], "#AAA")
+    FarmRegistrationService(db, first_client).register(first, round_row["id"], "#AAA")
     match_id = db.conn.execute("SELECT id FROM farm_matches").fetchone()[0]
-    operations = FarmCreatorOperations(db.conn)
+    operations = FarmCreatorOperations(db)
     operations.revoke_match(creator, match_id, "官方结果错误")
 
     blocked_client = FakeCocClient(_war("#AAA", "#BBB"))
-    blocked = FarmRegistrationService(db.conn, blocked_client).register(
+    blocked = FarmRegistrationService(db, blocked_client).register(
         first, round_row["id"], "#AAA"
     )
     assert blocked["registration_status"] == "revoked"
@@ -83,10 +83,10 @@ def test_revoked_match_stays_blocked_until_creator_reopens(db):
     } == {"not_registered"}
 
     registered = FarmRegistrationService(
-        db.conn, FakeCocClient(_war("#AAA", "#BBB"))
+        db, FakeCocClient(_war("#AAA", "#BBB"))
     ).register(first, round_row["id"], "#AAA")
     duplicate = FarmRegistrationService(
-        db.conn, FakeCocClient(_war("#AAA", "#BBB"))
+        db, FakeCocClient(_war("#AAA", "#BBB"))
     ).register(first, round_row["id"], "#AAA")
     assert registered["registration_status"] == "internal_matched"
     assert duplicate["reused"] is True
@@ -108,11 +108,11 @@ def test_revoked_match_stays_blocked_until_creator_reopens(db):
 
 def test_non_creator_cannot_reopen_match(db):
     creator, first, _, _, _, round_row = _setup_pair(db)
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB"))).register(
         first, round_row["id"], "#AAA"
     )
     match_id = db.conn.execute("SELECT id FROM farm_matches").fetchone()[0]
-    operations = FarmCreatorOperations(db.conn)
+    operations = FarmCreatorOperations(db)
     operations.revoke_match(creator, match_id, "官方结果错误")
     with pytest.raises(CreatorPermissionError):
         operations.reopen_match(first, match_id)
@@ -124,23 +124,23 @@ def test_cancel_round_rolls_back_all_matches_when_one_reversal_fails(db):
     clans = []
     for owner, tag in zip(owners, ("#AAA", "#BBB", "#CCC", "#DDD")):
         clans.append(
-            FarmClanRepository(db.conn).create_clan(
+            FarmClanRepository(db).create_clan(
                 clan_tag=tag,
                 clan_name=tag,
                 account_id=owner["id"],
                 actor_account_id=creator["id"],
             )
         )
-    rounds = FarmRoundService(db.conn)
+    rounds = FarmRoundService(db)
     round_row = rounds.create_round(
         creator,
         {"scheduled_at": "2026-10-12T11:15:00+08:00", "business_time_kind": "preparation_start"},
     )
     rounds.update_round(creator, round_row["id"], {"status": "open"})
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB"))).register(
         owners[0], round_row["id"], "#AAA"
     )
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#CCC", "#DDD"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#CCC", "#DDD"))).register(
         owners[2], round_row["id"], "#CCC"
     )
     scores_before = [
@@ -154,7 +154,7 @@ def test_cancel_round_rolls_back_all_matches_when_one_reversal_fails(db):
 
     with pytest.raises(RuntimeError, match="injected"):
         FarmCreatorOperations(
-            db.conn, before_match_revoke=fail_second
+            db, before_match_revoke=fail_second
         ).cancel_round(creator, round_row["id"], "整场数据错误")
 
     assert db.conn.execute(
@@ -173,10 +173,10 @@ def test_cancel_round_rolls_back_all_matches_when_one_reversal_fails(db):
 
 def test_cancel_round_reverses_all_and_is_idempotent(db):
     creator, first, _, clan_a, clan_b, round_row = _setup_pair(db)
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB"))).register(
         first, round_row["id"], "#AAA"
     )
-    operations = FarmCreatorOperations(db.conn)
+    operations = FarmCreatorOperations(db)
     result = operations.cancel_round(creator, round_row["id"], "整场时间录入错误")
     repeated = operations.cancel_round(creator, round_row["id"], "重复取消请求")
 

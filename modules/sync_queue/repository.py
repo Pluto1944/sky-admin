@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 
 PRIORITY_RANK = {
@@ -66,19 +67,16 @@ def _validate_priority(priority: str) -> str:
     return priority
 
 
-def _begin_immediate(conn: sqlite3.Connection) -> None:
-    # Queue claims use a short single-writer critical section.  Callers must
-    # not carry an unrelated transaction into a lease operation.
-    if conn.in_transaction:
-        raise SyncQueueError("queue lease operation requires a clean transaction boundary")
-    conn.execute("BEGIN IMMEDIATE")
-
-
 class SyncQueueRepository:
-    """SQLite-backed synchronization queue with global resource dedupe."""
+    """Synchronization queue SQL with transaction lifecycle supplied by shared DB."""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        transaction: Callable[..., AbstractContextManager],
+    ):
         self.conn = conn
+        self.transaction = transaction
 
     def upsert_interest(
         self,
@@ -105,7 +103,7 @@ class SyncQueueRepository:
         if any(not value for value in keys):
             raise ValueError("sync interest keys must not be empty")
         timestamp = _iso(now)
-        with self.conn:
+        with self.transaction(write=True):
             self.conn.execute(
                 """INSERT INTO sync_interests
                    (source_type, source_key, alliance_id, resource_type, resource_key,
@@ -125,13 +123,14 @@ class SyncQueueRepository:
                     timestamp, timestamp,
                 ),
             )
-        row = self.conn.execute(
-            """SELECT * FROM sync_interests
-               WHERE source_type=? AND source_key=?
-                 AND resource_type=? AND resource_key=?""",
-            keys,
-        ).fetchone()
-        return dict(row)
+            row = self.conn.execute(
+                """SELECT * FROM sync_interests
+                   WHERE source_type=? AND source_key=?
+                     AND resource_type=? AND resource_key=?""",
+                keys,
+            ).fetchone()
+            result = dict(row)
+        return result
 
     def reconcile_interests(
         self,
@@ -146,15 +145,6 @@ class SyncQueueRepository:
             raise ValueError("managed_source_types must not be empty")
         timestamp = _iso(now)
         placeholders = ",".join("?" for _ in source_types)
-        existing_rows = self.conn.execute(
-            f"""SELECT * FROM sync_interests
-                WHERE source_type IN ({placeholders})""",
-            source_types,
-        ).fetchall()
-        existing = {
-            (row["source_type"], row["source_key"], row["resource_type"], row["resource_key"]): row
-            for row in existing_rows
-        }
         desired: dict[tuple[str, str, str, str], dict[str, object]] = {}
         for raw in interests:
             source_type = str(raw["source_type"]).strip()
@@ -179,7 +169,16 @@ class SyncQueueRepository:
             }
 
         inserted = updated = deactivated = unchanged = 0
-        with self.conn:
+        with self.transaction(write=True):
+            existing_rows = self.conn.execute(
+                f"""SELECT * FROM sync_interests
+                    WHERE source_type IN ({placeholders})""",
+                source_types,
+            ).fetchall()
+            existing = {
+                (row["source_type"], row["source_key"], row["resource_type"], row["resource_key"]): row
+                for row in existing_rows
+            }
             for key, item in desired.items():
                 row = existing.get(key)
                 values = (
@@ -236,21 +235,21 @@ class SyncQueueRepository:
         """Aggregate active interests into one target per public resource."""
         current = _as_utc(now)
         timestamp = _iso(current)
-        rows = self.conn.execute(
-            """SELECT * FROM sync_interests
-               WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)""",
-            (timestamp,),
-        ).fetchall()
-        grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
-        for row in rows:
-            grouped.setdefault((row["resource_type"], row["resource_key"]), []).append(row)
-
-        existing = {
-            (row["resource_type"], row["resource_key"]): row
-            for row in self.conn.execute("SELECT * FROM sync_targets").fetchall()
-        }
         inserted = updated = deactivated = unchanged = 0
-        with self.conn:
+        with self.transaction(write=True):
+            rows = self.conn.execute(
+                """SELECT * FROM sync_interests
+                   WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)""",
+                (timestamp,),
+            ).fetchall()
+            grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
+            for row in rows:
+                grouped.setdefault((row["resource_type"], row["resource_key"]), []).append(row)
+
+            existing = {
+                (row["resource_type"], row["resource_key"]): row
+                for row in self.conn.execute("SELECT * FROM sync_targets").fetchall()
+            }
             for key, interests in grouped.items():
                 priority = max(interests, key=lambda row: PRIORITY_RANK[row["priority"]])["priority"]
                 interval = min(int(row["desired_interval_seconds"]) for row in interests)
@@ -358,16 +357,16 @@ class SyncQueueRepository:
             placeholders = ",".join("?" for _ in selected_types)
             filters.append(f"resource_type IN ({placeholders})")
             params.extend(selected_types)
-        rows = self.conn.execute(
-            f"""SELECT * FROM sync_targets
-                WHERE {' AND '.join(filters)}
-                ORDER BY priority_rank DESC, COALESCE(next_due_at, ''), id
-                LIMIT ?""",
-            (*params, int(limit)),
-        ).fetchall()
         created: list[dict] = []
         task_status = "shadowed" if mode == "shadow" else "pending"
-        with self.conn:
+        with self.transaction(write=True):
+            rows = self.conn.execute(
+                f"""SELECT * FROM sync_targets
+                    WHERE {' AND '.join(filters)}
+                    ORDER BY priority_rank DESC, COALESCE(next_due_at, ''), id
+                    LIMIT ?""",
+                (*params, int(limit)),
+            ).fetchall()
             for row in rows:
                 slot = row["next_due_at"] or timestamp
                 idempotency_key = (
@@ -430,8 +429,7 @@ class SyncQueueRepository:
         current = _as_utc(now)
         timestamp = _iso(current)
         cutoff = _iso(current - timedelta(seconds=cooldown_seconds))
-        _begin_immediate(self.conn)
-        try:
+        with self.transaction(write=True):
             target = self.conn.execute(
                 """SELECT * FROM sync_targets
                    WHERE resource_type = ? AND resource_key = ? AND status = 'active'""",
@@ -450,7 +448,6 @@ class SyncQueueRepository:
                 (target["id"],),
             ).fetchone()
             if open_task is not None:
-                self.conn.commit()
                 return {"accepted": False, "reason": "deduplicated", "task": dict(open_task)}
 
             recent = self.conn.execute(
@@ -460,7 +457,6 @@ class SyncQueueRepository:
                 (target["id"], cutoff),
             ).fetchone()
             if recent is not None:
-                self.conn.commit()
                 return {"accepted": False, "reason": "cooldown", "task": dict(recent)}
 
             priority = (
@@ -504,15 +500,11 @@ class SyncQueueRepository:
                    WHERE id = ?""",
                 (timestamp, next_due, timestamp, target["id"]),
             )
-            self.conn.commit()
             return {
                 "accepted": bool(cursor.rowcount),
                 "reason": "queued" if cursor.rowcount else "deduplicated",
                 "task": dict(row),
             }
-        except Exception:
-            self.conn.rollback()
-            raise
 
     def set_target_modes(
         self,
@@ -532,7 +524,7 @@ class SyncQueueRepository:
         }
         timestamp = _iso(now)
         changed_to_live = changed_to_shadow = unchanged = 0
-        with self.conn:
+        with self.transaction(write=True):
             rows = self.conn.execute(
                 "SELECT id, resource_type, planning_mode FROM sync_targets"
             ).fetchall()
@@ -574,7 +566,7 @@ class SyncQueueRepository:
         if retention_days <= 0:
             raise ValueError("retention_days must be positive")
         cutoff = _iso(_as_utc(now) - timedelta(days=retention_days))
-        with self.conn:
+        with self.transaction(write=True):
             cursor = self.conn.execute(
                 "DELETE FROM sync_tasks WHERE mode = 'shadow' AND created_at < ?",
                 (cutoff,),
@@ -610,14 +602,9 @@ class SyncQueueRepository:
 
     def recover_expired_leases(self, *, now: datetime | None = None) -> int:
         timestamp = _iso(now)
-        _begin_immediate(self.conn)
-        try:
+        with self.transaction(write=True):
             recovered = self._recover_expired_leases_locked(timestamp)
-            self.conn.commit()
             return recovered
-        except Exception:
-            self.conn.rollback()
-            raise
 
     def interrupt_running_tasks(
         self,
@@ -628,8 +615,7 @@ class SyncQueueRepository:
         """Release all leases owned by the previous singleton worker process."""
         timestamp = _iso(now)
         message = _limited(reason) or "Worker 进程重启"
-        _begin_immediate(self.conn)
-        try:
+        with self.transaction(write=True):
             rows = self.conn.execute(
                 "SELECT * FROM sync_tasks WHERE mode = 'live' AND status = 'running'"
             ).fetchall()
@@ -654,11 +640,7 @@ class SyncQueueRepository:
                        WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
                     (timestamp, message, row["id"], row["attempt_count"]),
                 )
-            self.conn.commit()
             return len(rows)
-        except Exception:
-            self.conn.rollback()
-            raise
 
     def claim_tasks(
         self,
@@ -690,8 +672,7 @@ class SyncQueueRepository:
             type_placeholders = ",".join("?" for _ in selected_types)
             type_filter = f" AND resource_type IN ({type_placeholders})"
             type_params = selected_types
-        _begin_immediate(self.conn)
-        try:
+        with self.transaction(write=True):
             self._recover_expired_leases_locked(timestamp)
             rows = self.conn.execute(
                 f"""SELECT * FROM sync_tasks
@@ -725,11 +706,7 @@ class SyncQueueRepository:
                     "SELECT * FROM sync_tasks WHERE id = ?", (row["id"],)
                 ).fetchone()
                 claimed.append(dict(claimed_row))
-            self.conn.commit()
             return claimed
-        except Exception:
-            self.conn.rollback()
-            raise
 
     def heartbeat(
         self,
@@ -744,7 +721,7 @@ class SyncQueueRepository:
         current = _as_utc(now)
         timestamp = _iso(current)
         expires = _iso(current + timedelta(seconds=lease_seconds))
-        with self.conn:
+        with self.transaction(write=True):
             cursor = self.conn.execute(
                 """UPDATE sync_tasks SET lease_expires_at = ?, updated_at = ?
                    WHERE id = ? AND mode = 'live' AND status = 'running'
@@ -768,8 +745,7 @@ class SyncQueueRepository:
             raise ValueError("external_request_count must not be negative")
         current = _as_utc(now)
         timestamp = _iso(current)
-        _begin_immediate(self.conn)
-        try:
+        with self.transaction(write=True):
             row = self.conn.execute(
                 "SELECT * FROM sync_tasks WHERE id = ?", (int(task_id),)
             ).fetchone()
@@ -799,10 +775,6 @@ class SyncQueueRepository:
                     row["id"], row["attempt_count"],
                 ),
             )
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
 
     def fail_task(
         self,
@@ -824,8 +796,7 @@ class SyncQueueRepository:
             raise ValueError("external_request_count must not be negative")
         current = _as_utc(now)
         timestamp = _iso(current)
-        _begin_immediate(self.conn)
-        try:
+        with self.transaction(write=True):
             row = self.conn.execute(
                 "SELECT * FROM sync_tasks WHERE id = ?", (int(task_id),)
             ).fetchone()
@@ -870,11 +841,7 @@ class SyncQueueRepository:
                     row["id"], attempt_count,
                 ),
             )
-            self.conn.commit()
             return new_status
-        except Exception:
-            self.conn.rollback()
-            raise
 
     def summary(self) -> dict:
         """Return sanitized queue counts for diagnostics."""

@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import sqlite3
 
+from shared.db.connection import Database
+
 from .repository import FarmAccountRepository, FarmClanRepository
 from .service import FarmAuthService
 from .tags import coc_tag_key
@@ -23,10 +25,11 @@ def _assert_manager(actor: dict) -> None:
 
 
 class FarmManagementService:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
-        self.accounts = FarmAccountRepository(conn)
-        self.clans = FarmClanRepository(conn)
+    def __init__(self, db: Database):
+        self.db = db
+        self.conn = db.conn
+        self.accounts = FarmAccountRepository(db)
+        self.clans = FarmClanRepository(db)
         self.auth = FarmAuthService(self.accounts)
 
     def list_accounts(self, actor: dict) -> list[sqlite3.Row]:
@@ -124,7 +127,7 @@ class FarmManagementService:
         # 与首页保持相同的“当前场次”口径：优先未结束场次，否则显示最近完成场次。
         from .rounds import FarmRoundService, public_round, public_round_clan
 
-        round_row = FarmRoundService(self.conn).current_round()
+        round_row = FarmRoundService(self.db).current_round()
         round_clan = None
         if round_row is not None:
             round_clan = self.conn.execute(

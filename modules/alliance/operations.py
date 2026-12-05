@@ -13,8 +13,9 @@ import secrets
 import sqlite3
 import uuid
 import re
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Mapping
+from typing import Callable, Mapping
 
 from modules.coc_sync.official.mapper import normalize_tag
 
@@ -1741,27 +1742,28 @@ def grant_alliance_plan(
 def reconcile_expired_plan_grants(
     conn: sqlite3.Connection,
     *,
+    transaction: Callable[..., AbstractContextManager],
     now: datetime | None = None,
 ) -> dict:
     current = _now(now)
     timestamp = _iso(current)
     downgrade_before = _iso(current - timedelta(days=7))
-    rows = conn.execute(
-        f"""SELECT grants.id, grants.alliance_id, grants.plan_code, grants.expires_at
-           FROM alliance_plan_grants AS grants
-           WHERE grants.status='active' AND grants.plan_code IN {TIME_LIMITED_PLAN_SQL}
-             AND grants.expires_at IS NOT NULL
-             AND grants.expires_at <= ?
-           ORDER BY grants.id""",
-        (downgrade_before,),
-    ).fetchall()
     expired = 0
     deactivated = 0
-    free_plan = conn.execute(
-        "SELECT max_clans FROM alliance_plans WHERE plan_code='free' AND status='active'",
-    ).fetchone()
-    free_limit = int(free_plan["max_clans"]) if free_plan else 3
-    with conn:
+    with transaction(write=True):
+        rows = conn.execute(
+            f"""SELECT grants.id, grants.alliance_id, grants.plan_code, grants.expires_at
+               FROM alliance_plan_grants AS grants
+               WHERE grants.status='active' AND grants.plan_code IN {TIME_LIMITED_PLAN_SQL}
+                 AND grants.expires_at IS NOT NULL
+                 AND grants.expires_at <= ?
+               ORDER BY grants.id""",
+            (downgrade_before,),
+        ).fetchall()
+        free_plan = conn.execute(
+            "SELECT max_clans FROM alliance_plans WHERE plan_code='free' AND status='active'",
+        ).fetchone()
+        free_limit = int(free_plan["max_clans"]) if free_plan else 3
         for row in rows:
             conn.execute(
                 "UPDATE alliance_plan_grants SET status='expired', updated_at=? WHERE id=?",

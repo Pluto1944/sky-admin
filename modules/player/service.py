@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Optional
+from contextlib import AbstractContextManager
+from typing import Callable, Optional
 
 from config import MAYBE_LEFT_MONTHS, MEMBERSHIP_LEFT, MEMBERSHIP_MEMBER
 from modules.player.activity import activity_reasons
@@ -27,8 +28,13 @@ from shared.db.connection import now_iso
 
 
 class PlayerService:
-    def __init__(self, repo: PlayerRepository):
+    def __init__(
+        self,
+        repo: PlayerRepository,
+        transaction: Callable[[], AbstractContextManager],
+    ):
         self.repo = repo
+        self.transaction = transaction
 
     # ---- 查询（供 cwl 生成名单、coc_sync 比对、cli 展示用）----
     def get(self, player_tag: str) -> Optional[dict]:
@@ -77,6 +83,7 @@ class PlayerService:
         "报名有 / COC 无"的新人不在 accounts 里，自然不参与状态推断（他还不是正式成员）。
         最后报名月份改由 registrations 按昵称实时派生（repo 的 last_reg_period）。
         """
+        updates = []
         for acc in self.repo.list_all():
             name = acc.get("account_name")
             status = infer_status(
@@ -86,11 +93,17 @@ class PlayerService:
                 maybe_left_months=MAYBE_LEFT_MONTHS,
             )
             if status != acc.get("status"):
-                self.repo.update_status(acc["player_tag"], status)
+                updates.append((acc["player_tag"], status))
+
+        if updates:
+            with self.transaction():
+                for player_tag, status in updates:
+                    self.repo.update_status(player_tag, status)
 
     # ---- 账号历史分维护入口（当前没有自动写入方） ----
     def update_history_score(self, player_tag: str, score: float) -> None:
-        self.repo.update_history_score(player_tag, score)
+        with self.transaction():
+            self.repo.update_history_score(player_tag, score)
 
     # ---- coc_sync 模块更新入口 ----
     def update_from_coc(self, coc_fields: dict) -> None:
@@ -111,16 +124,19 @@ class PlayerService:
                 fields["last_activity_at"] = timestamp
                 fields["last_activity_reason"] = json.dumps(reasons, ensure_ascii=False)
         fields["last_synced_at"] = timestamp
-        self.repo.upsert(fields)
+        with self.transaction():
+            self.repo.upsert(fields)
 
     def mark_activity(self, player_tag: str, at: str, reason: str) -> None:
         account = self.repo.get(player_tag)
         if not account:
             return
         if not account.get("activity_observed_since"):
-            self.repo.upsert({"player_tag": player_tag, "activity_observed_since": at})
+            with self.transaction():
+                self.repo.upsert({"player_tag": player_tag, "activity_observed_since": at})
             return
-        self.repo.mark_activity(player_tag, at, [reason])
+        with self.transaction():
+            self.repo.mark_activity(player_tag, at, [reason])
 
     def list_members_by_clan(self, clan_tags) -> list[dict]:
         """查当前归属于给定部落集合的真实账号（退部对账的候选来源）。"""
@@ -135,14 +151,16 @@ class PlayerService:
         membership_status 置 left；clan_tag/clan_role 显式改写为新部落（查不到则清空）。
         不改动 status（报名维度）与 COC 属性/历史分，两套体系互不干扰。
         """
-        self.repo.set_clan_membership(
-            player_tag, new_clan_tag, new_clan_role, MEMBERSHIP_LEFT
-        )
+        with self.transaction():
+            self.repo.set_clan_membership(
+                player_tag, new_clan_tag, new_clan_role, MEMBERSHIP_LEFT
+            )
 
     def relocate_within_alliance(
         self, player_tag: str, clan_tag: str | None, clan_role: str | None = None
     ) -> None:
         """账号仍在联盟内、但转入了本次未同步的部落时，更新其部落归属（仍视为 member）。"""
-        self.repo.set_clan_membership(
-            player_tag, clan_tag, clan_role, MEMBERSHIP_MEMBER
-        )
+        with self.transaction():
+            self.repo.set_clan_membership(
+                player_tag, clan_tag, clan_role, MEMBERSHIP_MEMBER
+            )

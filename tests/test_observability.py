@@ -323,7 +323,7 @@ def test_report_summarizes_requests_jobs_and_freshness():
 def test_report_summarizes_shadow_queue_without_resource_keys():
     db = Database(":memory:")
     db.init_schema()
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     now = datetime(2026, 10, 7, 1, tzinfo=timezone.utc)
     repo.reconcile_interests(
         [{

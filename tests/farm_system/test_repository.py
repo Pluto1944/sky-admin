@@ -10,7 +10,7 @@ from shared.db.connection import Database
 
 
 def _service(db):
-    return FarmAuthService(FarmAccountRepository(db.conn))
+    return FarmAuthService(FarmAccountRepository(db))
 
 
 def test_farm_core_tables_are_created(db):
@@ -144,7 +144,7 @@ def test_creator_transfer_is_atomic_and_invalidates_both_tokens(db):
         username="admin.one@example.com", display_name="管理员一",
         password="strong-password", role="admin",
     )
-    old_after, new_after = FarmAccountRepository(db.conn).transfer_creator(old["id"], new["id"])
+    old_after, new_after = FarmAccountRepository(db).transfer_creator(old["id"], new["id"])
 
     assert old_after["role"] == "admin"
     assert new_after["role"] == "creator"
@@ -161,7 +161,7 @@ def test_initialize_creator_requires_empty_creator_slot_and_invalidates_token(db
         username="admin.one@example.com", display_name="管理员一",
         password="strong-password", role="admin",
     )
-    repository = FarmAccountRepository(db.conn)
+    repository = FarmAccountRepository(db)
 
     creator = repository.initialize_creator(target["id"])
     repeated = repository.initialize_creator(target["id"])

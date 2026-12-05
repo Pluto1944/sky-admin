@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+from contextlib import AbstractContextManager
+from typing import Callable
 
-from shared.db.connection import now_iso
+from shared.db.connection import Database, now_iso
 
 from .registration import _SETTLEMENT_LOCK
 
@@ -26,19 +27,18 @@ def _reason(value: str) -> str:
 
 
 class FarmCreatorOperations:
-    def __init__(self, conn: sqlite3.Connection, *, before_match_revoke=None):
-        self.conn = conn
+    def __init__(self, db: Database, *, before_match_revoke=None):
+        self.conn = db.conn
+        self.transaction: Callable[..., AbstractContextManager] = db.transaction
         self.before_match_revoke = before_match_revoke
 
     def revoke_match(self, actor: dict, match_id: int, reason: str) -> dict:
         _assert_creator(actor)
         clean_reason = _reason(reason)
         with _SETTLEMENT_LOCK:
-            try:
-                self.conn.execute("BEGIN IMMEDIATE")
+            with self.transaction(write=True):
                 match = self._match(match_id)
                 if match["status"] == "revoked":
-                    self.conn.rollback()
                     return self._public_match(match, reused=True)
                 now = now_iso()
                 self._revoke_match_sql(match, actor, clean_reason, now)
@@ -47,25 +47,19 @@ class FarmCreatorOperations:
                     {"status": "settled"},
                     {"status": "revoked", "reason": clean_reason}, now,
                 )
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
         return self._public_match(self._match(match_id), reused=False)
 
     def cancel_round(self, actor: dict, round_id: int, reason: str) -> dict:
         _assert_creator(actor)
         clean_reason = _reason(reason)
         with _SETTLEMENT_LOCK:
-            try:
-                self.conn.execute("BEGIN IMMEDIATE")
+            with self.transaction(write=True):
                 round_row = self.conn.execute(
                     "SELECT * FROM farm_rounds WHERE id = ?", (int(round_id),)
                 ).fetchone()
                 if round_row is None:
                     raise LookupError("互刷场次不存在")
                 if round_row["status"] == "cancelled":
-                    self.conn.rollback()
                     return {"round_id": int(round_id), "status": "cancelled", "reused": True}
                 now = now_iso()
                 matches = self.conn.execute(
@@ -89,18 +83,13 @@ class FarmCreatorOperations:
                     {"status": "cancelled", "reason": clean_reason,
                      "revoked_match_count": len(matches)}, now,
                 )
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
         return {"round_id": int(round_id), "status": "cancelled", "reused": False}
 
     def reopen_match(self, actor: dict, match_id: int) -> dict:
         """Explicitly make both sides of a revoked match registerable again."""
         _assert_creator(actor)
         with _SETTLEMENT_LOCK:
-            try:
-                self.conn.execute("BEGIN IMMEDIATE")
+            with self.transaction(write=True):
                 match = self._match(match_id)
                 if match["status"] != "revoked":
                     raise ValueError("只有已撤销的匹配可以重新开放")
@@ -126,7 +115,6 @@ class FarmCreatorOperations:
                         (str(match_id),),
                     ).fetchone()
                     if reopened:
-                        self.conn.rollback()
                         return {
                             "match_id": int(match_id),
                             "round_id": int(match["round_id"]),
@@ -169,10 +157,6 @@ class FarmCreatorOperations:
                     {"status": "reopened", "clan_ids": clan_ids,
                      "round_status": next_status}, now,
                 )
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
         return {
             "match_id": int(match_id),
             "round_id": int(match["round_id"]),

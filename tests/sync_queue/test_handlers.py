@@ -35,7 +35,7 @@ def test_clan_context_accepts_active_farm_validation_interest(tmp_path, monkeypa
     path = tmp_path / "farm-sync.db"
     db = Database(str(path))
     db.init_schema()
-    SyncQueueRepository(db.conn).upsert_interest(
+    SyncQueueRepository(db.conn, db.transaction).upsert_interest(
         source_type="farm_clan_request",
         source_key=f"account:1:tag:{tag}",
         resource_type="clan_profile",

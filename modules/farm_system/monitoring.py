@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 from modules.coc_sync.current_war import normalize_current_war
-from shared.db.connection import now_iso
+from shared.db.connection import Database, now_iso
 
 from .management import FarmPermissionError, _assert_manager
 from .rounds import FINAL_REGISTRATION_STATUSES, public_round
@@ -39,7 +41,7 @@ def _next_check_at(round_scheduled_at: str, status: str, checked_at: datetime) -
 
 
 def save_monitor_snapshot(
-    conn: sqlite3.Connection,
+    db: Database,
     *,
     round_id: int,
     clan_id: int,
@@ -47,6 +49,7 @@ def save_monitor_snapshot(
     source: str,
     checked_at: str | None = None,
 ) -> None:
+    conn = db.conn
     checked_text = checked_at or now_iso()
     checked = _parse_iso(checked_text) or datetime.now(timezone.utc)
     round_row = conn.execute(
@@ -60,7 +63,7 @@ def save_monitor_snapshot(
     opponent = normalized.get("opponent") or {}
     official_time = normalized.get("preparation_start_time")
     next_check = _next_check_at(round_row["scheduled_at"], status, checked)
-    with conn:
+    with db.transaction(write=True):
         conn.execute(
             """INSERT INTO farm_round_monitors
                (round_id, clan_id, war_status, opponent_tag, opponent_name,
@@ -87,7 +90,7 @@ def save_monitor_snapshot(
 
 
 def save_monitor_error(
-    conn: sqlite3.Connection,
+    db: Database,
     *,
     round_id: int,
     clan_id: int,
@@ -96,7 +99,7 @@ def save_monitor_error(
     checked_at: str | None = None,
 ) -> None:
     save_monitor_snapshot(
-        conn,
+        db,
         round_id=round_id,
         clan_id=clan_id,
         normalized={"status": "error", "error": str(error or "")[:500]},
@@ -106,8 +109,10 @@ def save_monitor_error(
 
 
 class FarmMonitoringService:
-    def __init__(self, conn: sqlite3.Connection, coc_client=None):
-        self.conn = conn
+    def __init__(self, db: Database, coc_client=None):
+        self.db = db
+        self.conn = db.conn
+        self.transaction: Callable[..., AbstractContextManager] = db.transaction
         self.coc_client = coc_client
 
     def _current_active_round(self):
@@ -142,7 +147,7 @@ class FarmMonitoringService:
         scheduled = _parse_iso(round_row["scheduled_at"]) or datetime.now(timezone.utc)
         first_check = (scheduled + timedelta(minutes=5)).isoformat(timespec="seconds")
         now = now_iso()
-        with self.conn:
+        with self.transaction(write=True):
             self.conn.execute(
                 """INSERT OR IGNORE INTO farm_round_monitors
                    (round_id, clan_id, war_status, next_check_at, created_at, updated_at)
@@ -411,7 +416,7 @@ class FarmMonitoringService:
         self.ensure_round_rows(round_row)
         now = now_iso()
         placeholders = ",".join("?" for _ in REFRESHABLE_WAR_STATUSES)
-        with self.conn:
+        with self.transaction(write=True):
             cursor = self.conn.execute(
                 f"""UPDATE farm_round_monitors
                     SET next_check_at = ?, updated_at = ?
@@ -463,7 +468,7 @@ class FarmMonitoringService:
                     current_text,
                 )
                 save_monitor_snapshot(
-                    self.conn,
+                    self.db,
                     round_id=int(round_row["id"]),
                     clan_id=int(row["clan_id"]),
                     normalized=normalized,
@@ -473,7 +478,7 @@ class FarmMonitoringService:
                 success += 1
             except Exception as exc:  # 单个部落失败不能中断整批
                 save_monitor_error(
-                    self.conn,
+                    self.db,
                     round_id=int(round_row["id"]),
                     clan_id=int(row["clan_id"]),
                     error=str(exc),

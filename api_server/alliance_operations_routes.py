@@ -218,7 +218,8 @@ def create_alliance_managed_clan(
             "SELECT id FROM wechat_users WHERE openid=?", (user["openid"],),
         ).fetchone()
         initialization = enqueue_initialization(
-            db.conn, alliance_id=alliance_id, clan_tag=clan["clan_tag"],
+            db.conn, transaction=db.transaction,
+            alliance_id=alliance_id, clan_tag=clan["clan_tag"],
             actor_user_id=int(actor["id"]),
         )
         return {"clan": clan, "initialization": initialization}
@@ -254,7 +255,7 @@ def update_alliance_managed_clan(
             db.conn, user["openid"], alliance_id, clan_tag,
             category=payload.category, clan_name=payload.clan_name,
         )
-        reconcile_sync_targets(db.conn)
+        reconcile_sync_targets(db.conn, transaction=db.transaction)
         return clan
     except AllianceOperationError as exc:
         raise _error(exc) from exc
@@ -269,7 +270,7 @@ def delete_alliance_managed_clan(
 ):
     try:
         result = remove_managed_clan(db.conn, user["openid"], alliance_id, clan_tag)
-        reconcile_sync_targets(db.conn)
+        reconcile_sync_targets(db.conn, transaction=db.transaction)
         return result
     except AllianceOperationError as exc:
         raise _error(exc) from exc
@@ -294,6 +295,7 @@ def refresh_alliance_managed_clan(
             raise AllianceOperationError("当前套餐使用自动刷新，无需手动提交", status_code=409)
         results = request_manual_refresh(
             db.conn, user["openid"], alliance_id, clan_tag,
+            transaction=db.transaction,
             resource_types=payload.resource_types,
         )
         return {
@@ -608,7 +610,8 @@ def platform_create_alliance_managed_clan(
             "SELECT id FROM wechat_users WHERE openid=?", (user["openid"],),
         ).fetchone()
         initialization = enqueue_initialization(
-            db.conn, alliance_id=alliance_id, clan_tag=clan["clan_tag"],
+            db.conn, transaction=db.transaction,
+            alliance_id=alliance_id, clan_tag=clan["clan_tag"],
             actor_user_id=int(actor["id"]),
         )
         return {"clan": clan, "initialization": initialization}
@@ -644,7 +647,7 @@ def platform_update_alliance_managed_clan(
             db.conn, user["openid"], alliance_id, clan_tag,
             category=payload.category, clan_name=payload.clan_name, platform=True,
         )
-        reconcile_sync_targets(db.conn)
+        reconcile_sync_targets(db.conn, transaction=db.transaction)
         return clan
     except AllianceOperationError as exc:
         raise _error(exc) from exc
@@ -661,7 +664,7 @@ def platform_delete_alliance_managed_clan(
         result = remove_managed_clan(
             db.conn, user["openid"], alliance_id, clan_tag, platform=True,
         )
-        reconcile_sync_targets(db.conn)
+        reconcile_sync_targets(db.conn, transaction=db.transaction)
         return result
     except AllianceOperationError as exc:
         raise _error(exc) from exc
@@ -745,7 +748,7 @@ def platform_delete_alliance(
     except AllianceOperationError as exc:
         raise _error(exc) from exc
     try:
-        reconcile_sync_targets(db.conn)
+        reconcile_sync_targets(db.conn, transaction=db.transaction)
         result["sync_reconcile"] = "complete"
     except Exception:  # noqa: BLE001 - archive is committed; planner will converge later
         result["sync_reconcile"] = "pending"

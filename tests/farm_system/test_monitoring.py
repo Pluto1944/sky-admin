@@ -21,7 +21,7 @@ def test_round_creation_seeds_monitor_and_overview(db):
         "SELECT COUNT(*) FROM farm_round_monitors WHERE round_id = ?",
         (round_row["id"],),
     ).fetchone()[0]
-    overview = FarmMonitoringService(db.conn).overview(creator)
+    overview = FarmMonitoringService(db).overview(creator)
 
     assert count == 2
     assert overview["war"] == {
@@ -38,7 +38,7 @@ def test_round_creation_seeds_monitor_and_overview(db):
 def test_monitor_overview_and_filtered_list_use_separate_status_dimensions(db):
     creator, first, _, clan_a, clan_b, round_row = _setup_pair(db)
     save_monitor_snapshot(
-        db.conn,
+        db,
         round_id=round_row["id"],
         clan_id=clan_a["id"],
         normalized={
@@ -49,7 +49,7 @@ def test_monitor_overview_and_filtered_list_use_separate_status_dimensions(db):
         source="test",
     )
     save_monitor_error(
-        db.conn,
+        db,
         round_id=round_row["id"],
         clan_id=clan_b["id"],
         error="temporary",
@@ -63,7 +63,7 @@ def test_monitor_overview_and_filtered_list_use_separate_status_dimensions(db):
     )
     db.conn.commit()
 
-    service = FarmMonitoringService(db.conn)
+    service = FarmMonitoringService(db)
     overview = service.overview(creator)
     detected = service.list_clans(creator, status_filter="war_detected")
     unregistered = service.list_clans(
@@ -83,7 +83,7 @@ def test_monitor_overview_and_filtered_list_use_separate_status_dimensions(db):
 def test_only_super_admin_can_request_monitor_refresh(db):
     creator, first, _, _, _, round_row = _setup_pair(db)
     admin = dict(_account(db, "admin.one", "admin"))
-    service = FarmMonitoringService(db.conn)
+    service = FarmMonitoringService(db)
 
     with pytest.raises(FarmPermissionError):
         service.request_refresh(admin, round_row["id"])
@@ -103,7 +103,7 @@ def test_completed_round_cannot_queue_monitor_refresh(db):
     )
     db.conn.commit()
 
-    service = FarmMonitoringService(db.conn)
+    service = FarmMonitoringService(db)
     overview = service.overview(creator, round_row["id"])
 
     assert overview["can_refresh"] is False
@@ -114,7 +114,7 @@ def test_completed_round_cannot_queue_monitor_refresh(db):
 def test_monitor_job_processes_a_bounded_due_batch(db):
     creator, _, _, _, _, round_row = _setup_pair(db)
     client = FakeCocClient(_war("#AAA", "#BBB"))
-    result = FarmMonitoringService(db.conn, client).run_due(
+    result = FarmMonitoringService(db, client).run_due(
         now=datetime(2026, 10, 12, 3, 20, tzinfo=timezone.utc),
         limit=1,
     )
@@ -132,7 +132,7 @@ def test_monitor_job_processes_a_bounded_due_batch(db):
 def test_registration_immediately_updates_monitor_cache(db):
     creator, first, _, clan_a, _, round_row = _setup_pair(db)
     FarmRegistrationService(
-        db.conn,
+        db,
         FakeCocClient(_war("#AAA", "#OUTSIDE")),
     ).register(first, round_row["id"], "#AAA")
 

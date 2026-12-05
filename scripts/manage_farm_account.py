@@ -58,7 +58,7 @@ def main() -> int:
     ensure_farm_system_schema(Path(args.db_path))
     db = Database(args.db_path)
     try:
-        repository = FarmAccountRepository(db.conn)
+        repository = FarmAccountRepository(db)
         service = FarmAuthService(repository)
         if args.command == "create":
             account = service.create_account(

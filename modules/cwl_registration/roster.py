@@ -630,23 +630,24 @@ class LeagueArranger:
 
         # 重跑时先清空本期旧结果，确保新黑名单、排除名单和缺失人员不会
         # 残留上一次的 league_type / rank_order / team_info。
-        self.reg_repo.clear_arrangements(period)
+        with self.player_service.transaction():
+            self.reg_repo.clear_arrangements(period)
 
-        # 回写最终 rank_order 到 DB（此前 update_arrangement 写入的是初次排序的位次）
-        for item in ordered_with_team:
-            if item.get("reg_id") is not None:
-                self.reg_repo.update_arrangement(
-                    item["reg_id"], item.get("league_type", ""), item["rank_order"]
-                )
+            # 回写最终 rank_order 到 DB（此前 update_arrangement 写入的是初次排序的位次）
+            for item in ordered_with_team:
+                if item.get("reg_id") is not None:
+                    self.reg_repo.update_arrangement(
+                        item["reg_id"], item.get("league_type", ""), item["rank_order"]
+                    )
 
-        # 回写 team_info（格式: "{team_index} {team_alias} {coc_name} {clan_tag}"）
-        for item in ordered_with_team:
-            name = item.get("account_name") or ""
-            reg_team_info = team_reg_info_map.get(name)
-            if item.get("reg_id") is not None and reg_team_info:
-                self.reg_repo.update_team_info(
-                    item["reg_id"], reg_team_info
-                )
+            # 回写 team_info（格式: "{team_index} {team_alias} {coc_name} {clan_tag}"）
+            for item in ordered_with_team:
+                name = item.get("account_name") or ""
+                reg_team_info = team_reg_info_map.get(name)
+                if item.get("reg_id") is not None and reg_team_info:
+                    self.reg_repo.update_team_info(
+                        item["reg_id"], reg_team_info
+                    )
 
         # 打印升降级日志
         if movements:

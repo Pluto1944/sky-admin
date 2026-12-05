@@ -1,6 +1,6 @@
 """cwl_registration 数据访问层：registrations 表。
 
-只负责 registrations 表的读写，参数绑定 SQL，持有 shared.db 的共享连接。
+只负责 registrations 表的读写，参数绑定 SQL，持有 shared.db 注入的连接，不拥有提交权。
 B 方案下 registrations 是"报名事实的自包含源"：以 account_name（报名昵称）为主标识，
 (account_name, period) 唯一，重复导入时覆盖更新；player_tag 仅为命中真实账号时的
 关联缓存（可空、无 FK）。
@@ -50,13 +50,11 @@ class RegistrationRepository:
                 reg.get("player_tag"),
             ),
         )
-        self.conn.commit()
         return cur.lastrowid
 
     def delete_period(self, period: str) -> int:
         """删除指定月份的报名快照，避免完整导入后残留旧账号。"""
         cur = self.conn.execute("DELETE FROM registrations WHERE period = ?", (period,))
-        self.conn.commit()
         return cur.rowcount
 
     def get_registrations(self, period: str) -> list[dict]:
@@ -86,7 +84,6 @@ class RegistrationRepository:
             "UPDATE registrations SET league_type = ?, rank_order = ? WHERE id = ?",
             (league_type, rank_order, reg_id),
         )
-        self.conn.commit()
 
     def clear_arrangements(self, period: str) -> int:
         """清空本期旧编排，避免重跑后被过滤账号保留历史队伍。"""
@@ -98,7 +95,6 @@ class RegistrationRepository:
             """,
             (period,),
         )
-        self.conn.commit()
         return cur.rowcount
 
     def update_team_info(self, reg_id: int, team_info: str) -> None:
@@ -107,4 +103,3 @@ class RegistrationRepository:
             "UPDATE registrations SET team_info = ? WHERE id = ?",
             (team_info, reg_id),
         )
-        self.conn.commit()

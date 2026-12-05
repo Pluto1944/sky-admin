@@ -65,7 +65,7 @@ def _initialize_worker_database(
     max_attempts: int = 6,
 ) -> None:
     """Retry transient startup contention instead of entering a systemd crash loop."""
-    queue = SyncQueueRepository(runtime_db.conn)
+    queue = SyncQueueRepository(runtime_db.conn, runtime_db.transaction)
     for attempt in range(max_attempts):
         try:
             interrupt_running_job_runs(
@@ -116,7 +116,7 @@ class SyncWorker:
         self.poll_seconds = max(0.2, float(poll_seconds))
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
         self.db = Database(config.DB_PATH)
-        self.queue = SyncQueueRepository(self.db.conn)
+        self.queue = SyncQueueRepository(self.db.conn, self.db.transaction)
         self.executor = ThreadPoolExecutor(
             max_workers=self.concurrency,
             thread_name_prefix="sync-worker",

@@ -19,12 +19,26 @@ api_server/
 ├── auth.py            # JWT 认证工具（生成/解析 token、require_user 依赖）
 ├── farm_system_auth.py   # 互刷系统独立 JWT 与账号状态复核
 ├── farm_system_routes.py # 互刷系统独立认证 API（默认关闭）
-├── deps.py            # 依赖注入（Database、PlayerRepository 单例）
+├── deps.py            # 依赖注入（请求级 Database、PlayerRepository）
 ├── routes.py          # 迁移期遗留单联盟 API
 ├── alliance_routes.py # M2 带联盟上下文和字段权限的新 API
 ├── alliance_operations_routes.py # M6-M9 分享、人工认证、成员/套餐与平台运营 API
 └── __init__.py
 ```
+
+---
+
+## 数据库连接生命周期
+
+文件数据库由 `get_db` 按 API 请求创建并在请求结束时关闭；同一请求中的
+`PlayerRepository` 和显式注入的 `Database` 共用这条连接。Schema bootstrap 只在每个
+API 进程首次访问主库时执行一次，后续请求不重复迁移。`:memory:` 测试库例外，保留进程级
+连接以维持测试数据共享。
+
+请求级连接用于避免多个并发请求在同一个 SQLite Connection 上交错执行，也为后续连接池与
+PostgreSQL 适配建立生命周期边界。`PlayerRepository` 已由 `PlayerService` 统一事务提交与
+回滚；其他 Repository 仍有自行提交的旧行为，事务所有权尚未全局统一，不能据此认为
+PostgreSQL 适配已完成。
 
 ---
 

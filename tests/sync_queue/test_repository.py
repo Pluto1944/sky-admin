@@ -27,7 +27,7 @@ def _build_targets(repo: SyncQueueRepository, interests: list[dict]) -> None:
 
 
 def test_reconcile_and_target_aggregation_globally_deduplicates(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     result = repo.reconcile_interests(
         [
             _interest("alliance-1", "#2QQ", "scheduled", 1800),
@@ -64,7 +64,7 @@ def test_reconcile_and_target_aggregation_globally_deduplicates(db):
 
 
 def test_shadow_planning_is_due_based_and_does_not_create_live_work(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(repo, [_interest("one", "#2QQ", "realtime", 120)])
 
     first = repo.plan_due_tasks(mode="shadow", now=NOW)
@@ -82,7 +82,7 @@ def test_shadow_planning_is_due_based_and_does_not_create_live_work(db):
 
 
 def test_claim_respects_priority_and_retry_backoff(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(
         repo,
         [
@@ -134,7 +134,7 @@ def test_claim_respects_priority_and_retry_backoff(db):
 
 
 def test_expired_lease_is_recovered_and_owner_is_enforced(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(repo, [_interest("one", "#2QQ", "interactive", 600)])
     repo.set_target_modes(("current_war",), now=NOW)
     task = repo.plan_due_tasks(mode="live", now=NOW)[0]
@@ -156,7 +156,7 @@ def test_expired_lease_is_recovered_and_owner_is_enforced(db):
 
 
 def test_worker_restart_interrupts_running_task_without_waiting_for_lease(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(repo, [_interest("one", "#2QQ", "interactive", 600)])
     repo.set_target_modes(("current_war",), now=NOW)
     task = repo.plan_due_tasks(mode="live", now=NOW)[0]
@@ -176,7 +176,7 @@ def test_worker_restart_interrupts_running_task_without_waiting_for_lease(db):
 
 
 def test_retryable_failure_stops_at_max_attempts(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(repo, [_interest("one", "#2QQ", "realtime", 120)])
     repo.set_target_modes(("current_war",), now=NOW)
     task = repo.plan_due_tasks(mode="live", now=NOW, max_attempts=2)[0]
@@ -200,7 +200,7 @@ def test_retryable_failure_stops_at_max_attempts(db):
 
 
 def test_stale_interest_deactivates_target_and_cancels_pending_live_task(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(repo, [_interest("one", "#2QQ", "scheduled", 300)])
     repo.set_target_modes(("current_war",), now=NOW)
     task = repo.plan_due_tasks(mode="live", now=NOW)[0]
@@ -217,7 +217,7 @@ def test_stale_interest_deactivates_target_and_cancels_pending_live_task(db):
 
 
 def test_mode_transition_is_immediately_due_and_rollback_cancels_pending(db):
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     _build_targets(repo, [_interest("one", "#2QQ", "scheduled", 3600)])
     repo.plan_due_tasks(mode="shadow", now=NOW)
 

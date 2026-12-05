@@ -13,7 +13,7 @@ from modules.farm_system.service import FarmAuthService
 
 
 def _account(db, username: str, role: str):
-    return dict(FarmAuthService(FarmAccountRepository(db.conn)).create_account(
+    return dict(FarmAuthService(FarmAccountRepository(db)).create_account(
         username=f"{username}@example.com",
         display_name=username,
         password="strong-password",
@@ -39,7 +39,7 @@ def test_new_clan_validation_queues_live_profile_sync(db, monkeypatch):
     creator = _account(db, "creator", "creator")
     member = _account(db, "member", "member")
 
-    result = FarmClanSyncService(db.conn).request(creator, "2QQ", member["id"])
+    result = FarmClanSyncService(db).request(creator, "2QQ", member["id"])
 
     assert result["status"] == "syncing"
     assert result["task_status"] == "pending"
@@ -57,7 +57,7 @@ def test_clan_validation_becomes_ready_only_after_official_cache(db, monkeypatch
     monkeypatch.setenv("SYNC_QUEUE_LIVE_TYPES", "clan_profile")
     creator = _account(db, "creator", "creator")
     member = _account(db, "member", "member")
-    service = FarmClanSyncService(db.conn)
+    service = FarmClanSyncService(db)
     service.request(creator, "#2QQ", member["id"])
 
     assert service.status(creator, "#2QQ", member["id"])["status"] == "syncing"
@@ -74,7 +74,7 @@ def test_cached_profile_skips_new_sync_task_and_member_cannot_request(db, monkey
     creator = _account(db, "creator", "creator")
     member = _account(db, "member", "member")
     _profile(db)
-    service = FarmClanSyncService(db.conn)
+    service = FarmClanSyncService(db)
 
     ready = service.request(creator, "#2QQ", member["id"])
     assert ready["status"] == "ready"
@@ -93,14 +93,14 @@ def test_detail_open_queues_only_stale_source_and_farm_opponent_profiles(
     opponent_owner = dict(_account(db, "opponent", "member"))
     _profile(db, tag="#2QQ", name="本方部落")
     _profile(db, tag="#9PY", name="互刷对手")
-    management = FarmManagementService(db.conn)
+    management = FarmManagementService(db)
     source = management.create_clan(
         creator, {"clan_tag": "#2QQ", "account_id": member["id"]}
     )
     management.create_clan(
         creator, {"clan_tag": "#9PY", "account_id": opponent_owner["id"]}
     )
-    round_row = FarmRoundService(db.conn).create_round(
+    round_row = FarmRoundService(db).create_round(
         creator, {"scheduled_at": "2026-10-25T20:20:00+08:00"}
     )
     db.conn.execute(
@@ -113,7 +113,7 @@ def test_detail_open_queues_only_stale_source_and_farm_opponent_profiles(
     db.conn.commit()
 
     now = datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc)
-    result = FarmClanSyncService(db.conn).request_detail_profiles(
+    result = FarmClanSyncService(db).request_detail_profiles(
         member, "#2QQ", now=now
     )
 
@@ -134,10 +134,10 @@ def test_detail_open_respects_six_hour_profile_ttl_and_global_dedupe(db, monkeyp
     creator = dict(_account(db, "creator", "creator"))
     member = dict(_account(db, "member", "member"))
     _profile(db, tag="#2QQ", name="本方部落")
-    FarmManagementService(db.conn).create_clan(
+    FarmManagementService(db).create_clan(
         creator, {"clan_tag": "#2QQ", "account_id": member["id"]}
     )
-    service = FarmClanSyncService(db.conn)
+    service = FarmClanSyncService(db)
     cached_at = datetime(2026, 10, 22, 0, 0, tzinfo=timezone.utc)
 
     fresh = service.request_detail_profiles(
@@ -165,12 +165,12 @@ def test_detail_profile_refresh_uses_same_clan_access_control(db, monkeypatch):
     member = dict(_account(db, "member", "member"))
     outsider = dict(_account(db, "outsider", "member"))
     _profile(db, tag="#2QQ", name="本方部落")
-    FarmManagementService(db.conn).create_clan(
+    FarmManagementService(db).create_clan(
         creator, {"clan_tag": "#2QQ", "account_id": member["id"]}
     )
 
     with pytest.raises(FarmPermissionError):
-        FarmClanSyncService(db.conn).request_detail_profiles(
+        FarmClanSyncService(db).request_detail_profiles(
             outsider,
             "#2QQ",
             now=datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc),

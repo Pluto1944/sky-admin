@@ -6,7 +6,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from shared.db.connection import now_iso
+from shared.db.connection import Database, now_iso
 
 from .management import FarmPermissionError, _assert_manager
 
@@ -91,8 +91,9 @@ def public_bound_clan(row: sqlite3.Row) -> dict:
 
 
 class FarmRoundService:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
+    def __init__(self, db: Database):
+        self.db = db
+        self.conn = db.conn
 
     def current_round(self) -> sqlite3.Row | None:
         placeholders = ",".join("?" for _ in ACTIVE_ROUND_STATUSES)
@@ -126,7 +127,7 @@ class FarmRoundService:
         if not candidates:
             raise ValueError("没有可加入场次的启用互刷部落")
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             cursor = self.conn.execute(
                 """INSERT INTO farm_rounds
                    (scheduled_at, business_time_kind, status, created_by, created_at, updated_at)
@@ -188,7 +189,7 @@ class FarmRoundService:
         if next_status not in {"scheduled", "open"}:
             raise ValueError("F3 只允许把场次设为 scheduled 或 open")
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_rounds
                    SET scheduled_at = ?, business_time_kind = ?, status = ?, updated_at = ?

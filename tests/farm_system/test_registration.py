@@ -33,7 +33,7 @@ class FakeCocClient:
 
 def _account(db, username: str, role: str = "member"):
     email = username if "@" in username else f"{username}@example.com"
-    return FarmAuthService(FarmAccountRepository(db.conn)).create_account(
+    return FarmAuthService(FarmAccountRepository(db)).create_account(
         username=email,
         display_name=username,
         password="strong-password",
@@ -42,7 +42,7 @@ def _account(db, username: str, role: str = "member"):
 
 
 def _clan(db, actor, owner, tag, name):
-    return FarmClanRepository(db.conn).create_clan(
+    return FarmClanRepository(db).create_clan(
         clan_tag=tag,
         clan_name=name,
         account_id=owner["id"],
@@ -54,7 +54,7 @@ def _open_round(
     db, creator, *, kind="preparation_start",
     scheduled_at="2026-10-12T11:15:00+08:00",
 ):
-    service = FarmRoundService(db.conn)
+    service = FarmRoundService(db)
     row = service.create_round(
         creator,
         {"scheduled_at": scheduled_at, "business_time_kind": kind},
@@ -104,7 +104,7 @@ def test_f0_sample_accepts_search_time_against_preparation_start(db):
     )
     payload = _war("#R88U8", "#U2UL", prep_time="20261010T031139.000Z")
 
-    result = FarmRegistrationService(db.conn, FakeCocClient(payload)).register(
+    result = FarmRegistrationService(db, FakeCocClient(payload)).register(
         first, round_row["id"], "#R88U8"
     )
     assert result["registration_status"] == "internal_matched"
@@ -113,7 +113,7 @@ def test_f0_sample_accepts_search_time_against_preparation_start(db):
 def test_internal_match_settles_both_sides_and_is_idempotent(db):
     _, first, second, clan_a, clan_b, round_row = _setup_pair(db)
     client = FakeCocClient(_war("#AAA", "#BBB"))
-    service = FarmRegistrationService(db.conn, client, choose_tie_winner=lambda pair: pair[0])
+    service = FarmRegistrationService(db, client, choose_tie_winner=lambda pair: pair[0])
 
     result = service.register(first, round_row["id"], "#AAA")
     repeated = service.register(first, round_row["id"], "#AAA")
@@ -131,6 +131,30 @@ def test_internal_match_settles_both_sides_and_is_idempotent(db):
     assert db.conn.execute("SELECT time_locked_at FROM farm_rounds").fetchone()[0]
 
 
+def test_registration_settlement_joins_outer_database_transaction(db):
+    _, first, _, clan_a, clan_b, round_row = _setup_pair(db)
+    service = FarmRegistrationService(
+        db, FakeCocClient(_war("#AAA", "#BBB")),
+        choose_tie_winner=lambda pair: pair[0],
+    )
+
+    with pytest.raises(RuntimeError, match="outer operation failed"):
+        with db.transaction(write=True):
+            result = service.register(first, round_row["id"], "#AAA")
+            assert result["registration_status"] == "internal_matched"
+            raise RuntimeError("outer operation failed")
+
+    assert db.conn.execute("SELECT COUNT(*) FROM farm_matches").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM farm_score_ledger").fetchone()[0] == 0
+    assert [
+        db.conn.execute("SELECT score FROM farm_clans WHERE id = ?", (clan_id,)).fetchone()[0]
+        for clan_id in (clan_a["id"], clan_b["id"])
+    ] == [-1, 2]
+    assert {
+        row[0] for row in db.conn.execute("SELECT registration_status FROM farm_round_clans")
+    } == {"not_registered"}
+
+
 def test_equal_score_random_is_saved_once(db):
     _, first, _, _, _, round_row = _setup_pair(db, score_a=0, score_b=0)
     calls = []
@@ -140,7 +164,7 @@ def test_equal_score_random_is_saved_once(db):
         return pair[1]
 
     client = FakeCocClient(_war("#AAA", "#BBB"))
-    service = FarmRegistrationService(db.conn, client, choose_tie_winner=choose)
+    service = FarmRegistrationService(db, client, choose_tie_winner=choose)
     first_result = service.register(first, round_row["id"], "#AAA")
     second_result = service.register(first, round_row["id"], "#AAA")
 
@@ -159,7 +183,7 @@ def test_external_opponent_is_final_without_score_change(db):
     db.conn.commit()
     round_row = _open_round(db, creator)
     result = FarmRegistrationService(
-        db.conn, FakeCocClient(_war("#AAA", "#OUTSIDE"))
+        db, FakeCocClient(_war("#AAA", "#OUTSIDE"))
     ).register(member, round_row["id"], "#AAA")
 
     assert result["registration_status"] == "match_failed"
@@ -183,7 +207,7 @@ def test_retryable_results_never_change_score(db, payload, error, expected):
     clan = _clan(db, creator, member, "#AAA", "一部落")
     round_row = _open_round(db, creator)
     result = FarmRegistrationService(
-        db.conn, FakeCocClient(payload, error=error)
+        db, FakeCocClient(payload, error=error)
     ).register(member, round_row["id"], "#AAA")
 
     assert result["registration_status"] == expected
@@ -196,7 +220,7 @@ def test_member_cannot_register_another_accounts_clan(db):
     _, first, second, _, _, round_row = _setup_pair(db)
     client = FakeCocClient(_war("#BBB", "#AAA"))
     with pytest.raises(RegistrationError) as exc:
-        FarmRegistrationService(db.conn, client).register(first, round_row["id"], "#BBB")
+        FarmRegistrationService(db, client).register(first, round_row["id"], "#BBB")
     assert exc.value.status_code == 404
     assert client.calls == 0
 
@@ -204,7 +228,7 @@ def test_member_cannot_register_another_accounts_clan(db):
 def test_creator_can_register_for_target_account_and_is_recorded_as_operator(db):
     creator, first, _, clan_a, _, round_row = _setup_pair(db)
     result = FarmRegistrationService(
-        db.conn,
+        db,
         FakeCocClient(_war("#AAA", "#OUTSIDE")),
     ).register_for_account(creator, first["id"], round_row["id"], "#AAA")
 
@@ -226,7 +250,7 @@ def test_only_creator_can_register_for_target_account(db):
     client = FakeCocClient(_war("#AAA", "#BBB"))
 
     with pytest.raises(RegistrationError) as exc:
-        FarmRegistrationService(db.conn, client).register_for_account(
+        FarmRegistrationService(db, client).register_for_account(
             second, first["id"], round_row["id"], "#AAA"
         )
 
@@ -241,7 +265,7 @@ def test_second_ledger_failure_rolls_back_whole_settlement(db):
         raise RuntimeError("injected ledger failure")
 
     service = FarmRegistrationService(
-        db.conn, FakeCocClient(_war("#AAA", "#BBB")), before_second_ledger=fail
+        db, FakeCocClient(_war("#AAA", "#BBB")), before_second_ledger=fail
     )
     with pytest.raises(RuntimeError, match="injected"):
         service.register(first, round_row["id"], "#AAA")
@@ -270,7 +294,7 @@ def test_concurrent_registration_creates_one_match(tmp_path):
         database = Database(str(path))
         try:
             service = FarmRegistrationService(
-                database.conn,
+                database,
                 FakeCocClient(_war("#AAA", "#BBB"), barrier=barrier),
                 choose_tie_winner=lambda pair: pair[0],
             )

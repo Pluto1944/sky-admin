@@ -26,6 +26,22 @@ def test_repeated_schema_initialization_does_not_rewrite_schema(tmp_path):
         db.close()
 
 
+def test_write_transaction_uses_shared_manager_and_nested_savepoint():
+    db = Database(":memory:")
+    statements = []
+    db.conn.set_trace_callback(statements.append)
+    try:
+        with db.transaction(write=True):
+            with db.transaction(write=False):
+                db.conn.execute("SELECT 1")
+
+        assert "BEGIN IMMEDIATE" in statements
+        assert any(statement.startswith("SAVEPOINT uow_") for statement in statements)
+        assert any(statement.startswith("RELEASE SAVEPOINT uow_") for statement in statements)
+    finally:
+        db.close()
+
+
 def test_concurrent_schema_initialization_is_serialized(tmp_path):
     db_path = str(tmp_path / "concurrent.sqlite3")
     startup_barrier = Barrier(6)
@@ -76,7 +92,7 @@ def test_schema_initialization_repairs_only_drifted_triggers(tmp_path):
         db.close()
 
 
-def test_api_does_not_cache_connection_when_schema_init_fails(monkeypatch):
+def test_api_does_not_cache_schema_state_when_init_fails(monkeypatch):
     instances = []
 
     class FakeDatabase:
@@ -94,12 +110,39 @@ def test_api_does_not_cache_connection_when_schema_init_fails(monkeypatch):
     monkeypatch.setattr(deps, "Database", FakeDatabase)
     monkeypatch.setattr(deps, "_get_db_path", lambda: "unused.sqlite3")
     monkeypatch.setattr(deps, "_db", None)
-    monkeypatch.setattr(deps, "_repo", None)
+    monkeypatch.setattr(deps, "_initialized_paths", set())
 
     with pytest.raises(RuntimeError, match="temporary schema lock"):
-        deps.get_db()
-    assert deps._db is None
+        next(deps.get_db())
+    assert deps._initialized_paths == set()
     assert instances[0].closed
 
-    assert deps.get_db() is instances[1]
-    assert deps._db is instances[1]
+    request = deps.get_db()
+    assert next(request) is instances[2]
+    assert deps._initialized_paths
+    request.close()
+    assert instances[2].closed
+
+
+def test_api_uses_distinct_file_connections_per_request(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "request-scoped.sqlite3")
+    monkeypatch.setattr(deps, "_get_db_path", lambda: db_path)
+    monkeypatch.setattr(deps, "_initialized_paths", set())
+
+    first_request = deps.get_db()
+    first_db = next(first_request)
+    second_request = deps.get_db()
+    second_db = next(second_request)
+    try:
+        assert first_db is not second_db
+        assert first_db.conn is not second_db.conn
+        assert deps.get_repo(first_db).conn is first_db.conn
+        assert first_db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='accounts'"
+        ).fetchone()
+        assert second_db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='accounts'"
+        ).fetchone()
+    finally:
+        first_request.close()
+        second_request.close()

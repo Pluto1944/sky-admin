@@ -484,17 +484,31 @@ def test_premium_expiry_downgrades_sync_and_preserves_rows(ops):
         db.conn, "operator", alliance_id, plan_code="premium",
         expires_at=expiry.isoformat(), now=NOW,
     )
-    before = SyncPlanner(db.conn)._clan_interests(NOW)
+    before = SyncPlanner(db.conn, db.transaction)._clan_interests(NOW)
     assert {item["metadata"]["sync_tier"] for item in before} == {"high"}
 
-    grace = reconcile_expired_plan_grants(db.conn, now=NOW + timedelta(days=2))
+    grace = reconcile_expired_plan_grants(
+        db.conn, transaction=db.transaction, now=NOW + timedelta(days=2),
+    )
     assert grace == {"expired_grants": 0, "deactivated_clans": 0}
-    during_grace = SyncPlanner(db.conn)._clan_interests(NOW + timedelta(days=2))
+    during_grace = SyncPlanner(db.conn, db.transaction)._clan_interests(NOW + timedelta(days=2))
     assert {item["metadata"]["sync_tier"] for item in during_grace} == {"high"}
 
-    result = reconcile_expired_plan_grants(db.conn, now=NOW + timedelta(days=9))
+    with pytest.raises(RuntimeError, match="rollback outer transaction"):
+        with db.transaction(write=True):
+            reconcile_expired_plan_grants(
+                db.conn, transaction=db.transaction, now=NOW + timedelta(days=9),
+            )
+            raise RuntimeError("rollback outer transaction")
+    assert db.conn.execute(
+        "SELECT plan_code FROM alliances WHERE id=?", (alliance_id,),
+    ).fetchone()[0] == "premium"
+
+    result = reconcile_expired_plan_grants(
+        db.conn, transaction=db.transaction, now=NOW + timedelta(days=9),
+    )
     assert result == {"expired_grants": 1, "deactivated_clans": 0}
-    after = SyncPlanner(db.conn)._clan_interests(NOW + timedelta(days=9))
+    after = SyncPlanner(db.conn, db.transaction)._clan_interests(NOW + timedelta(days=9))
     assert {item["metadata"]["sync_tier"] for item in after} == {"low"}
     assert db.conn.execute(
         "SELECT plan_code FROM alliances WHERE id=?", (alliance_id,),
@@ -523,7 +537,7 @@ def test_platform_can_grant_standard_and_legacy_paid_is_not_newly_grantable(ops)
         expires_at=(NOW + timedelta(days=365)).isoformat(), now=NOW,
     )
     assert granted["plan_code"] == "standard"
-    assert {item["metadata"]["sync_tier"] for item in SyncPlanner(db.conn)._clan_interests(NOW)} == {"low"}
+    assert {item["metadata"]["sync_tier"] for item in SyncPlanner(db.conn, db.transaction)._clan_interests(NOW)} == {"low"}
 
     with pytest.raises(AllianceOperationError, match="不支持的套餐"):
         grant_alliance_plan(

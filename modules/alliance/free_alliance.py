@@ -11,8 +11,9 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from modules.coc_sync.official.mapper import normalize_tag
@@ -527,8 +528,13 @@ def _active_live_types(conn: sqlite3.Connection) -> tuple[str, ...]:
     )
 
 
-def reconcile_sync_targets(conn: sqlite3.Connection, *, now: datetime | None = None) -> dict:
-    return SyncPlanner(conn).reconcile_targets(
+def reconcile_sync_targets(
+    conn: sqlite3.Connection,
+    *,
+    transaction: Callable[..., AbstractContextManager],
+    now: datetime | None = None,
+) -> dict:
+    return SyncPlanner(conn, transaction).reconcile_targets(
         now=_now(now),
         live_resource_types=_active_live_types(conn),
     )
@@ -652,6 +658,7 @@ def request_page_refresh(
     alliance_id: int,
     clan_tag: str,
     *,
+    transaction: Callable[..., AbstractContextManager],
     resource_types: Iterable[str],
     period: str | None = None,
     actor_user_id: int | None = None,
@@ -672,8 +679,8 @@ def request_page_refresh(
     if selected_trigger not in PAGE_REFRESH_TRIGGERS:
         raise FreeAllianceError("不支持的页面刷新触发方式", status_code=422)
     current = _now(now)
-    reconcile_sync_targets(conn, now=current)
-    queue = SyncQueueRepository(conn)
+    reconcile_sync_targets(conn, transaction=transaction, now=current)
+    queue = SyncQueueRepository(conn, transaction)
     results = []
     for resource_type in selected:
         resource_key = _page_refresh_resource_key(
@@ -806,14 +813,15 @@ def page_refresh_status(
 def enqueue_initialization(
     conn: sqlite3.Connection,
     *,
+    transaction: Callable[..., AbstractContextManager],
     alliance_id: int,
     clan_tag: str,
     actor_user_id: int,
     now: datetime | None = None,
 ) -> list[dict]:
     current = _now(now)
-    reconcile_sync_targets(conn, now=current)
-    queue = SyncQueueRepository(conn)
+    reconcile_sync_targets(conn, transaction=transaction, now=current)
+    queue = SyncQueueRepository(conn, transaction)
     results = []
     for resource_type in INITIAL_RESOURCE_TYPES:
         if _initial_cache_fresh(conn, resource_type, clan_tag, current):
@@ -847,6 +855,7 @@ def request_manual_refresh(
     alliance_id: int,
     clan_tag: str,
     *,
+    transaction: Callable[..., AbstractContextManager],
     resource_types: Iterable[str] = ("current_war",),
     now: datetime | None = None,
 ) -> list[dict]:
@@ -863,8 +872,8 @@ def request_manual_refresh(
     if not selected or any(item not in INITIAL_RESOURCE_TYPES for item in selected):
         raise FreeAllianceError("不支持的刷新资源类型", status_code=422)
     current = _now(now)
-    reconcile_sync_targets(conn, now=current)
-    queue = SyncQueueRepository(conn)
+    reconcile_sync_targets(conn, transaction=transaction, now=current)
+    queue = SyncQueueRepository(conn, transaction)
     results = []
     for resource_type in selected:
         cooldown = (

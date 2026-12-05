@@ -99,7 +99,7 @@ def cmd_import_reg(args) -> None:
         source = args.file
 
     db = make_db()
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     reg_repo = RegistrationRepository(db.conn)
     importer = RegistrationImporter(player_service, reg_repo, make_excel_io(to))
     # 未显式指定 sheet 时，按联赛月份推算报名表 sheet 名（报名月 = 联赛月 - 1）
@@ -211,7 +211,7 @@ def cmd_arrange(args) -> None:
         target = args.output
 
     db = make_db()
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     reg_repo = RegistrationRepository(db.conn)
     arranger = LeagueArranger(player_service, reg_repo, make_excel_io(to))
     ordered, team_results, _movements, sheet_name = arranger.arrange_and_export(
@@ -223,7 +223,7 @@ def cmd_arrange(args) -> None:
 
 def cmd_accounts(args) -> None:
     db = make_db()
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     accounts = player_service.list_all(status=args.status)
     accounts.sort(key=lambda a: (a.get("status") or "", a.get("player_tag") or ""))
     print(f"共 {len(accounts)} 个账号：")
@@ -257,7 +257,7 @@ def cmd_player_export(args) -> None:
         target = args.output
 
     db = make_db()
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     exporter = PlayerExporter(player_service, make_excel_io(to))
     n, sheet_name = exporter.export(
         target,
@@ -273,7 +273,7 @@ def cmd_player_export(args) -> None:
 
 def cmd_coc_sync(args) -> None:
     db = make_db()
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     svc = CocSyncService(player_service)
     if args.player:
         for player_tag in args.player:
@@ -317,7 +317,7 @@ def cmd_publish_results(args) -> None:
         raise SystemExit(1)
 
     db = make_db()
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     reg_repo = RegistrationRepository(db.conn)
     arranger = LeagueArranger(player_service, reg_repo, make_excel_io(to))
     sheet_name = arranger.publish_part4_to_doc(

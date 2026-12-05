@@ -32,7 +32,7 @@ def _create_account(db, **overrides):
         "role": "member",
     }
     values.update(overrides)
-    return FarmAuthService(FarmAccountRepository(db.conn)).create_account(**values)
+    return FarmAuthService(FarmAccountRepository(db)).create_account(**values)
 
 
 def _credentials(token: str) -> HTTPAuthorizationCredentials:

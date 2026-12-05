@@ -139,6 +139,7 @@ def test_shared_clan_initialization_creates_one_target_and_deduplicates_tasks(m5
         context = resolve_alliance_context(m5.conn, openid, alliance_id)
         enqueue_initialization(
             m5.conn,
+            transaction=m5.transaction,
             alliance_id=alliance_id,
             clan_tag="#9PY",
             actor_user_id=context.user_id,
@@ -177,7 +178,8 @@ def test_initialization_reuses_fresh_cache_and_manual_refresh_has_shared_cooldow
     m5.conn.commit()
     context = resolve_alliance_context(m5.conn, "owner-a", alliance_id)
     initialized = enqueue_initialization(
-        m5.conn, alliance_id=alliance_id, clan_tag="#2QQ",
+        m5.conn, transaction=m5.transaction,
+        alliance_id=alliance_id, clan_tag="#2QQ",
         actor_user_id=context.user_id, now=NOW,
     )
     assert next(item for item in initialized if item["resource_type"] == "clan_profile")["reason"] == "cache_fresh"
@@ -186,10 +188,12 @@ def test_initialization_reuses_fresh_cache_and_manual_refresh_has_shared_cooldow
     ).fetchone()[0] == 0
 
     first = request_manual_refresh(
-        m5.conn, "owner-a", alliance_id, "#2QQ", now=NOW + timedelta(minutes=2),
+        m5.conn, "owner-a", alliance_id, "#2QQ", transaction=m5.transaction,
+        now=NOW + timedelta(minutes=2),
     )
     second = request_manual_refresh(
-        m5.conn, "owner-a", alliance_id, "#2QQ", now=NOW + timedelta(minutes=3),
+        m5.conn, "owner-a", alliance_id, "#2QQ", transaction=m5.transaction,
+        now=NOW + timedelta(minutes=3),
     )
     assert first[0]["reason"] in {"queued", "deduplicated"}
     assert second[0]["accepted"] is False
@@ -202,7 +206,7 @@ def test_page_refresh_allows_share_visitor_and_keeps_resource_scope(m5):
         m5.conn, "owner-a", alliance_id,
         clan_tag="#2QQ", category="combat", now=NOW,
     )
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
     shared = create_share_link(
         m5.conn, "owner-a", alliance_id, share_type="browse", now=NOW,
     )
@@ -261,10 +265,11 @@ def test_standard_supports_on_demand_refresh_but_premium_uses_automatic_refresh(
         (alliance_id, NOW_TEXT, NOW_TEXT, NOW_TEXT),
     )
     m5.conn.commit()
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
 
     result = request_manual_refresh(
         m5.conn, "owner-a", alliance_id, "#2QQ",
+        transaction=m5.transaction,
         resource_types=["current_war"], now=NOW,
     )
     assert result[0]["reason"] in {"queued", "deduplicated"}
@@ -280,6 +285,7 @@ def test_standard_supports_on_demand_refresh_but_premium_uses_automatic_refresh(
     with pytest.raises(FreeAllianceError, match="自动刷新"):
         request_manual_refresh(
             m5.conn, "owner-a", alliance_id, "#2QQ",
+            transaction=m5.transaction,
             resource_types=["current_war"], now=NOW,
         )
 
@@ -290,7 +296,7 @@ def test_page_refresh_cooldown_is_shared_across_access_types(m5):
         m5.conn, "owner-a", alliance_id,
         clan_tag="#2QQ", category="combat", now=NOW,
     )
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
     owner_id = int(m5.conn.execute(
         "SELECT id FROM wechat_users WHERE openid='owner-a'",
     ).fetchone()[0])
@@ -299,6 +305,7 @@ def test_page_refresh_cooldown_is_shared_across_access_types(m5):
         m5.conn,
         alliance_id,
         "#2QQ",
+        transaction=m5.transaction,
         resource_types=["clan_profile"],
         actor_user_id=owner_id,
         access_kind="leader",
@@ -308,6 +315,7 @@ def test_page_refresh_cooldown_is_shared_across_access_types(m5):
         m5.conn,
         alliance_id,
         "#2QQ",
+        transaction=m5.transaction,
         resource_types=["clan_profile"],
         actor_user_id=None,
         access_kind="visitor",
@@ -341,12 +349,13 @@ def test_page_refresh_accepts_only_current_configured_cwl_team(m5):
         category="combat",
     )
     confirm_season(m5.conn, context, "2026-10")
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
 
     results = request_page_refresh(
         m5.conn,
         alliance_id,
         "#2QQ",
+        transaction=m5.transaction,
         resource_types=["cwl_live"],
         period="2026-10",
         actor_user_id=context.user_id,
@@ -362,6 +371,7 @@ def test_page_refresh_accepts_only_current_configured_cwl_team(m5):
             m5.conn,
             alliance_id,
             "#9PY",
+            transaction=m5.transaction,
             resource_types=["cwl_live"],
             period="2026-10",
             actor_user_id=context.user_id,
@@ -375,7 +385,7 @@ def test_page_refresh_uses_paid_cadence_and_records_trigger(m5):
         m5.conn, "owner-a", alliance_id,
         clan_tag="#2QQ", category="combat", now=NOW,
     )
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
     m5.conn.execute(
         """INSERT INTO current_war_cache
            (clan_tag, clan_name, category, status, data_json, updated_at,
@@ -389,6 +399,7 @@ def test_page_refresh_uses_paid_cadence_and_records_trigger(m5):
         m5.conn,
         alliance_id,
         "#2QQ",
+        transaction=m5.transaction,
         resource_types=["clan_profile", "current_war"],
         access_kind="visitor",
         trigger="page_open",
@@ -428,10 +439,10 @@ def test_archive_is_audited_and_never_deletes_shared_facts(m5):
         (NOW_TEXT,),
     )
     m5.conn.commit()
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
 
     archive_free_alliance(m5.conn, "owner-a", alliance_a, now=NOW)
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
     target = m5.conn.execute(
         """SELECT status, alliance_count FROM sync_targets
            WHERE resource_type='current_war' AND resource_key='#9PY'"""
@@ -447,7 +458,7 @@ def test_archive_is_audited_and_never_deletes_shared_facts(m5):
     ).fetchone()[0] == 1
 
     archive_free_alliance(m5.conn, "owner-b", alliance_b, now=NOW)
-    reconcile_sync_targets(m5.conn, now=NOW)
+    reconcile_sync_targets(m5.conn, transaction=m5.transaction, now=NOW)
     assert m5.conn.execute(
         """SELECT status FROM sync_targets
            WHERE resource_type='current_war' AND resource_key='#9PY'"""

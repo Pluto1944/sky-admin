@@ -69,7 +69,7 @@ def test_planner_deduplicates_shared_clan_and_cwl_targets(db):
     )
     db.conn.commit()
 
-    planner = ShadowSyncPlanner(db.conn)
+    planner = ShadowSyncPlanner(db.conn, db.transaction)
     first = planner.run(now=NOW)
     second = planner.run(now=NOW)
 
@@ -92,7 +92,7 @@ def test_planner_only_reads_local_state_and_deactivates_suspended_alliances(db):
     alliance_id = _seed_alliance(db, "internal", "Internal", "internal")
     _seed_clan_and_cwl(db, alliance_id, "#2QQ")
     db.conn.commit()
-    planner = ShadowSyncPlanner(db.conn)
+    planner = ShadowSyncPlanner(db.conn, db.transaction)
     planner.run(now=NOW)
 
     db.conn.execute("UPDATE alliances SET status = 'suspended' WHERE id = ?", (alliance_id,))
@@ -112,7 +112,7 @@ def test_cwl_shadow_interest_stops_after_legacy_live_window(db):
     _seed_clan_and_cwl(db, alliance_id, "#2QQ")
     db.conn.commit()
 
-    result = ShadowSyncPlanner(db.conn).run(
+    result = ShadowSyncPlanner(db.conn, db.transaction).run(
         now=datetime(2026, 10, 13, 0, 0, tzinfo=timezone.utc)
     )
 
@@ -140,7 +140,7 @@ def test_live_cutover_only_creates_live_tasks_for_selected_types(db):
     _seed_clan_and_cwl(db, alliance_id, "#2QQ")
     db.conn.commit()
 
-    result = SyncPlanner(db.conn).run(
+    result = SyncPlanner(db.conn, db.transaction).run(
         now=NOW, live_resource_types=("clan_profile", "current_war"),
     )
 
@@ -165,7 +165,7 @@ def test_standard_uses_low_tier_and_premium_uses_high_tier(db):
     _seed_clan_and_cwl(db, premium, "#9PY")
     db.conn.commit()
 
-    interests = SyncPlanner(db.conn)._clan_interests(NOW)
+    interests = SyncPlanner(db.conn, db.transaction)._clan_interests(NOW)
     tiers = {
         (item["metadata"]["plan_code"], item["resource_type"]): item["metadata"]["sync_tier"]
         for item in interests

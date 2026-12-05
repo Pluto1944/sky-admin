@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
+from contextlib import AbstractContextManager
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 import config
@@ -53,9 +55,14 @@ def _current_war_policy(
 class SyncPlanner:
     """Reconcile subscriptions and plan shadow/live work by resource type."""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        transaction: Callable[..., AbstractContextManager],
+    ):
         self.conn = conn
-        self.queue = SyncQueueRepository(conn)
+        self.transaction = transaction
+        self.queue = SyncQueueRepository(conn, transaction)
 
     def _clan_interests(self, current: datetime) -> list[dict]:
         current_text = _as_utc(current).isoformat(timespec="seconds")
@@ -247,7 +254,9 @@ class SyncPlanner:
         # After the seven-day read-only grace period, retain clans up to the
         # free-plan capacity as low-frequency fallbacks and keep public facts.
         from modules.alliance.operations import reconcile_expired_plan_grants
-        reconcile_expired_plan_grants(self.conn, now=current)
+        reconcile_expired_plan_grants(
+            self.conn, transaction=self.transaction, now=current,
+        )
         live_types = parse_resource_types(live_resource_types)
         interests = self._clan_interests(current) + self._cwl_interests(current)
         interest_result = self.queue.reconcile_interests(

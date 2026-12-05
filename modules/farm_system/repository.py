@@ -5,15 +5,16 @@ import json
 import sqlite3
 from typing import Any
 
-from shared.db.connection import now_iso
+from shared.db.connection import Database, now_iso
 
 from .security import normalize_username
 from .tags import coc_tag_key
 
 
 class FarmAccountRepository:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
+    def __init__(self, db: Database):
+        self.db = db
+        self.conn = db.conn
 
     def get_by_id(self, account_id: int) -> sqlite3.Row | None:
         return self.conn.execute(
@@ -48,7 +49,7 @@ class FarmAccountRepository:
         if role not in {"creator", "admin", "member"}:
             raise ValueError("无效的互刷账号角色")
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             cursor = self.conn.execute(
                 """INSERT INTO farm_auth_accounts
                    (username, display_name, password_hash, role, status,
@@ -72,7 +73,7 @@ class FarmAccountRepository:
 
     def mark_login(self, account_id: int) -> sqlite3.Row:
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 "UPDATE farm_auth_accounts SET last_login_at = ?, updated_at = ? WHERE id = ?",
                 (now, now, int(account_id)),
@@ -94,7 +95,7 @@ class FarmAccountRepository:
             raise LookupError("互刷账号不存在")
         now = now_iso()
         next_version = int(row["token_version"]) + 1
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_auth_accounts
                    SET password_hash = ?, token_version = ?, updated_at = ?
@@ -128,7 +129,7 @@ class FarmAccountRepository:
             raise LookupError("互刷账号不存在")
         now = now_iso()
         next_version = int(row["token_version"]) + 1
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_auth_accounts
                    SET password_hash = ?, token_version = ?, updated_at = ?
@@ -166,7 +167,7 @@ class FarmAccountRepository:
             return row
         now = now_iso()
         next_version = int(row["token_version"]) + 1
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_auth_accounts
                    SET status = ?, token_version = ?, updated_at = ?
@@ -217,7 +218,7 @@ class FarmAccountRepository:
         ):
             return row
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_auth_accounts
                    SET display_name = ?, role = ?, status = ?, token_version = ?, updated_at = ?
@@ -257,7 +258,7 @@ class FarmAccountRepository:
         if target["status"] != "active":
             raise ValueError("新超级管理员账号必须处于启用状态")
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_auth_accounts
                    SET role = 'admin', token_version = token_version + 1, updated_at = ?
@@ -302,7 +303,7 @@ class FarmAccountRepository:
             raise ValueError("已经存在有效超级管理员，请使用超级管理员转移命令")
         now = now_iso()
         next_version = int(target["token_version"]) + 1
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_auth_accounts
                    SET role='creator', token_version=?, updated_at=? WHERE id=?""",
@@ -351,8 +352,9 @@ class FarmAccountRepository:
 
 
 class FarmClanRepository:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
+    def __init__(self, db: Database):
+        self.db = db
+        self.conn = db.conn
 
     def get_by_id(self, clan_id: int) -> sqlite3.Row | None:
         return self.conn.execute(
@@ -392,7 +394,7 @@ class FarmClanRepository:
         if not key or not name:
             raise ValueError("部落标签和名称不能为空")
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             cursor = self.conn.execute(
                 """INSERT INTO farm_clans
                    (clan_tag, clan_tag_key, clan_name, account_id, status, score,
@@ -436,7 +438,7 @@ class FarmClanRepository:
             if row["status"] != "active" and next_status == "active"
             else row["enabled_at"]
         )
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 """UPDATE farm_clans
                    SET clan_name = ?, status = ?, enabled_at = ?, updated_at = ?
@@ -465,7 +467,7 @@ class FarmClanRepository:
         if int(row["account_id"]) == int(account_id):
             return row
         now = now_iso()
-        with self.conn:
+        with self.db.transaction(write=True):
             self.conn.execute(
                 "UPDATE farm_clans SET account_id = ?, updated_at = ? WHERE id = ?",
                 (int(account_id), now, int(row["id"])),

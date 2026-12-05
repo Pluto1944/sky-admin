@@ -7,7 +7,7 @@ from tests.farm_system.test_registration import FakeCocClient, _setup_pair, _war
 
 def test_audit_accepts_consistent_settlement(db):
     _, first, _, _, _, round_row = _setup_pair(db)
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB"))).register(
         first, round_row["id"], "#AAA"
     )
     assert audit_farm_system(db.conn) == []
@@ -15,7 +15,7 @@ def test_audit_accepts_consistent_settlement(db):
 
 def test_audit_detects_score_and_missing_ledger(db):
     _, first, _, clan_a, _, round_row = _setup_pair(db)
-    FarmRegistrationService(db.conn, FakeCocClient(_war("#AAA", "#BBB"))).register(
+    FarmRegistrationService(db, FakeCocClient(_war("#AAA", "#BBB"))).register(
         first, round_row["id"], "#AAA"
     )
     db.conn.execute("UPDATE farm_clans SET score = 99 WHERE id = ?", (clan_a["id"],))

@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 from modules.sync_queue.config import active_live_resource_types
 from modules.sync_queue.planner import SyncPlanner
 from modules.sync_queue.refresh_policy import PROFILE_INTERVAL_SECONDS, as_utc, parse_time
 from modules.sync_queue.repository import SyncQueueError, SyncQueueRepository
+from shared.db.connection import Database
 
 from .management import _assert_manager
 from .repository import FarmAccountRepository, FarmClanRepository
@@ -20,11 +22,16 @@ class FarmClanSyncService:
     INTEREST_SECONDS = 24 * 60 * 60
     RETRY_COOLDOWN_SECONDS = 60
 
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
-        self.accounts = FarmAccountRepository(conn)
-        self.clans = FarmClanRepository(conn)
-        self.queue = SyncQueueRepository(conn)
+    def __init__(
+        self,
+        db: Database,
+    ):
+        self.db = db
+        self.conn = db.conn
+        self.transaction: Callable[..., AbstractContextManager] = db.transaction
+        self.accounts = FarmAccountRepository(db)
+        self.clans = FarmClanRepository(db)
+        self.queue = SyncQueueRepository(db.conn, db.transaction)
 
     def request(self, actor: dict, clan_tag: str, account_id: int) -> dict:
         _assert_manager(actor)
@@ -54,7 +61,7 @@ class FarmClanSyncService:
             },
             now=current,
         )
-        SyncPlanner(self.conn).reconcile_targets(
+        SyncPlanner(self.conn, self.transaction).reconcile_targets(
             now=current,
             live_resource_types=active_live_resource_types(),
         )
@@ -141,7 +148,7 @@ class FarmClanSyncService:
         from .management import FarmManagementService
 
         current = as_utc(now)
-        detail = FarmManagementService(self.conn).get_clan_detail(actor, clan_tag)
+        detail = FarmManagementService(self.db).get_clan_detail(actor, clan_tag)
         source = detail["clan"]
         requested = [
             {
@@ -230,7 +237,7 @@ class FarmClanSyncService:
             },
             now=now,
         )
-        SyncPlanner(self.conn).reconcile_targets(
+        SyncPlanner(self.conn, self.transaction).reconcile_targets(
             now=now,
             live_resource_types=active_live_resource_types(),
         )
@@ -337,7 +344,7 @@ class FarmClanSyncService:
         from shared.db.connection import now_iso
 
         task = queued.get("task") or {}
-        with self.conn:
+        with self.transaction(write=True):
             self.conn.execute(
                 """INSERT INTO farm_audit_logs
                    (actor_account_id, action, entity_type, entity_id,

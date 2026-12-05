@@ -89,7 +89,7 @@ def require_farm_account(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=401, detail="无效的互刷登录凭证") from exc
 
-    row = FarmAccountRepository(db.conn).get_by_id(account_id)
+    row = FarmAccountRepository(db).get_by_id(account_id)
     if row is None or row["status"] != "active":
         raise HTTPException(status_code=401, detail="互刷账号不存在或已停用")
     if int(row["token_version"]) != token_version:

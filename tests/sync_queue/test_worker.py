@@ -25,7 +25,7 @@ def test_worker_startup_retries_transient_database_lock(monkeypatch):
             raise sqlite3.OperationalError("database is locked")
 
     class FakeQueue:
-        def __init__(self, _conn):
+        def __init__(self, _conn, _transaction):
             pass
 
         def interrupt_running_tasks(self, **_kwargs):
@@ -38,7 +38,10 @@ def test_worker_startup_retries_transient_database_lock(monkeypatch):
     monkeypatch.setattr(sync_worker, "SyncQueueRepository", FakeQueue)
     monkeypatch.setattr(sync_worker, "record_service_runtime", record_runtime)
 
-    runtime_db = SimpleNamespace(conn=SimpleNamespace(rollback=lambda: None))
+    runtime_db = SimpleNamespace(
+        conn=SimpleNamespace(rollback=lambda: None),
+        transaction=lambda **_kwargs: None,
+    )
     identity = SimpleNamespace(started_at="2026-12-05T00:00:00+00:00")
     sync_worker._initialize_worker_database(
         runtime_db, identity, sleep=delays.append, max_attempts=4,
@@ -59,7 +62,7 @@ def test_worker_rejects_live_types_when_enable_switch_is_off(monkeypatch):
 def _queued_database(path) -> None:
     db = Database(str(path))
     db.init_schema()
-    repo = SyncQueueRepository(db.conn)
+    repo = SyncQueueRepository(db.conn, db.transaction)
     repo.reconcile_interests(
         [{
             "source_type": "test",

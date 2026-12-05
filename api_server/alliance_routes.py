@@ -450,6 +450,7 @@ def save_free_subscription(
     try:
         initialization = enqueue_initialization(
             db.conn,
+            transaction=db.transaction,
             alliance_id=alliance_id,
             clan_tag=clan["clan_tag"],
             actor_user_id=context.user_id,
@@ -484,6 +485,7 @@ def refresh_free_subscription(
             user["openid"],
             alliance_id,
             clan.clan_tag,
+            transaction=db.transaction,
             resource_types=payload.resource_types,
         )
     except FreeAllianceError as exc:
@@ -513,7 +515,7 @@ def delete_my_free_alliance(
     # Reconciliation is local-only.  If it races with the scheduler, the next
     # minute's planner will converge to the same target set.
     try:
-        reconcile_sync_targets(db.conn)
+        reconcile_sync_targets(db.conn, transaction=db.transaction)
         sync_reconcile = "complete"
     except Exception:  # noqa: BLE001 - lifecycle mutation already committed
         sync_reconcile = "pending"
@@ -707,6 +709,7 @@ def request_alliance_page_refresh(
             db.conn,
             alliance_id,
             payload.clan_tag,
+            transaction=db.transaction,
             resource_types=payload.resource_types,
             period=payload.period,
             actor_user_id=actor_user_id,

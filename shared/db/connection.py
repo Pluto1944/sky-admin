@@ -1,12 +1,10 @@
-"""SQLite 连接管理 + 建表 + 幂等迁移。
+"""SQLite 连接、schema bootstrap 与幂等迁移。
 
-设计要点：
-- 整个进程共享**同一个** sqlite3 连接（内存库必须单连接才能共享数据；文件库
-  单连接也简化了事务与外键行为）。各业务模块的 Repository 都持有这个连接，
-  因此外键约束可以在关联数据表之间保持一致。
-- 建表脚本集中在此，业务模块不各自建表，避免 schema 分散。
+每个 ``Database`` 实例持有自己的 SQLite 连接。API 文件库按请求创建实例；内存测试库
+由依赖层复用单实例以共享数据。Repository 通过依赖注入复用当前用例/请求的连接。
+主业务 schema 集中维护于此，避免业务模块各自建表。
 
-db_path 传 ":memory:" 用于测试。
+``db_path=':memory:'`` 用于测试。
 """
 from __future__ import annotations
 
@@ -15,6 +13,7 @@ import os
 import json
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -1228,11 +1227,47 @@ class Database:
                 os.makedirs(parent, exist_ok=True)
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._transaction_lock = threading.RLock()
+        self._savepoint_counter = 0
         # M4 Worker uses bounded parallel network calls with short independent
         # SQLite writers.  Wait briefly for the single writer instead of
         # failing immediately during a scheduler/API write transaction.
         self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.execute("PRAGMA foreign_keys = ON")
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        """执行一个显式、短小的写事务。
+
+        Repository 不拥有提交权；业务服务通过此入口一次性提交或回滚一个用例。
+        已存在外层事务时使用 savepoint，避免内层服务提交意外提交调用方的工作。未来后端
+        应保持同一上下文管理器契约，并在 backend 内实现其事务语义。`write` 表示事务
+        将执行写入；SQLite 在写事务开始时取得 RESERVED 锁，避免读后升级锁导致竞争，
+        其他后端可按各自事务模型处理该提示。
+        """
+        with self._transaction_lock:
+            nested = self.conn.in_transaction
+            savepoint = None
+            if nested:
+                self._savepoint_counter += 1
+                savepoint = f"uow_{self._savepoint_counter}"
+                self.conn.execute(f"SAVEPOINT {savepoint}")
+            else:
+                self.conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield self.conn
+            except BaseException:
+                if savepoint:
+                    self.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    self.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    self.conn.rollback()
+                raise
+            else:
+                if savepoint:
+                    self.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    self.conn.commit()
 
     @contextmanager
     def _schema_initialization_lock(self):

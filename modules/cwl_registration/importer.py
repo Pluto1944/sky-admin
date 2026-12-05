@@ -13,7 +13,8 @@
 2. 从 accounts 表拉取战营部落（CAMP_CLAN_TAG）成员，经排除名单（EXCLUDED_CAMP_NAMES）
    过滤后得到战营账号集合。（导入前应先 coc-sync 该部落，保证成员与奖杯为最新。）
 3. 合并：战营优先（combat、强制实战），普通账号来自报名表。
-4. 账号档案通过 PlayerService 更新；报名快照写入 RegistrationRepository；最后刷新状态。
+4. 账号档案通过 PlayerService 更新；在一个短事务中原子替换 RegistrationRepository 的整月
+   报名快照；最后刷新状态。
 
 依赖通过构造函数注入（PlayerService + RegistrationRepository + ExcelIO），便于测试。
 """
@@ -146,15 +147,17 @@ class RegistrationImporter:
             details = "; ".join(f"{tag}: {', '.join(sorted(names))}" for tag, names in conflicts.items())
             print(f"[warn] 报名昵称对应同一 COC Tag，将继续导入请人工核对：{details}", file=sys.stderr)
 
-        # 报名表是目标月份的完整快照：先清理该月旧记录，避免历史账号残留。
-        self.reg_repo.delete_period(period)
+        # 在事务外完成昵称->Tag 解析与数据整理，缩短写事务；替换整月快照必须原子提交，
+        # 避免导入中途失败后留下“旧数据已删、新数据只写一部分”的状态。
+        registration_rows = [
+            self._registration_record(acc, period) for acc in accounts
+        ]
+        with self.player_service.transaction():
+            self.reg_repo.delete_period(period)
+            for registration in registration_rows:
+                self.reg_repo.add_registration(registration)
 
-        for acc in accounts:
-            self._save(acc, period)
-
-        registered_names = {
-            r["account_name"] for r in self.reg_repo.get_registrations(period)
-        }
+        registered_names = {r["account_name"] for r in registration_rows}
         self.player_service.refresh_status(period, registered_names)
         return len(accounts)
 
@@ -229,8 +232,8 @@ class RegistrationImporter:
             }
         return list(by_name.values())
 
-    def _save(self, acc: dict, period: str) -> None:
-        """把一条报名账号落库到 registrations（B 方案：报名不建行、不写 accounts）。
+    def _registration_record(self, acc: dict, period: str) -> dict:
+        """构造一条报名快照（B 方案：报名不建行、不写 accounts）。
 
         registrations 自持报名事实（account_name / player_name 等），以 account_name 为
         主标识。resolve_tag_by_name 只读反查真实账号：命中就把真实 Tag 缓存到
@@ -239,14 +242,12 @@ class RegistrationImporter:
         这个人后，下次排序按昵称即可命中真实得分。
         """
         tag = self.player_service.resolve_tag_by_name(acc["account_name"])
-        self.reg_repo.add_registration(
-            {
-                "account_name": acc["account_name"],
-                "player_name": acc.get("player_name"),
-                "period": period,
-                "match_value": acc.get("match_value"),
-                "join_combat": acc.get("join_combat"),
-                "account_type": acc.get("account_type"),
-                "player_tag": tag,
-            }
-        )
+        return {
+            "account_name": acc["account_name"],
+            "player_name": acc.get("player_name"),
+            "period": period,
+            "match_value": acc.get("match_value"),
+            "join_combat": acc.get("join_combat"),
+            "account_type": acc.get("account_type"),
+            "player_tag": tag,
+        }

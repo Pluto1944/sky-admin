@@ -139,7 +139,7 @@ def _run_farm_monitor() -> dict:
 
     db = Database(config.DB_PATH)
     try:
-        return FarmMonitoringService(db.conn, CocApiClient()).run_due()
+        return FarmMonitoringService(db, CocApiClient()).run_due()
     finally:
         db.close()
 
@@ -301,7 +301,7 @@ def _archive_current_war(
     fact_changes = materialize_war_member_facts(db.conn, item, record["updated_at"])
     if affected_player_tags is not None:
         affected_player_tags.update(fact_changes.changed_player_tags)
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     for player_tag in fact_changes.activity_player_tags:
         player_service.mark_activity(player_tag, record["updated_at"], "war_attack")
     # 兼容历史升级遗留的未结束草稿；新的归档链路只写 war_ended。
@@ -798,7 +798,7 @@ def _run_cwl_live(
     from modules.player.member_stats import cwl_attack_counts
     from modules.player.repository import PlayerRepository
     from modules.player.service import PlayerService
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     own_cwl_tags = {team["clan_tag"] for team in teams if team.get("clan_tag")}
     for war_tag in unique_war_tags:
         cached = cached_by_war_tag.get(war_tag)
@@ -1003,7 +1003,7 @@ def _run_coc_sync(
     if not sync_members and not sync_profiles:
         db.close()
         return {"status": "skipped", "reason": "clan_members 和 clan_profile 已由 M4 Worker 接管"}
-    player_service = PlayerService(PlayerRepository(db.conn))
+    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     svc = CocSyncService(player_service)
     subscribed_tags = None
     if clans is not None:
@@ -1081,7 +1081,7 @@ def _run_player_details() -> dict:
 
     db = Database(config.DB_PATH)
     repo = PlayerRepository(db.conn)
-    player_service = PlayerService(repo)
+    player_service = PlayerService(repo, db.transaction)
     service = CocSyncService(api_client=None)
     # M5 免费联盟只同步部落成员列表，不加入每日逐玩家详情扫描。若同一部落
     # 也被 high/internal 套餐订阅，则它仍按最高质量需求采集一次。
@@ -1393,7 +1393,7 @@ def _run_clan_games_stats(force: bool = False, now: datetime | None = None) -> d
             db.close()
             return {"status": "skipped", "reason": f"{period} 竞赛成员统计已完成"}
 
-    player_service = PlayerService(repo)
+    player_service = PlayerService(repo, db.transaction)
     service = CocSyncService()
     success = 0
     failed = 0
@@ -1770,7 +1770,7 @@ def _run_sync_shadow_plan() -> dict:
         }
     db = Database(config.DB_PATH)
     try:
-        result = ShadowSyncPlanner(db.conn).run()
+        result = ShadowSyncPlanner(db.conn, db.transaction).run()
     finally:
         db.close()
     return {
@@ -1787,7 +1787,7 @@ def _run_sync_queue_plan() -> dict:
 
     db = Database(config.DB_PATH)
     try:
-        result = SyncPlanner(db.conn).run(
+        result = SyncPlanner(db.conn, db.transaction).run(
             live_resource_types=active_live_resource_types(),
         )
     finally:

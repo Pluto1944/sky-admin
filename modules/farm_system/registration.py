@@ -4,15 +4,15 @@ from __future__ import annotations
 import json
 import os
 import random
-import sqlite3
 import threading
 import time
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from typing import Callable
 
 from modules.coc_sync.current_war import normalize_current_war
 from modules.coc_sync.official.api_client import CocApiError
-from shared.db.connection import now_iso
+from shared.db.connection import Database, now_iso
 
 from .rounds import FINAL_REGISTRATION_STATUSES, NON_REGISTERABLE_STATUSES
 from .scoring import decide_match
@@ -57,13 +57,15 @@ def _time_tolerance_seconds() -> int:
 class FarmRegistrationService:
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        db: Database,
         coc_client,
         *,
         choose_tie_winner: Callable[[tuple[int, int]], int] | None = None,
         before_second_ledger: Callable[[], None] | None = None,
     ):
-        self.conn = conn
+        self.db = db
+        self.conn = db.conn
+        self.transaction: Callable[..., AbstractContextManager] = db.transaction
         self.coc_client = coc_client
         self.choose_tie_winner = choose_tie_winner or random.choice
         self.before_second_ledger = before_second_ledger
@@ -115,7 +117,7 @@ class FarmRegistrationService:
             raw = self.coc_client.get_current_war(source["clan_tag_snapshot"])
         except CocApiError as exc:
             save_monitor_error(
-                self.conn,
+                self.db,
                 round_id=round_id,
                 clan_id=int(source["clan_id"]),
                 error=str(exc),
@@ -127,7 +129,7 @@ class FarmRegistrationService:
             )
         except Exception as exc:
             save_monitor_error(
-                self.conn,
+                self.db,
                 round_id=round_id,
                 clan_id=int(source["clan_id"]),
                 error=str(exc),
@@ -144,7 +146,7 @@ class FarmRegistrationService:
              "category": "farm"},
         )
         save_monitor_snapshot(
-            self.conn,
+            self.db,
             round_id=round_id,
             clan_id=int(source["clan_id"]),
             normalized=normalized,
@@ -219,11 +221,9 @@ class FarmRegistrationService:
         clan_a, clan_b = ordered
         pair_key = f"{coc_tag_key(clan_a['clan_tag_snapshot'])}|{coc_tag_key(clan_b['clan_tag_snapshot'])}"
         with _SETTLEMENT_LOCK:
-            try:
-                self.conn.execute("BEGIN IMMEDIATE")
+            with self.transaction(write=True):
                 fresh_source = self._round_clan_by_id(int(round_row["id"]), int(source["clan_id"]))
                 if fresh_source["registration_status"] in NON_REGISTERABLE_STATUSES:
-                    self.conn.rollback()
                     return self._result_payload(
                         int(round_row["id"]), int(source["clan_id"]), reused=True
                     )
@@ -312,10 +312,6 @@ class FarmRegistrationService:
                 )
                 self._finalize_round(int(round_row["id"]), now)
                 self._audit_match(actor, match_id, pair_key, decision, now)
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
         return self._result_payload(int(round_row["id"]), int(source["clan_id"]), reused=False)
 
     def _settle_external(
@@ -324,11 +320,9 @@ class FarmRegistrationService:
     ) -> dict:
         pair_key = f"external:{coc_tag_key(source['clan_tag_snapshot'])}"
         with _SETTLEMENT_LOCK:
-            try:
-                self.conn.execute("BEGIN IMMEDIATE")
+            with self.transaction(write=True):
                 fresh = self._round_clan_by_id(int(round_row["id"]), int(source["clan_id"]))
                 if fresh["registration_status"] in NON_REGISTERABLE_STATUSES:
-                    self.conn.rollback()
                     return self._result_payload(
                         int(round_row["id"]), int(source["clan_id"]), reused=True
                     )
@@ -363,10 +357,6 @@ class FarmRegistrationService:
                     official_time_kind=official_time_kind, official_time=official_time,
                 )
                 self._finalize_round(int(round_row["id"]), now)
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
         return self._result_payload(int(round_row["id"]), int(source["clan_id"]), reused=False)
 
     def _record_retry(
@@ -375,7 +365,7 @@ class FarmRegistrationService:
     ) -> dict:
         now = now_iso()
         clean_message = str(message or "")[:500]
-        with self.conn:
+        with self.transaction(write=True):
             cursor = self.conn.execute(
                 """UPDATE farm_round_clans
                    SET registration_status = ?, last_attempt_at = ?, last_error = ?, updated_at = ?
@@ -422,7 +412,7 @@ class FarmRegistrationService:
 
     def _set_retry_state(self, source, status, error) -> bool:
         now = now_iso()
-        with self.conn:
+        with self.transaction(write=True):
             cursor = self.conn.execute(
                 """UPDATE farm_round_clans
                    SET registration_status = ?, last_attempt_at = ?, last_error = ?, updated_at = ?
