@@ -1,3 +1,5 @@
+import pytest
+
 from modules.sync_queue import handlers
 from modules.sync_queue.repository import SyncQueueRepository
 from scripts import scheduler
@@ -44,7 +46,49 @@ def test_clan_context_accepts_active_farm_validation_interest(tmp_path, monkeypa
     )
     db.close()
     monkeypatch.setattr(handlers.config, "DB_PATH", str(path))
+    monkeypatch.setattr(
+        Database,
+        "init_schema",
+        lambda *_: pytest.fail("Task handlers must use the bootstrapped schema"),
+    )
 
     assert handlers._clan_context(tag) == {
         "tag": tag, "name": tag, "category": "farm",
     }
+
+
+def test_cwl_team_uses_bootstrapped_schema(tmp_path, monkeypatch):
+    path = tmp_path / "cwl-handler.db"
+    db = Database(str(path))
+    db.init_schema()
+    db.close()
+    monkeypatch.setattr(handlers.config, "DB_PATH", str(path))
+    monkeypatch.setattr(
+        scheduler,
+        "_cwl_live_teams_for_period",
+        lambda _db, _period: [{"clan_tag": "#2QQ", "team_index": 0}],
+    )
+    monkeypatch.setattr(
+        Database,
+        "init_schema",
+        lambda *_: pytest.fail("Task handlers must use the bootstrapped schema"),
+    )
+
+    assert handlers._cwl_team("2026-10:#2QQ") == (
+        "2026-10", {"clan_tag": "#2QQ", "team_index": 0},
+    )
+
+
+def test_subscription_name_refresh_uses_bootstrapped_schema(tmp_path, monkeypatch):
+    path = tmp_path / "subscription-name-handler.db"
+    db = Database(str(path))
+    db.init_schema()
+    db.close()
+    monkeypatch.setattr(handlers.config, "DB_PATH", str(path))
+    monkeypatch.setattr(
+        Database,
+        "init_schema",
+        lambda *_: pytest.fail("Task handlers must use the bootstrapped schema"),
+    )
+
+    handlers._refresh_subscription_names("#2QQ")
