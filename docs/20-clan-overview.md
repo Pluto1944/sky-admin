@@ -19,7 +19,7 @@
 
 ## 2. 概览卡片
 
-概览按 `config/settings.yaml` 中已启用自有部落的配置顺序展示，当前目标为 12 个卡片。每张卡片包含：
+概览按 `config/settings.yaml` 中已启用自有部落的配置顺序展示，当前为 11 个卡片。顺序为战营、秋雨、仙境、互刷一至七营、冰风谷；互刷八营暂缺并在筹建中，不创建空标签占位，Avalon 已移出当前部落清单。每张卡片包含：
 
 - 部落名称、标签和类别（战营 / 混营实战 / 偷矿 / 互刷）；
 - 当前成员数 `/50`、平均大本、人均奖杯、首领；
@@ -49,7 +49,7 @@
 
 - `GET /api/clan/overview` 返回概览卡片；`GET /api/clan/overview/{clan_tag}` 返回单部落聚合详情。
 - 两个接口只读现有 `accounts` 快照、`coc_raw` 捐兵字段、`clan_profile_cache`、`current_war_cache` 和 `capital_raid_status_cache`，请求路径不访问 COC API。
-- `clan_profile_cache` 保存 12 个已启用自有部落的规范化官方资料，跟随 `coc_sync` 每 6 小时更新；失败时保留上次成功值并在页面标记为旧缓存。
+- `clan_profile_cache` 保存 11 个已启用自有部落的规范化官方资料，跟随 `coc_sync` 每 6 小时更新；失败时保留上次成功值并在页面标记为旧缓存。
 - `capital_raid_status` 每 10 分钟检查一次：突袭周末中仅继续查询尚未开启或失败的部落，检测到已开启后停止重复拉取；周末结束后收口为“已结束”或“本周未开启”。
 - 官方徽章来自 `https://api-assets.clashofclans.com`，页面已提供加载失败占位。真机若只显示占位，需在微信公众平台将该域名加入图片下载合法域名。
 - 只统计 `membership_status = 'member'` 且当前 `clan_tag` 命中已启用自有部落的账号。

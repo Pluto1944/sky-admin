@@ -69,13 +69,9 @@ coc_sync:
       name: "秋雨不问梧桐意"
       category: normal
       enabled: true
-    - tag: "#2COUL898"
-      name: "Avalon"
-      category: normal
-      enabled: true
     - tag: "#U2L"
       name: "仙境"
-      category: flat
+      category: normal
       enabled: true
     - tag: "#YCOC"
       name: "Minecraft(互刷一营)"
@@ -105,9 +101,10 @@ coc_sync:
       name: "清夜坠玄天(互刷七营)"
       category: farm
       enabled: true
+    # 互刷八营暂时空缺、筹建中；冰风谷已调整为偷矿，不作为八营占位。
     - tag: "#L0YLR02L"
-      name: "冰风谷wy(互刷八营)"
-      category: farm
+      name: "冰风谷wy"
+      category: flat
       enabled: true
     # - tag: "#YYYYY"
     #   name: "苍穹三部"
