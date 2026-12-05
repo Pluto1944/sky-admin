@@ -1,13 +1,13 @@
 """从完整 CWL 原始档案重建月度玩家战绩投影。"""
 from __future__ import annotations
 
-import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
 from modules.coc_sync.cwl_live import group_war_tags
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.sql import execute_sql
 
 
 def _int(value: Any) -> int:
@@ -98,7 +98,7 @@ def build_league_result_rows(
 
 
 def rebuild_league_results(
-    conn: sqlite3.Connection,
+    conn: Any,
     group: dict,
     wars: dict[str, dict],
     team: dict,
@@ -113,34 +113,52 @@ def rebuild_league_results(
     if not period or team_index is None or not clan_tag:
         raise ValueError("联赛队伍缺少 period、team_index 或 clan_tag")
     timestamp = rebuilt_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
-    conn.execute(
-        "DELETE FROM league_results WHERE period = ? AND clan_tag = ?",
-        (period, clan_tag),
+    execute_sql(
+        conn,
+        "DELETE FROM league_results WHERE period = :period AND clan_tag = :clan_tag",
+        {"period": period, "clan_tag": clan_tag},
     )
     written = skipped = 0
     for row in rows:
-        exists = conn.execute(
-            "SELECT 1 FROM accounts WHERE player_tag = ?", (row["player_tag"],)
+        exists = execute_sql(
+            conn,
+            "SELECT 1 FROM accounts WHERE player_tag = :player_tag",
+            {"player_tag": row["player_tag"]},
         ).fetchone()
         if not exists:
             skipped += 1
             continue
-        conn.execute(
+        execute_sql(
+            conn,
             """INSERT INTO league_results
                (period, team_index, team_alias, team_name, clan_tag, category,
                 player_tag, account_name, total_stars, attacks, appearances,
                 missed_attacks, offense_1stars, offense_3stars, defense_3stars,
                 defense_total, fetched_at, raw_metrics)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                period, team_index, team.get("team_alias") or str(team_index),
-                team.get("team_name"), clan_tag,
-                team.get("category") or "combat", row["player_tag"], row["account_name"],
-                row["total_stars"], row["attacks"], row["appearances"],
-                row["missed_attacks"], row["offense_1stars"], row["offense_3stars"],
-                row["defense_3stars"], row["defense_total"], timestamp,
-                '{"source":"cwl_raw_projection","version":3}',
-            ),
+               VALUES (:period, :team_index, :team_alias, :team_name, :clan_tag,
+                       :category, :player_tag, :account_name, :total_stars, :attacks,
+                       :appearances, :missed_attacks, :offense_1stars, :offense_3stars,
+                       :defense_3stars, :defense_total, :fetched_at, :raw_metrics)""",
+            {
+                "period": period,
+                "team_index": team_index,
+                "team_alias": team.get("team_alias") or str(team_index),
+                "team_name": team.get("team_name"),
+                "clan_tag": clan_tag,
+                "category": team.get("category") or "combat",
+                "player_tag": row["player_tag"],
+                "account_name": row["account_name"],
+                "total_stars": row["total_stars"],
+                "attacks": row["attacks"],
+                "appearances": row["appearances"],
+                "missed_attacks": row["missed_attacks"],
+                "offense_1stars": row["offense_1stars"],
+                "offense_3stars": row["offense_3stars"],
+                "defense_3stars": row["defense_3stars"],
+                "defense_total": row["defense_total"],
+                "fetched_at": timestamp,
+                "raw_metrics": '{"source":"cwl_raw_projection","version":3}',
+            },
         )
         written += 1
     return written, skipped

@@ -1,18 +1,19 @@
 """互刷部落清退辅助数据。
 
 填坑号是人工维护的长期身份；当前部落归属和活跃事实仍以 ``accounts`` 为准。
-本模块只操作本地 SQLite，不在 API 请求路径访问腾讯文档或 COC。
+本模块只操作本地数据库，不在 API 请求路径访问腾讯文档或 COC；读写 SQL 支持
+迁移期 SQLite 与 SQLAlchemy Core 连接。
 """
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.sql import execute_sql, row_to_dict
 
 
 REQUIRED_FILL_ACCOUNT_HEADERS = {
@@ -93,17 +94,21 @@ def parse_fill_account_rows(
     return records
 
 
-def upsert_fill_accounts(conn: sqlite3.Connection, records: Iterable[dict]) -> int:
+def upsert_fill_accounts(conn, records: Iterable[dict]) -> int:
     """幂等写入填坑号登记；不因账号当前离开联盟而删除长期身份。"""
     count = 0
     for record in records:
-        conn.execute(
+        execute_sql(
+            conn,
             """INSERT INTO farm_fill_accounts
                (account_number, player_tag, account_name_snapshot,
                 town_hall_level_snapshot, source_clan_text, source_clan_tag,
                 source_checked_text, status, source_doc_id, source_sheet_id,
                 source_sheet_title, imported_at, updated_at, note)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (:account_number, :player_tag, :account_name_snapshot,
+                       :town_hall_level_snapshot, :source_clan_text, :source_clan_tag,
+                       :source_checked_text, :status, :source_doc_id, :source_sheet_id,
+                       :source_sheet_title, :imported_at, :updated_at, :note)
                ON CONFLICT(account_number) DO UPDATE SET
                    player_tag = excluded.player_tag,
                    account_name_snapshot = excluded.account_name_snapshot,
@@ -117,16 +122,21 @@ def upsert_fill_accounts(conn: sqlite3.Connection, records: Iterable[dict]) -> i
                    source_sheet_title = excluded.source_sheet_title,
                    updated_at = excluded.updated_at,
                    note = COALESCE(farm_fill_accounts.note, excluded.note)""",
-            (
-                record["account_number"], record["player_tag"],
-                record.get("account_name_snapshot"),
-                record.get("town_hall_level_snapshot"),
-                record.get("source_clan_text"), record.get("source_clan_tag"),
-                record.get("source_checked_text"), record.get("status") or "active",
-                record["source_doc_id"], record["source_sheet_id"],
-                record.get("source_sheet_title"), record["imported_at"],
-                record["updated_at"], record.get("note"),
-            ),
+            {
+                "account_number": record["account_number"],
+                "player_tag": record["player_tag"],
+                "account_name_snapshot": record.get("account_name_snapshot"),
+                "town_hall_level_snapshot": record.get("town_hall_level_snapshot"),
+                "source_clan_text": record.get("source_clan_text"),
+                "source_clan_tag": record.get("source_clan_tag"),
+                "source_checked_text": record.get("source_checked_text"),
+                "status": record.get("status") or "active",
+                "source_doc_id": record["source_doc_id"],
+                "source_sheet_id": record["source_sheet_id"],
+                "source_sheet_title": record.get("source_sheet_title"),
+                "imported_at": record["imported_at"],
+                "updated_at": record["updated_at"], "note": record.get("note"),
+            },
         )
         count += 1
     return count
@@ -141,7 +151,7 @@ def _activity_reasons(value: Any) -> list[str]:
 
 
 def farm_management_by_clan(
-    conn: sqlite3.Connection,
+    conn,
     clan_tags: Iterable[str],
     *,
     inactive_limit: int = 5,
@@ -163,27 +173,29 @@ def farm_management_by_clan(
     if not configured:
         return result
 
-    fill_rows = conn.execute(
+    fill_rows = [row_to_dict(row) for row in execute_sql(
+        conn,
         """SELECT account_number, player_tag, account_name_snapshot,
                   town_hall_level_snapshot, imported_at
            FROM farm_fill_accounts
            WHERE status = 'active'
            ORDER BY account_number"""
-    ).fetchall()
-    fill_by_player: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    ).fetchall()]
+    fill_by_player: dict[str, list[dict]] = defaultdict(list)
     for row in fill_rows:
         key = canonical_tag(row["player_tag"])
         if key:
             fill_by_player[key].append(row)
 
     members_by_clan: dict[str, list[dict]] = defaultdict(list)
-    account_rows = conn.execute(
+    account_rows = [row_to_dict(row) for row in execute_sql(
+        conn,
         """SELECT player_tag, account_name, town_hall_level, clan_tag, clan_role,
                   last_activity_at, last_activity_reason, activity_observed_since,
                   last_synced_at
            FROM accounts
            WHERE COALESCE(membership_status, 'member') = 'member'"""
-    ).fetchall()
+    ).fetchall()]
     for row in account_rows:
         clan_key = canonical_tag(row["clan_tag"])
         configured_tag = configured.get(clan_key)

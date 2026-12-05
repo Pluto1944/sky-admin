@@ -73,9 +73,12 @@ def _initialize_worker_database(
                 interrupted_at=identity.started_at,
                 reason="M4 Worker 进程重启，上一轮未正常结束",
                 job_id_prefix="sync_worker:",
+                transaction=runtime_db.transaction,
             )
             queue.interrupt_running_tasks(reason="M4 Worker 进程重启")
-            record_service_runtime(runtime_db.conn, identity)
+            record_service_runtime(
+                runtime_db.conn, identity, transaction=runtime_db.transaction,
+            )
             return
         except sqlite3.OperationalError as exc:
             if str(exc).lower() not in {"database is locked", "database table is locked"}:
@@ -153,6 +156,7 @@ class SyncWorker:
                 self.db.conn,
                 job_id,
                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                transaction=self.db.transaction,
             )
             future = self.executor.submit(_execute, task)
             self.active[future] = {"task": task, "run_id": run_id, "started": time.monotonic()}
@@ -167,7 +171,9 @@ class SyncWorker:
                 details["task"]["id"], self.worker_id,
                 lease_seconds=self.lease_seconds,
             )
-        touch_service_runtime(self.db.conn, "sync_worker")
+        touch_service_runtime(
+            self.db.conn, "sync_worker", transaction=self.db.transaction,
+        )
         self.last_heartbeat = current
 
     def _settle(self) -> int:
@@ -206,6 +212,7 @@ class SyncWorker:
                 duration_ms=duration_ms,
                 reason=reason,
                 events=outcome.events,
+                transaction=self.db.transaction,
             )
             print(
                 f"[{finished_at}] {task['resource_type']} task={task['id']} "
@@ -251,7 +258,9 @@ def main() -> int:
             return 0
         # Keep the service visible and healthy while cut-over is empty.
         while True:
-            touch_service_runtime(runtime_db.conn, "sync_worker")
+            touch_service_runtime(
+                runtime_db.conn, "sync_worker", transaction=runtime_db.transaction,
+            )
             time.sleep(30)
 
     runtime_db.close()

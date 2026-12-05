@@ -15,9 +15,10 @@ import uuid
 import re
 from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.sql import execute_sql, row_to_dict
 
 from .plans import (
     ACTIVE_PLAN_CODES,
@@ -105,7 +106,7 @@ def _member(
 
 
 def _alliance_audit(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     alliance_id: int,
     actor_user_id: int | None,
@@ -115,21 +116,25 @@ def _alliance_audit(
     details: Mapping[str, object] | None = None,
     timestamp: str,
 ) -> None:
-    conn.execute(
+    execute_sql(
+        conn,
         """INSERT INTO alliance_audit_events
            (event_key, alliance_id, actor_user_id, action, entity_type,
             entity_id, details_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            f"ops-{action}-{uuid.uuid4().hex}", int(alliance_id), actor_user_id,
-            action, entity_type, str(entity_id) if entity_id is not None else None,
-            _json(dict(details or {})), timestamp,
-        ),
+           VALUES (:event_key, :alliance_id, :actor_user_id, :action, :entity_type,
+                   :entity_id, :details_json, :created_at)""",
+        {
+            "event_key": f"ops-{action}-{uuid.uuid4().hex}",
+            "alliance_id": int(alliance_id), "actor_user_id": actor_user_id,
+            "action": action, "entity_type": entity_type,
+            "entity_id": str(entity_id) if entity_id is not None else None,
+            "details_json": _json(dict(details or {})), "created_at": timestamp,
+        },
     )
 
 
 def _platform_audit(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     actor_user_id: int | None,
     action: str,
@@ -138,16 +143,20 @@ def _platform_audit(
     details: Mapping[str, object] | None = None,
     timestamp: str,
 ) -> None:
-    conn.execute(
+    execute_sql(
+        conn,
         """INSERT INTO platform_audit_events
            (event_key, actor_user_id, action, entity_type, entity_id,
             details_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (
-            f"platform-{action}-{uuid.uuid4().hex}", actor_user_id, action,
-            entity_type, str(entity_id) if entity_id is not None else None,
-            _json(dict(details or {})), timestamp,
-        ),
+           VALUES (:event_key, :actor_user_id, :action, :entity_type, :entity_id,
+                   :details_json, :created_at)""",
+        {
+            "event_key": f"platform-{action}-{uuid.uuid4().hex}",
+            "actor_user_id": actor_user_id, "action": action,
+            "entity_type": entity_type,
+            "entity_id": str(entity_id) if entity_id is not None else None,
+            "details_json": _json(dict(details or {})), "created_at": timestamp,
+        },
     )
 
 
@@ -1740,7 +1749,7 @@ def grant_alliance_plan(
 
 
 def reconcile_expired_plan_grants(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     transaction: Callable[..., AbstractContextManager],
     now: datetime | None = None,
@@ -1751,51 +1760,62 @@ def reconcile_expired_plan_grants(
     expired = 0
     deactivated = 0
     with transaction(write=True):
-        rows = conn.execute(
+        rows = [row_to_dict(row) for row in execute_sql(
+            conn,
             f"""SELECT grants.id, grants.alliance_id, grants.plan_code, grants.expires_at
                FROM alliance_plan_grants AS grants
                WHERE grants.status='active' AND grants.plan_code IN {TIME_LIMITED_PLAN_SQL}
                  AND grants.expires_at IS NOT NULL
-                 AND grants.expires_at <= ?
+                 AND grants.expires_at <= :downgrade_before
                ORDER BY grants.id""",
-            (downgrade_before,),
-        ).fetchall()
-        free_plan = conn.execute(
+            {"downgrade_before": downgrade_before},
+        ).fetchall()]
+        free_plan = row_to_dict(execute_sql(
+            conn,
             "SELECT max_clans FROM alliance_plans WHERE plan_code='free' AND status='active'",
-        ).fetchone()
+        ).fetchone())
         free_limit = int(free_plan["max_clans"]) if free_plan else 3
         for row in rows:
-            conn.execute(
-                "UPDATE alliance_plan_grants SET status='expired', updated_at=? WHERE id=?",
-                (timestamp, row["id"]),
+            execute_sql(
+                conn,
+                "UPDATE alliance_plan_grants SET status='expired', updated_at=:updated_at WHERE id=:id",
+                {"updated_at": timestamp, "id": row["id"]},
             )
             # Keep the oldest subscribed clans within the free-plan capacity;
             # private subscription rows are retained and public facts are untouched.
-            extras = conn.execute(
+            active_clans = [row_to_dict(clan) for clan in execute_sql(
+                conn,
                 """SELECT id FROM alliance_clans
-                   WHERE alliance_id=? AND status='active'
-                   ORDER BY sort_order, id LIMIT -1 OFFSET ?""",
-                (row["alliance_id"], free_limit),
-            ).fetchall()
+                   WHERE alliance_id=:alliance_id AND status='active'
+                   ORDER BY sort_order, id""",
+                {"alliance_id": row["alliance_id"]},
+            ).fetchall()]
+            extras = active_clans[free_limit:]
             for extra in extras:
-                conn.execute(
-                    "UPDATE alliance_clans SET status='inactive', updated_at=? WHERE id=?",
-                    (timestamp, extra["id"]),
+                execute_sql(
+                    conn,
+                    "UPDATE alliance_clans SET status='inactive', updated_at=:updated_at WHERE id=:id",
+                    {"updated_at": timestamp, "id": extra["id"]},
                 )
             deactivated += len(extras)
-            conn.execute(
+            execute_sql(
+                conn,
                 """UPDATE alliances
-                   SET plan_code='free', clan_limit_override=NULL, updated_at=?
-                   WHERE id=?""",
-                (timestamp, row["alliance_id"]),
+                   SET plan_code='free', clan_limit_override=NULL, updated_at=:updated_at
+                   WHERE id=:id""",
+                {"updated_at": timestamp, "id": row["alliance_id"]},
             )
-            conn.execute(
+            execute_sql(
+                conn,
                 """INSERT INTO alliance_plan_grants
                    (alliance_id, plan_code, status, starts_at, expires_at,
                     granted_by_user_id, note, created_at, updated_at)
-                   VALUES (?, 'free', 'active', ?, NULL, NULL,
-                           '会员权益宽限期结束后自动降级', ?, ?)""",
-                (row["alliance_id"], timestamp, timestamp, timestamp),
+                   VALUES (:alliance_id, 'free', 'active', :starts_at, NULL, NULL,
+                           '会员权益宽限期结束后自动降级', :created_at, :updated_at)""",
+                {
+                    "alliance_id": row["alliance_id"], "starts_at": timestamp,
+                    "created_at": timestamp, "updated_at": timestamp,
+                },
             )
             _alliance_audit(
                 conn, alliance_id=int(row["alliance_id"]), actor_user_id=None,

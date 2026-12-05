@@ -7,12 +7,13 @@ B 方案下 registrations 是"报名事实的自包含源"：以 account_name（
 """
 from __future__ import annotations
 
-import sqlite3
 from typing import Optional
+
+from shared.db.sql import execute_sql, row_to_dict
 
 
 class RegistrationRepository:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn):
         self.conn = conn
 
     def add_registration(self, reg: dict) -> int:
@@ -26,7 +27,8 @@ class RegistrationRepository:
         INSERT INTO registrations
             (account_name, player_name, period, match_value, join_combat,
              willing_to_manage, account_type, league_type, rank_order, player_tag)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (:account_name, :player_name, :period, :match_value, :join_combat,
+                :willing_to_manage, :account_type, :league_type, :rank_order, :player_tag)
         ON CONFLICT(account_name, period) DO UPDATE SET
             player_name        = excluded.player_name,
             match_value        = excluded.match_value,
@@ -34,34 +36,42 @@ class RegistrationRepository:
             willing_to_manage  = excluded.willing_to_manage,
             account_type       = excluded.account_type,
             player_tag         = COALESCE(excluded.player_tag, registrations.player_tag)
+        RETURNING id
         """
-        cur = self.conn.execute(
+        row = execute_sql(
+            self.conn,
             sql,
-            (
-                reg["account_name"],
-                reg.get("player_name"),
-                reg["period"],
-                reg.get("match_value"),
-                1 if reg.get("join_combat") else 0,
-                1 if reg.get("willing_to_manage") else 0,
-                reg.get("account_type"),
-                reg.get("league_type"),
-                reg.get("rank_order"),
-                reg.get("player_tag"),
-            ),
-        )
-        return cur.lastrowid
+            {
+                "account_name": reg["account_name"],
+                "player_name": reg.get("player_name"),
+                "period": reg["period"],
+                "match_value": reg.get("match_value"),
+                "join_combat": 1 if reg.get("join_combat") else 0,
+                "willing_to_manage": 1 if reg.get("willing_to_manage") else 0,
+                "account_type": reg.get("account_type"),
+                "league_type": reg.get("league_type"),
+                "rank_order": reg.get("rank_order"),
+                "player_tag": reg.get("player_tag"),
+            },
+        ).fetchone()
+        return int(row[0])
 
     def delete_period(self, period: str) -> int:
         """删除指定月份的报名快照，避免完整导入后残留旧账号。"""
-        cur = self.conn.execute("DELETE FROM registrations WHERE period = ?", (period,))
+        cur = execute_sql(
+            self.conn,
+            "DELETE FROM registrations WHERE period = :period",
+            {"period": period},
+        )
         return cur.rowcount
 
     def get_registrations(self, period: str) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM registrations WHERE period = ?", (period,)
+        rows = execute_sql(
+            self.conn,
+            "SELECT * FROM registrations WHERE period = :period",
+            {"period": period},
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [row_to_dict(row) for row in rows]
 
 
     def last_period_of(self, account_name: str) -> Optional[str]:
@@ -71,35 +81,41 @@ class RegistrationRepository:
         """
         if not account_name:
             return None
-        row = self.conn.execute(
-            "SELECT MAX(period) AS p FROM registrations WHERE account_name = ?",
-            (account_name,),
+        row = execute_sql(
+            self.conn,
+            "SELECT MAX(period) AS p FROM registrations WHERE account_name = :account_name",
+            {"account_name": account_name},
         ).fetchone()
-        return row["p"] if row and row["p"] else None
+        value = row_to_dict(row)
+        return value["p"] if value and value["p"] else None
 
     def update_arrangement(
         self, reg_id: int, league_type: str, rank_order: int
     ) -> None:
-        self.conn.execute(
-            "UPDATE registrations SET league_type = ?, rank_order = ? WHERE id = ?",
-            (league_type, rank_order, reg_id),
+        execute_sql(
+            self.conn,
+            "UPDATE registrations SET league_type = :league_type, "
+            "rank_order = :rank_order WHERE id = :id",
+            {"league_type": league_type, "rank_order": rank_order, "id": reg_id},
         )
 
     def clear_arrangements(self, period: str) -> int:
         """清空本期旧编排，避免重跑后被过滤账号保留历史队伍。"""
-        cur = self.conn.execute(
+        cur = execute_sql(
+            self.conn,
             """
             UPDATE registrations
             SET league_type = NULL, rank_order = NULL, team_info = NULL
-            WHERE period = ?
+            WHERE period = :period
             """,
-            (period,),
+            {"period": period},
         )
         return cur.rowcount
 
     def update_team_info(self, reg_id: int, team_info: str) -> None:
         """回写该报名记录分配到哪个队伍。"""
-        self.conn.execute(
-            "UPDATE registrations SET team_info = ? WHERE id = ?",
-            (team_info, reg_id),
+        execute_sql(
+            self.conn,
+            "UPDATE registrations SET team_info = :team_info WHERE id = :id",
+            {"team_info": team_info, "id": reg_id},
         )

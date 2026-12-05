@@ -51,9 +51,13 @@ def test_service_runtime_roundtrip_and_heartbeat():
     db = Database(":memory:")
     db.init_schema()
     identity = _identity("scheduler")
-    record_service_runtime(db.conn, identity, heartbeat_at="2026-10-06T00:00:00+00:00")
+    record_service_runtime(
+        db.conn, identity, heartbeat_at="2026-10-06T00:00:00+00:00",
+        transaction=db.transaction,
+    )
     touch_service_runtime(
-        db.conn, "scheduler", heartbeat_at="2026-10-06T00:01:00+00:00"
+        db.conn, "scheduler", heartbeat_at="2026-10-06T00:01:00+00:00",
+        transaction=db.transaction,
     )
 
     runtime = get_service_runtime(db.conn, "scheduler")

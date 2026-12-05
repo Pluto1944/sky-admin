@@ -26,6 +26,19 @@ def execute_sql(
     return connection.execute(statement, parameters or {})
 
 
+def executemany_sql(
+    connection: Connection | sqlite3.Connection,
+    statement: str,
+    parameter_sets: Sequence[Mapping[str, Any]],
+):
+    """Execute a batch of named-parameter mappings on either supported connection."""
+    if not parameter_sets:
+        return None
+    if isinstance(connection, Connection):
+        return connection.execute(text(statement), list(parameter_sets))
+    return connection.executemany(statement, list(parameter_sets))
+
+
 def row_to_dict(row: Any) -> dict[str, Any] | None:
     """Convert either ``sqlite3.Row`` or SQLAlchemy ``Row`` to a plain mapping."""
     if row is None:

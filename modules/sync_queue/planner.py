@@ -7,15 +7,14 @@ scheduler before any task type is cut over.
 from __future__ import annotations
 
 import json
-import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import AbstractContextManager
-from typing import Callable
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import config
 from modules.coc_sync.official.mapper import normalize_tag
-from modules.alliance.plans import TIME_LIMITED_PLAN_SQL
+from shared.db.sql import execute_sql, row_to_dict
 
 from .config import RESOURCE_TYPES, parse_resource_types
 from .refresh_policy import (
@@ -52,12 +51,31 @@ def _current_war_policy(
     return priority, interval
 
 
+def _recently_expired_grant(row: dict, current: datetime) -> bool:
+    """Match the legacy seven-day grace rule without SQLite datetime SQL."""
+    if row.get("grant_id") is None:
+        return False
+    if row.get("grant_status") != "active":
+        return True
+    expires_at = row.get("grant_expires_at")
+    if not expires_at:
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    cutoff = _as_utc(current).replace(microsecond=0) - timedelta(days=7)
+    return parsed.astimezone(timezone.utc) <= cutoff
+
+
 class SyncPlanner:
     """Reconcile subscriptions and plan shadow/live work by resource type."""
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         transaction: Callable[..., AbstractContextManager],
     ):
         self.conn = conn
@@ -65,22 +83,16 @@ class SyncPlanner:
         self.queue = SyncQueueRepository(conn, transaction)
 
     def _clan_interests(self, current: datetime) -> list[dict]:
-        current_text = _as_utc(current).isoformat(timespec="seconds")
         cache_by_tag = {
-            normalize_tag(row["clan_tag"]): dict(row)
-            for row in self.conn.execute("SELECT * FROM current_war_cache").fetchall()
+            normalize_tag(row["clan_tag"]): row
+            for row in self._fetchall("SELECT * FROM current_war_cache")
             if normalize_tag(row["clan_tag"])
         }
-        rows = self.conn.execute(
-            f"""SELECT clans.id, clans.alliance_id, clans.clan_tag, clans.category,
-                      alliances.plan_code,
-                      CASE
-                        WHEN alliances.plan_code IN {TIME_LIMITED_PLAN_SQL} AND grants.id IS NOT NULL
-                         AND (grants.status!='active' OR
-                              (grants.expires_at IS NOT NULL AND
-                               datetime(grants.expires_at) <= datetime(?, '-7 days')))
-                        THEN 'low' ELSE plans.sync_tier
-                      END AS sync_tier
+        rows = self._fetchall(
+            """SELECT clans.id, clans.alliance_id, clans.clan_tag, clans.category,
+                      alliances.plan_code, plans.sync_tier,
+                      grants.id AS grant_id, grants.status AS grant_status,
+                      grants.expires_at AS grant_expires_at
                FROM alliance_clans AS clans
                JOIN alliances ON alliances.id = clans.alliance_id
                JOIN alliance_plans AS plans ON plans.plan_code = alliances.plan_code
@@ -89,15 +101,18 @@ class SyncPlanner:
                                WHERE g.alliance_id=alliances.id)
                WHERE clans.status = 'active' AND alliances.status = 'active'
                  AND plans.status = 'active'
-               ORDER BY clans.id""",
-            (current_text,),
-        ).fetchall()
+               ORDER BY clans.id"""
+        )
         interests: list[dict] = []
         for row in rows:
             tag = normalize_tag(row["clan_tag"])
             if not tag:
                 continue
-            tier = row["sync_tier"]
+            expired_recently = (
+                row["plan_code"] in {"standard", "premium", "paid"}
+                and _recently_expired_grant(row, current)
+            )
+            tier = "low" if expired_recently else row["sync_tier"]
             base_interval = 24 * 60 * 60 if tier == "low" else 6 * 60 * 60
             common = {
                 "source_type": "alliance_clan",
@@ -131,23 +146,17 @@ class SyncPlanner:
         return interests
 
     def _cwl_interests(self, current: datetime) -> list[dict]:
-        current_text = _as_utc(current).isoformat(timespec="seconds")
         local_now = current.astimezone(BUSINESS_TZ)
         # The legacy live collector only runs through day 12.  Shadow targets
         # deliberately mirror that boundary until a later M4 cut-over reviews it.
         if local_now.day > 12:
             return []
         period = local_now.strftime("%Y-%m")
-        rows = self.conn.execute(
-            f"""SELECT teams.id, seasons.alliance_id, seasons.period,
-                      teams.clan_tag, teams.category, alliances.plan_code,
-                      CASE
-                        WHEN alliances.plan_code IN {TIME_LIMITED_PLAN_SQL} AND grants.id IS NOT NULL
-                         AND (grants.status!='active' OR
-                              (grants.expires_at IS NOT NULL AND
-                               datetime(grants.expires_at) <= datetime(?, '-7 days')))
-                        THEN 'low' ELSE plans.sync_tier
-                      END AS sync_tier
+        rows = self._fetchall(
+            """SELECT teams.id, seasons.alliance_id, seasons.period,
+                      teams.clan_tag, teams.category, alliances.plan_code, plans.sync_tier,
+                      grants.id AS grant_id, grants.status AS grant_status,
+                      grants.expires_at AS grant_expires_at
                FROM alliance_cwl_teams AS teams
                JOIN alliance_cwl_seasons AS seasons ON seasons.id = teams.season_id
                JOIN alliances ON alliances.id = seasons.alliance_id
@@ -155,18 +164,23 @@ class SyncPlanner:
                LEFT JOIN alliance_plan_grants AS grants
                  ON grants.id=(SELECT MAX(g.id) FROM alliance_plan_grants AS g
                                WHERE g.alliance_id=alliances.id)
-               WHERE seasons.period = ?
+               WHERE seasons.period = :period
                  AND seasons.status IN ('active', 'frozen', 'complete')
                  AND alliances.status = 'active' AND plans.status = 'active'
                ORDER BY teams.id""",
-            (current_text, period),
-        ).fetchall()
+            {"period": period},
+        )
         interests: list[dict] = []
         for row in rows:
             tag = normalize_tag(row["clan_tag"])
             if not tag:
                 continue
-            high_quality = row["sync_tier"] in {"high", "internal"}
+            expired_recently = (
+                row["plan_code"] in {"standard", "premium", "paid"}
+                and _recently_expired_grant(row, current)
+            )
+            sync_tier = "low" if expired_recently else row["sync_tier"]
+            high_quality = sync_tier in {"high", "internal"}
             interval = (
                 2 * 60
                 if high_quality
@@ -185,7 +199,7 @@ class SyncPlanner:
                     "clan_tag": tag,
                     "category": row["category"],
                     "plan_code": row["plan_code"],
-                    "sync_tier": row["sync_tier"],
+                    "sync_tier": sync_tier,
                 },
             })
         return interests
@@ -210,26 +224,26 @@ class SyncPlanner:
         local_now = current.astimezone(BUSINESS_TZ)
         if local_now.day <= 12:
             period = local_now.strftime("%Y-%m")
-            rows = self.conn.execute(
+            rows = self._fetchall(
                 """SELECT clan_tag FROM league_teams
-                   WHERE period = ? AND category IN ('combat', 'shell')
+                   WHERE period = :period AND category IN ('combat', 'shell')
                    UNION
                    SELECT teams.clan_tag
                    FROM alliance_cwl_teams AS teams
                    JOIN alliance_cwl_seasons AS seasons ON seasons.id = teams.season_id
-                   WHERE seasons.period = ?
+                   WHERE seasons.period = :period
                      AND seasons.status IN ('active', 'frozen', 'complete')""",
-                (period, period),
-            ).fetchall()
+                {"period": period},
+            )
             expected["cwl_live"] = {
                 f"{period}:{tag}" for row in rows
                 if (tag := normalize_tag(row["clan_tag"]))
             }
         planned: dict[str, set[str]] = {name: set() for name in expected}
-        for row in self.conn.execute(
+        for row in self._fetchall(
             """SELECT resource_type, resource_key FROM sync_targets
                WHERE status = 'active'"""
-        ).fetchall():
+        ):
             if row["resource_type"] in planned:
                 planned[row["resource_type"]].add(row["resource_key"])
         return {
@@ -241,6 +255,9 @@ class SyncPlanner:
             }
             for name in expected
         }
+
+    def _fetchall(self, statement: str, parameters: dict | None = None) -> list[dict]:
+        return [row_to_dict(row) for row in execute_sql(self.conn, statement, parameters)]
 
     def reconcile_targets(
         self,

@@ -1951,7 +1951,9 @@ def run_one(db: Database, job_id: str, force: bool = False) -> dict:
     started_at = now_iso()
     run_id: int | None = None
     try:
-        run_id = start_job_run(db.conn, job_id, started_at)
+        run_id = start_job_run(
+            db.conn, job_id, started_at, transaction=db.transaction,
+        )
     except Exception as exc:  # noqa: BLE001 - 观测失败不能阻断业务任务
         print(f"[warn] 无法创建任务观测记录 {job_id}: {exc}", file=sys.stderr)
 
@@ -2000,6 +2002,7 @@ def run_one(db: Database, job_id: str, force: bool = False) -> dict:
                 duration_ms=round(duration * 1000),
                 reason=reason,
                 events=request_capture.events,
+                transaction=db.transaction,
             )
         except Exception as exc:  # noqa: BLE001 - 观测失败不能改变业务结果
             print(f"[warn] 无法完成任务观测记录 {job_id}: {exc}", file=sys.stderr)
@@ -2025,6 +2028,7 @@ def _maybe_prune_observability(db: Database) -> None:
     try:
         prune_observability_history(
             db.conn, retention_days=OBSERVABILITY_RETENTION_DAYS,
+            transaction=db.transaction,
         )
     except Exception as exc:  # noqa: BLE001 - 观测维护失败不能阻断业务任务
         print(f"[warn] 观测历史清理失败: {exc}", file=sys.stderr)
@@ -2077,19 +2081,22 @@ def loop() -> None:
         interrupted = interrupt_running_job_runs(
             db.conn, interrupted_at=runtime_identity.started_at,
             exclude_job_prefixes=("sync_worker:",),
+            transaction=db.transaction,
         )
         if interrupted:
             print(f"[{now_iso()}] 已收口上一进程遗留任务 {interrupted} 条")
     except Exception as exc:  # noqa: BLE001 - 观测恢复失败不能阻断调度
         print(f"[warn] 无法收口上一进程遗留任务: {exc}", file=sys.stderr)
-    record_service_runtime(db.conn, runtime_identity)
+    record_service_runtime(
+        db.conn, runtime_identity, transaction=db.transaction,
+    )
     print(
         f"[{now_iso()}] 调度器启动，轮询间隔 {POLL_SECONDS}s，"
         f"版本 {runtime_identity.release_version}，提交 {runtime_identity.git_commit[:12]}"
     )
     while True:
         _maybe_prune_observability(db)
-        touch_service_runtime(db.conn, "scheduler")
+        touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
         now_ts = datetime.now(timezone.utc).timestamp()
         for job_id, job in JOBS.items():
             row = _get_row(db, job_id)
@@ -2099,9 +2106,9 @@ def loop() -> None:
             if next_ts is not None and now_ts < next_ts:
                 continue
             result = run_one(db, job_id)
-            touch_service_runtime(db.conn, "scheduler")
+            touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
             print(f"[{now_iso()}] {job['name']}({job_id}): {result.get('status')} {result.get('reason', '')}")
-        touch_service_runtime(db.conn, "scheduler")
+        touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
         time.sleep(POLL_SECONDS)
 
 

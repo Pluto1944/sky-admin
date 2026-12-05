@@ -7,8 +7,10 @@ while retaining a much smaller lifecycle safety net for low-tier resources.
 from __future__ import annotations
 
 import json
-import sqlite3
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+
+from shared.db.sql import execute_sql, row_to_dict
 
 from modules.coc_sync.cwl_live import group_war_tags
 
@@ -65,7 +67,7 @@ def _backoff(failures: int, values: tuple[int, ...]) -> int:
 
 
 def paid_current_war_interval_seconds(
-    cache: dict | sqlite3.Row | None,
+    cache: Mapping | None,
     now: datetime | None = None,
 ) -> int:
     """Return the automatic high-quality interval for a current-war cache."""
@@ -88,7 +90,7 @@ def paid_current_war_interval_seconds(
 
 
 def low_current_war_interval_seconds(
-    cache: dict | sqlite3.Row | None,
+    cache: Mapping | None,
     now: datetime | None = None,
 ) -> int:
     """Return the low-tier discovery/finalization interval.
@@ -116,7 +118,7 @@ def low_current_war_interval_seconds(
 
 
 def cwl_page_interval_seconds(
-    conn: sqlite3.Connection,
+    conn,
     period: str,
     clan_tag: str,
 ) -> int:
@@ -126,7 +128,7 @@ def cwl_page_interval_seconds(
 
 
 def low_cwl_interval_seconds(
-    conn: sqlite3.Connection,
+    conn,
     period: str,
     clan_tag: str,
     now: datetime | None = None,
@@ -148,23 +150,26 @@ def low_cwl_interval_seconds(
 
 
 def _cwl_war_rows(
-    conn: sqlite3.Connection,
+    conn,
     period: str,
     clan_tag: str,
-) -> list[sqlite3.Row]:
-    group_row = conn.execute(
+) -> list[dict]:
+    group_row = row_to_dict(execute_sql(
+        conn,
         """SELECT data_json FROM cwl_live_group_cache
-           WHERE period=? AND clan_tag=? AND data_json IS NOT NULL""",
-        (period, clan_tag),
-    ).fetchone()
+           WHERE period=:period AND clan_tag=:clan_tag AND data_json IS NOT NULL""",
+        {"period": period, "clan_tag": clan_tag},
+    ).fetchone())
     if group_row is None:
         return []
     war_tags = group_war_tags(_json_object(group_row["data_json"]))
     if not war_tags:
         return []
-    placeholders = ",".join("?" for _ in war_tags)
-    return conn.execute(
+    war_binds = {f"war_tag_{index}": tag for index, tag in enumerate(war_tags)}
+    placeholders = ",".join(f":{key}" for key in war_binds)
+    return [row_to_dict(row) for row in execute_sql(
+        conn,
         f"""SELECT state, data_json FROM cwl_live_war_cache
             WHERE war_tag IN ({placeholders})""",
-        war_tags,
-    ).fetchall()
+        war_binds,
+    ).fetchall()]

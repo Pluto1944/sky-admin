@@ -14,6 +14,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -21,7 +22,6 @@ from shared.config.env_loader import load_env  # noqa: E402
 
 load_env()
 
-from config import DB_PATH  # noqa: E402
 from modules.coc_sync.cwl_live import group_war_tags  # noqa: E402
 from modules.coc_sync.cwl_projection import (  # noqa: E402
     group_raw_status,
@@ -29,85 +29,133 @@ from modules.coc_sync.cwl_projection import (  # noqa: E402
 )
 from modules.coc_sync.official.mapper import normalize_tag  # noqa: E402
 from shared.db.connection import Database  # noqa: E402
+from shared.db.core import CoreDatabase, resolve_database_url  # noqa: E402
+from shared.db.sql import execute_sql, row_to_dict  # noqa: E402
 
 
-def rebuild_period_from_raw(period: str) -> tuple[int, int, int]:
-    """从本地完整 CWL 档案重建一个月投影，不访问外部 API。
+def rebuild_period_from_connection(
+    connection: Any,
+    period: str,
+    *,
+    rebuilt_at: str | None = None,
+) -> tuple[int, int, int]:
+    """从给定事务连接重建月度投影，不访问外部 API。
 
     返回 ``(完整分组数, 写入行数, 不完整分组数)``。不完整分组不会改写其
-    既有投影，避免因短暂缺档把已验证的月度统计清空。
+    既有投影，避免因短暂缺档把已验证的月度统计清空。连接和事务由调用方拥有，
+    这里的读写 SQL 同时支持 SQLite 与 SQLAlchemy Core。
     """
-    db = Database(DB_PATH)
-    db.init_schema()
-    teams = [dict(row) for row in db.conn.execute(
+    teams = [row_to_dict(row) for row in execute_sql(
+        connection,
         """SELECT period, team_index, team_alias, team_name, clan_tag,
                   category, member_count, league_level
            FROM league_teams
-           WHERE period = ? AND category IN ('combat', 'shell')
+           WHERE period = :period AND category IN ('combat', 'shell')
            ORDER BY team_index""",
-        (period,),
+        {"period": period},
     ).fetchall()]
     if not teams:
-        db.close()
         return 0, 0, 0
 
-    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    timestamp = rebuilt_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
     complete = written = incomplete = 0
-    try:
-        db.conn.execute("BEGIN IMMEDIATE")
-        for team in teams:
-            clan_tag = normalize_tag(team.get("clan_tag"))
-            row = db.conn.execute(
-                "SELECT data_json FROM cwl_live_group_cache WHERE period = ? AND clan_tag = ?",
-                (period, clan_tag),
-            ).fetchone()
-            if not row or not row["data_json"]:
-                incomplete += 1
-                continue
-            try:
-                group = json.loads(row["data_json"])
-            except (TypeError, json.JSONDecodeError):
-                incomplete += 1
-                continue
+    for team in teams:
+        clan_tag = normalize_tag(team.get("clan_tag"))
+        row = execute_sql(
+            connection,
+            """SELECT data_json FROM cwl_live_group_cache
+               WHERE period = :period AND clan_tag = :clan_tag""",
+            {"period": period, "clan_tag": clan_tag},
+        ).fetchone()
+        group_row = row_to_dict(row)
+        if not group_row or not group_row["data_json"]:
+            incomplete += 1
+            continue
+        try:
+            group = json.loads(group_row["data_json"])
+        except (TypeError, json.JSONDecodeError):
+            incomplete += 1
+            continue
 
-            tags = group_war_tags(group)
-            wars: dict[str, dict] = {}
-            if tags:
-                placeholders = ",".join("?" for _ in tags)
-                for war_row in db.conn.execute(
-                    f"SELECT war_tag, data_json FROM cwl_live_war_cache WHERE war_tag IN ({placeholders})",
-                    tags,
-                ):
-                    try:
-                        wars[normalize_tag(war_row["war_tag"])] = json.loads(
-                            war_row["data_json"] or "{}"
-                        )
-                    except (TypeError, json.JSONDecodeError):
-                        continue
+        tags = group_war_tags(group)
+        wars: dict[str, dict] = {}
+        if tags:
+            tag_binds = {f"war_tag_{index}": tag for index, tag in enumerate(tags)}
+            placeholders = ", ".join(f":{key}" for key in tag_binds)
+            for war_row in execute_sql(
+                connection,
+                """SELECT war_tag, data_json FROM cwl_live_war_cache
+                   WHERE war_tag IN (""" + placeholders + ")",
+                tag_binds,
+            ).fetchall():
+                item = row_to_dict(war_row)
+                try:
+                    wars[normalize_tag(item["war_tag"])] = json.loads(
+                        item["data_json"] or "{}"
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    continue
 
-            status = group_raw_status(group, wars)
-            db.conn.execute(
-                """UPDATE cwl_live_group_cache
-                   SET raw_status = ?,
-                       raw_complete_at = CASE WHEN ? = 'complete' THEN ? ELSE NULL END
-                   WHERE period = ? AND clan_tag = ?""",
-                (status, status, timestamp, period, clan_tag),
-            )
-            if status != "complete":
-                incomplete += 1
-                continue
-            complete += 1
-            rows, _skipped = rebuild_league_results(
-                db.conn, group, wars, team, rebuilt_at=timestamp
-            )
-            written += rows
-        db.conn.commit()
-    except Exception:
-        db.conn.rollback()
-        raise
-    finally:
-        db.close()
+        status = group_raw_status(group, wars)
+        execute_sql(
+            connection,
+            """UPDATE cwl_live_group_cache
+               SET raw_status = :raw_status,
+                   raw_complete_at = CASE WHEN :complete_status = 'complete'
+                                          THEN :raw_complete_at ELSE NULL END
+               WHERE period = :period AND clan_tag = :clan_tag""",
+            {
+                "raw_status": status,
+                "complete_status": status,
+                "raw_complete_at": timestamp,
+                "period": period,
+                "clan_tag": clan_tag,
+            },
+        )
+        if status != "complete":
+            incomplete += 1
+            continue
+        complete += 1
+        rows, _skipped = rebuild_league_results(
+            connection, group, wars, team, rebuilt_at=timestamp
+        )
+        written += rows
     return complete, written, incomplete
+
+
+def rebuild_period_from_raw(period: str) -> tuple[int, int, int]:
+    """从本地完整 CWL 档案重建一个月投影，支持配置的 SQLite 或 PostgreSQL。
+
+    PostgreSQL 必须已由部署流程提前应用 Alembic schema；SQLite 仍通过现存
+    ``Database.init_schema`` 完成兼容期 schema bootstrap。该手动命令不访问外部 API。
+    """
+    database_url = resolve_database_url()
+    is_sqlite = database_url.get_backend_name() == "sqlite"
+
+    # SQLite 的 :memory: 不能被 sqlite3 与 SQLAlchemy 两套连接共享；保留原始
+    # Database 实现专供该开发/测试模式，文件库则由 CoreDatabase 执行同一用例。
+    if is_sqlite and database_url.database in {None, "", ":memory:"}:
+        legacy_database = Database(":memory:")
+        try:
+            legacy_database.init_schema()
+            with legacy_database.transaction(write=True) as connection:
+                return rebuild_period_from_connection(connection, period)
+        finally:
+            legacy_database.close()
+
+    if is_sqlite:
+        bootstrap = Database(str(database_url.database))
+        try:
+            bootstrap.init_schema()
+        finally:
+            bootstrap.close()
+
+    database = CoreDatabase(database_url)
+    try:
+        with database.transaction(write=True) as connection:
+            return rebuild_period_from_connection(connection, period)
+    finally:
+        database.dispose()
 
 
 def main() -> int:

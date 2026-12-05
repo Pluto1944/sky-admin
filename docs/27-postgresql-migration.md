@@ -25,11 +25,11 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   `PlayerRepository` 不再自行提交，`PlayerService` 在单个写用例中统一提交或回滚。该契约
   也由 CWL 报名导入与编排复用：`RegistrationRepository` 不再自行提交；整月报名快照替换
   和最终编排回写各自使用显式事务。其他 Repository 的 `commit()` / `with conn` 仍待逐域迁移。
-- `modules/sync_queue` 的写命令现通过注入的 `Database.transaction(write=True)` 运行，不再直接
-  使用连接上下文、`commit()`、`rollback()` 或自行发出 `BEGIN IMMEDIATE`。SQLite 后端在该共享
-  事务入口把 `write=True` 映射为 `BEGIN IMMEDIATE`，并保留嵌套 savepoint；租约领取及状态变更
-  仍在一个短事务中完成。PostgreSQL 的 `FOR UPDATE SKIP LOCKED` 领取实现尚未接入，不能把这项
-  SQLite 稳定化视为已完成 PostgreSQL 并发适配。
+- `modules/sync_queue` 的 `SyncQueueRepository` 已改为命名参数 SQL，可由旧 SQLite 连接或
+  SQLAlchemy Core Connection 执行；Planner、刷新策略和过期套餐权益协调路径也已改为可移植查询。
+  PostgreSQL 的任务领取与到期目标规划使用 `FOR UPDATE SKIP LOCKED`，保留原子短事务语义。
+  这只是数据层适配：`scripts/scheduler.py` 仍创建旧 SQLite `Database`，Worker handler 仍自行
+  打开 SQLite 并调用使用旧数据库的同步业务路径，因此队列进程尚未切到 PostgreSQL。
 - 联盟套餐过期重整已改为注入同一事务工厂，查询与降级写入在一个短事务中完成，不再用
   `with conn` 隐式提交；嵌套调用可作为 savepoint 参与外层回滚。
 - 互刷登记与纠错操作（内部/外部匹配结算、管理员撤销/重开、整场取消）现通过共享
@@ -69,10 +69,41 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   `shared/db/sql.py` 只对 SQLAlchemy Connection 与旧 SQLite Connection 执行同一段命名参数 SQL，
   不转换方言或模拟 DB-API；其余 Repository 尚未迁移。API/Scheduler/Worker/CLI 当前仍使用旧
   SQLite Database，因此该试点不代表应用运行路径已接入 PostgreSQL。
-- 2026-12-06 验证：连接临时本地 PostgreSQL 16 容器运行全量测试 `536 passed`。包含空白隔离
-  schema 的 Alembic 升级、50 张业务表、45 个索引、4 个触发器、联盟部落上限约束，以及
-  `PlayerRepository` 的命名参数 upsert / 读取 / 历史分写入 / savepoint 回滚；升级后的
-  `compare_metadata` 无差异。未读取或改动 `data/league.db`，测试容器已移除。
+- `modules/player/member_stats.py` 的普通战逐成员事实 UPSERT、近战/CWL/都城/竞赛统计查询，及
+  `modules/player/farm_management.py` 的填坑号 UPSERT、成员清退候选查询，现使用共享命名参数
+  SQL 与普通行映射。它们能由 SQLite 或 SQLAlchemy Core Connection 执行，但 API 路由和同步脚本
+  当前仍传入旧 SQLite 连接。
+- `modules/coc_sync/cwl_projection.py::rebuild_league_results` 的月度战绩投影替换现使用共享命名
+  参数 SQL，可直接接受 SQLAlchemy Core Connection；SQLite 投影测试与 PostgreSQL 初始 schema
+  集成测试均验证了数据汇总、替换重建及唯一行语义。`scripts/fetch_cwl_data.py` 维护命令已改为
+  同一个连接用例和事务入口：文件 SQLite 继续先以旧 `Database` bootstrap schema，再用
+  `CoreDatabase` 执行业务事务；配置 PostgreSQL `DATABASE_URL` 时直接用 Core 连接（schema 需先由
+  Alembic 部署）。Scheduler 与历史回填脚本仍使用旧 SQLite `Database`，所以这只是一个维护命令
+  运行入口迁移，不是 CWL 调度或应用运行链路整体迁移。
+- 服务运行身份（`service_runtime`）及调度任务观测（`sync_job_runs`、`external_request_events`）现
+  使用共享命名参数 SQL、`RETURNING id` 和调用方注入的短事务工厂；SQLite 与 SQLAlchemy Core
+  Connection 共用写入实现。Scheduler / Worker 的调用已传入事务工厂，但它们当前仍由旧 SQLite
+  `Database` 持有连接；这一步只消除两个公共组件对 SQLite Connection/自动提交的耦合，不代表
+  服务进程已经能通过 `DATABASE_URL` 切到 PostgreSQL。
+- `modules/cwl_registration/RegistrationRepository` 现使用命名绑定参数、普通行映射和 `RETURNING id`，
+  同一仓储读写可运行于旧 SQLite Connection 或 SQLAlchemy Core Connection；真实 PG 测试覆盖重复
+  导入 UPSERT、空 `player_tag` 不清除既有真实 Tag、报名读取、最近报名月份及编排字段更新/清理。
+  报名 Importer/Arranger 的整体服务装配与 API/Scheduler 运行入口仍由 SQLite `Database` 持有，尚未
+  完成 PostgreSQL 运行时切换。
+- PostgreSQL 数据层试点现覆盖 `PlayerRepository`、同步队列仓储/Planner/刷新策略查询、成员统计
+  与填坑号访问，以及 CWL `league_results` 投影写入；
+  同步队列通过行锁跳过已被另一 Worker 锁定的任务，未使用 SQLite `BEGIN IMMEDIATE` 伪造并发。
+  它们仍由应用中的 SQLite API/Scheduler/Worker 入口持有，不能据此认定这些业务链路已支持生产
+  PostgreSQL。
+- 2026-12-06 最新验证：完整测试集在一次性 PostgreSQL 16 集成环境开启时 `538 passed`、无跳过，
+  用时 38.67 秒。集成用例覆盖 Alembic 空库建表与 canonical metadata 对比、账号及成员统计、
+  填坑号、CWL 报名仓储 UPSERT、投影与维护入口、套餐到期降级与审计、任务规划/并发领取，以及
+  本轮新增的服务身份写入/心跳、任务运行记录 ID、批量外部请求事件、中断收口、历史清理及级联
+  删除。本轮没有触碰生产库、生产配置或运行服务。
+- 2026-12-06 基础设施基线验证（历史记录）：临时 PostgreSQL 16 上曾通过全量测试 `536 passed`，
+  覆盖空白隔离 schema 的 Alembic 升级、50 张业务表、45 个索引、4 个触发器、联盟部落上限
+  约束，以及 `PlayerRepository` 的命名参数 upsert / 读取 / 历史分写入 / savepoint 回滚；升级后
+  `compare_metadata` 无差异。该结果早于同步队列本轮改造，不能作为本轮全量测试结果。
 
 ## 目标访问模式
 
@@ -128,7 +159,9 @@ SQL 必须显式表达可移植语义：
   导入中途故障测试验证旧快照不会被部分写入覆盖。
 - 已完成同步队列的事务依赖注入：Planner、联盟按需刷新、互刷资料刷新和 Worker 都从共享
   `Database` 注入事务上下文；队列 Repository 不再直接控制提交。SQLite 仍以写事务起始锁
-  保证领取互斥，PostgreSQL 版本的行锁领取待数据库适配层实现并用真实 PG 并发测试验证。
+  保证领取互斥，PostgreSQL 已使用 `FOR UPDATE SKIP LOCKED`，并通过真实 PG 两连接锁竞争测试
+  验证领取者会跳过已锁定任务。Planner、刷新策略和套餐过期协调查询已采用命名绑定参数；
+  实际 Scheduler/Worker 入口和其调用的 COC 业务服务仍使用旧 SQLite 数据库。
 - 已完成联盟套餐过期重整的事务边界试点：查询和批量降级由共享事务上下文包裹，测试验证
   嵌套调用失败时可以回滚外层工作，且不会被 SQLite connection context 提前提交。
 - 已完成互刷积分结算和超级管理员纠错操作的事务入口收口；Settlement 仍使用当前 SQLite
@@ -180,7 +213,7 @@ SQL 必须显式表达可移植语义：
 - 不改变前端；数据库后端切换完成后，小程序 API 契约保持不变。
 - 不把生产数据库地址、口令或证书写入仓库；凭证只由部署环境注入。
 - 不因本地 Alembic 基线已能建表就设置生产 `DATABASE_URL`、迁移真实数据或重启服务；当前
-  应用仍只支持既有 SQLite schema 和 SQL。
+  应用请求、调度、Worker 与 CLI 的运行链路仍由旧 SQLite `Database` 驱动。
 
 ## 验收条件
 

@@ -7,10 +7,11 @@ changing queue semantics while it is already holding production tasks.
 from __future__ import annotations
 
 import json
-import sqlite3
 from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from shared.db.sql import execute_sql, row_to_dict
 
 
 PRIORITY_RANK = {
@@ -72,11 +73,27 @@ class SyncQueueRepository:
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         transaction: Callable[..., AbstractContextManager],
     ):
         self.conn = conn
         self.transaction = transaction
+
+    def _execute(self, statement: str, parameters: Mapping[str, object] | None = None):
+        return execute_sql(self.conn, statement, parameters)
+
+    def _fetchone(
+        self, statement: str, parameters: Mapping[str, object] | None = None
+    ) -> dict | None:
+        return row_to_dict(self._execute(statement, parameters).fetchone())
+
+    def _fetchall(
+        self, statement: str, parameters: Mapping[str, object] | None = None
+    ) -> list[dict]:
+        return [row_to_dict(row) for row in self._execute(statement, parameters).fetchall()]
+
+    def _uses_row_locks(self) -> bool:
+        return getattr(getattr(self.conn, "dialect", None), "name", None) == "postgresql"
 
     def upsert_interest(
         self,
@@ -104,12 +121,14 @@ class SyncQueueRepository:
             raise ValueError("sync interest keys must not be empty")
         timestamp = _iso(now)
         with self.transaction(write=True):
-            self.conn.execute(
+            self._execute(
                 """INSERT INTO sync_interests
                    (source_type, source_key, alliance_id, resource_type, resource_key,
                     priority, desired_interval_seconds, status, expires_at,
                     metadata_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                   VALUES (:source_type, :source_key, :alliance_id, :resource_type,
+                           :resource_key, :priority, :desired_interval_seconds, 'active',
+                           :expires_at, :metadata_json, :created_at, :updated_at)
                    ON CONFLICT(source_type, source_key, resource_type, resource_key)
                    DO UPDATE SET alliance_id=excluded.alliance_id,
                        priority=excluded.priority,
@@ -117,19 +136,22 @@ class SyncQueueRepository:
                        status='active', expires_at=excluded.expires_at,
                        metadata_json=excluded.metadata_json,
                        updated_at=excluded.updated_at""",
-                (
-                    keys[0], keys[1], alliance_id, keys[2], keys[3],
-                    selected_priority, interval, expires_at, _json(metadata),
-                    timestamp, timestamp,
-                ),
+                {
+                    "source_type": keys[0], "source_key": keys[1],
+                    "alliance_id": alliance_id, "resource_type": keys[2],
+                    "resource_key": keys[3], "priority": selected_priority,
+                    "desired_interval_seconds": interval, "expires_at": expires_at,
+                    "metadata_json": _json(metadata), "created_at": timestamp,
+                    "updated_at": timestamp,
+                },
             )
-            row = self.conn.execute(
+            row = self._fetchone(
                 """SELECT * FROM sync_interests
-                   WHERE source_type=? AND source_key=?
-                     AND resource_type=? AND resource_key=?""",
-                keys,
-            ).fetchone()
-            result = dict(row)
+                   WHERE source_type=:source_type AND source_key=:source_key
+                     AND resource_type=:resource_type AND resource_key=:resource_key""",
+                dict(zip(("source_type", "source_key", "resource_type", "resource_key"), keys)),
+            )
+            result = row
         return result
 
     def reconcile_interests(
@@ -144,7 +166,8 @@ class SyncQueueRepository:
         if not source_types:
             raise ValueError("managed_source_types must not be empty")
         timestamp = _iso(now)
-        placeholders = ",".join("?" for _ in source_types)
+        source_binds = {f"source_type_{index}": item for index, item in enumerate(source_types)}
+        placeholders = ",".join(f":{key}" for key in source_binds)
         desired: dict[tuple[str, str, str, str], dict[str, object]] = {}
         for raw in interests:
             source_type = str(raw["source_type"]).strip()
@@ -170,11 +193,11 @@ class SyncQueueRepository:
 
         inserted = updated = deactivated = unchanged = 0
         with self.transaction(write=True):
-            existing_rows = self.conn.execute(
+            existing_rows = self._fetchall(
                 f"""SELECT * FROM sync_interests
                     WHERE source_type IN ({placeholders})""",
-                source_types,
-            ).fetchall()
+                source_binds,
+            )
             existing = {
                 (row["source_type"], row["source_key"], row["resource_type"], row["resource_key"]): row
                 for row in existing_rows
@@ -186,13 +209,22 @@ class SyncQueueRepository:
                     item["expires_at"], item["metadata_json"],
                 )
                 if row is None:
-                    self.conn.execute(
+                    self._execute(
                         """INSERT INTO sync_interests
                            (source_type, source_key, alliance_id, resource_type, resource_key,
                             priority, desired_interval_seconds, status, expires_at,
                             metadata_json, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
-                        (*key[:2], values[0], *key[2:], *values[1:], timestamp, timestamp),
+                           VALUES (:source_type, :source_key, :alliance_id, :resource_type,
+                                   :resource_key, :priority, :desired_interval_seconds,
+                                   'active', :expires_at, :metadata_json, :created_at, :updated_at)""",
+                        {
+                            "source_type": key[0], "source_key": key[1],
+                            "alliance_id": values[0], "resource_type": key[2],
+                            "resource_key": key[3], "priority": values[1],
+                            "desired_interval_seconds": values[2], "expires_at": values[3],
+                            "metadata_json": values[4], "created_at": timestamp,
+                            "updated_at": timestamp,
+                        },
                     )
                     inserted += 1
                     continue
@@ -203,12 +235,18 @@ class SyncQueueRepository:
                 if current == values and row["status"] == "active":
                     unchanged += 1
                     continue
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_interests
-                       SET alliance_id = ?, priority = ?, desired_interval_seconds = ?,
-                           status = 'active', expires_at = ?, metadata_json = ?, updated_at = ?
-                       WHERE id = ?""",
-                    (*values, timestamp, row["id"]),
+                       SET alliance_id = :alliance_id, priority = :priority,
+                           desired_interval_seconds = :desired_interval_seconds,
+                           status = 'active', expires_at = :expires_at,
+                           metadata_json = :metadata_json, updated_at = :updated_at
+                       WHERE id = :id""",
+                    {
+                        "alliance_id": values[0], "priority": values[1],
+                        "desired_interval_seconds": values[2], "expires_at": values[3],
+                        "metadata_json": values[4], "updated_at": timestamp, "id": row["id"],
+                    },
                 )
                 updated += 1
 
@@ -218,9 +256,10 @@ class SyncQueueRepository:
                 if row["status"] == "inactive":
                     unchanged += 1
                     continue
-                self.conn.execute(
-                    "UPDATE sync_interests SET status = 'inactive', updated_at = ? WHERE id = ?",
-                    (timestamp, row["id"]),
+                self._execute(
+                    "UPDATE sync_interests SET status = 'inactive', updated_at = :updated_at "
+                    "WHERE id = :id",
+                    {"updated_at": timestamp, "id": row["id"]},
                 )
                 deactivated += 1
         return {
@@ -237,18 +276,18 @@ class SyncQueueRepository:
         timestamp = _iso(current)
         inserted = updated = deactivated = unchanged = 0
         with self.transaction(write=True):
-            rows = self.conn.execute(
+            rows = self._fetchall(
                 """SELECT * FROM sync_interests
-                   WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)""",
-                (timestamp,),
-            ).fetchall()
-            grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
+                   WHERE status = 'active' AND (expires_at IS NULL OR expires_at > :timestamp)""",
+                {"timestamp": timestamp},
+            )
+            grouped: dict[tuple[str, str], list[dict]] = {}
             for row in rows:
                 grouped.setdefault((row["resource_type"], row["resource_key"]), []).append(row)
 
             existing = {
                 (row["resource_type"], row["resource_key"]): row
-                for row in self.conn.execute("SELECT * FROM sync_targets").fetchall()
+                for row in self._fetchall("SELECT * FROM sync_targets")
             }
             for key, interests in grouped.items():
                 priority = max(interests, key=lambda row: PRIORITY_RANK[row["priority"]])["priority"]
@@ -268,13 +307,22 @@ class SyncQueueRepository:
                     len(alliance_ids), metadata,
                 )
                 if row is None:
-                    self.conn.execute(
+                    self._execute(
                         """INSERT INTO sync_targets
                            (resource_type, resource_key, priority, priority_rank,
                             desired_interval_seconds, interest_count, alliance_count,
                             status, metadata_json, next_due_at, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
-                        (*key, *policy[:5], metadata, timestamp, timestamp, timestamp),
+                           VALUES (:resource_type, :resource_key, :priority, :priority_rank,
+                                   :desired_interval_seconds, :interest_count, :alliance_count,
+                                   'active', :metadata_json, :next_due_at, :created_at, :updated_at)""",
+                        {
+                            "resource_type": key[0], "resource_key": key[1],
+                            "priority": policy[0], "priority_rank": policy[1],
+                            "desired_interval_seconds": policy[2],
+                            "interest_count": policy[3], "alliance_count": policy[4],
+                            "metadata_json": metadata, "next_due_at": timestamp,
+                            "created_at": timestamp, "updated_at": timestamp,
+                        },
                     )
                     inserted += 1
                     continue
@@ -290,14 +338,22 @@ class SyncQueueRepository:
                     or PRIORITY_RANK[priority] > int(row["priority_rank"])
                     or interval < int(row["desired_interval_seconds"])
                 )
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_targets
-                       SET priority = ?, priority_rank = ?, desired_interval_seconds = ?,
-                           interest_count = ?, alliance_count = ?, status = 'active',
-                           metadata_json = ?, next_due_at = CASE WHEN ? THEN ? ELSE next_due_at END,
-                           updated_at = ?
-                       WHERE id = ?""",
-                    (*policy, int(accelerate), timestamp, timestamp, row["id"]),
+                       SET priority = :priority, priority_rank = :priority_rank,
+                           desired_interval_seconds = :desired_interval_seconds,
+                           interest_count = :interest_count, alliance_count = :alliance_count,
+                           status = 'active', metadata_json = :metadata_json,
+                           next_due_at = CASE WHEN :accelerate THEN :timestamp ELSE next_due_at END,
+                           updated_at = :updated_at
+                       WHERE id = :id""",
+                    {
+                        "priority": policy[0], "priority_rank": policy[1],
+                        "desired_interval_seconds": policy[2], "interest_count": policy[3],
+                        "alliance_count": policy[4], "metadata_json": metadata,
+                        "accelerate": bool(accelerate), "timestamp": timestamp,
+                        "updated_at": timestamp, "id": row["id"],
+                    },
                 )
                 updated += 1
 
@@ -307,19 +363,20 @@ class SyncQueueRepository:
                 if row["status"] == "inactive":
                     unchanged += 1
                     continue
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_targets
-                       SET status = 'inactive', next_due_at = NULL, updated_at = ?
-                       WHERE id = ?""",
-                    (timestamp, row["id"]),
+                       SET status = 'inactive', next_due_at = NULL, updated_at = :updated_at
+                       WHERE id = :id""",
+                    {"updated_at": timestamp, "id": row["id"]},
                 )
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_tasks
-                       SET status = 'cancelled', finished_at = ?, updated_at = ?,
+                       SET status = 'cancelled', finished_at = :finished_at,
+                           updated_at = :updated_at,
                            last_error = '同步目标已失效'
-                       WHERE target_id = ? AND mode = 'live'
+                       WHERE target_id = :target_id AND mode = 'live'
                          AND status IN ('pending', 'retry_wait')""",
-                    (timestamp, timestamp, row["id"]),
+                    {"finished_at": timestamp, "updated_at": timestamp, "target_id": row["id"]},
                 )
                 deactivated += 1
         return {
@@ -349,24 +406,28 @@ class SyncQueueRepository:
         selected_types = tuple(dict.fromkeys(str(item).strip() for item in (resource_types or ())))
         filters = [
             "status = 'active'",
-            "planning_mode = ?",
-            "(next_due_at IS NULL OR next_due_at <= ?)",
+            "planning_mode = :planning_mode",
+            "(next_due_at IS NULL OR next_due_at <= :timestamp)",
         ]
-        params: list[object] = [mode, timestamp]
+        params: dict[str, object] = {"planning_mode": mode, "timestamp": timestamp}
         if selected_types:
-            placeholders = ",".join("?" for _ in selected_types)
+            type_binds = {
+                f"resource_type_{index}": item for index, item in enumerate(selected_types)
+            }
+            placeholders = ",".join(f":{key}" for key in type_binds)
             filters.append(f"resource_type IN ({placeholders})")
-            params.extend(selected_types)
+            params.update(type_binds)
         created: list[dict] = []
         task_status = "shadowed" if mode == "shadow" else "pending"
         with self.transaction(write=True):
-            rows = self.conn.execute(
+            lock_clause = " FOR UPDATE SKIP LOCKED" if self._uses_row_locks() else ""
+            rows = self._fetchall(
                 f"""SELECT * FROM sync_targets
                     WHERE {' AND '.join(filters)}
                     ORDER BY priority_rank DESC, COALESCE(next_due_at, ''), id
-                    LIMIT ?""",
-                (*params, int(limit)),
-            ).fetchall()
+                    LIMIT :limit{lock_clause}""",
+                {**params, "limit": int(limit)},
+            )
             for row in rows:
                 slot = row["next_due_at"] or timestamp
                 idempotency_key = (
@@ -376,34 +437,47 @@ class SyncQueueRepository:
                     "target_id": int(row["id"]),
                     "target_metadata": json.loads(row["metadata_json"] or "{}"),
                 }
-                cursor = self.conn.execute(
-                    """INSERT OR IGNORE INTO sync_tasks
+                cursor = self._execute(
+                    """INSERT INTO sync_tasks
                        (target_id, task_type, resource_type, resource_key, priority,
                         priority_rank, mode, status, idempotency_key, due_at,
                         available_at, max_attempts, payload_json, result_json,
                         created_at, updated_at, finished_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        row["id"], row["resource_type"], row["resource_type"],
-                        row["resource_key"], row["priority"], row["priority_rank"],
-                        mode, task_status, idempotency_key, timestamp, timestamp,
-                        max_attempts, _json(payload),
-                        _json({"shadow": True}) if mode == "shadow" else None,
-                        timestamp, timestamp, timestamp if mode == "shadow" else None,
-                    ),
+                       VALUES (:target_id, :task_type, :resource_type, :resource_key,
+                               :priority, :priority_rank, :mode, :status, :idempotency_key,
+                               :due_at, :available_at, :max_attempts, :payload_json,
+                               :result_json, :created_at, :updated_at, :finished_at)
+                       ON CONFLICT(idempotency_key) DO NOTHING""",
+                    {
+                        "target_id": row["id"], "task_type": row["resource_type"],
+                        "resource_type": row["resource_type"],
+                        "resource_key": row["resource_key"], "priority": row["priority"],
+                        "priority_rank": row["priority_rank"], "mode": mode,
+                        "status": task_status, "idempotency_key": idempotency_key,
+                        "due_at": timestamp, "available_at": timestamp,
+                        "max_attempts": max_attempts, "payload_json": _json(payload),
+                        "result_json": _json({"shadow": True}) if mode == "shadow" else None,
+                        "created_at": timestamp, "updated_at": timestamp,
+                        "finished_at": timestamp if mode == "shadow" else None,
+                    },
                 )
                 next_due = _iso(current + timedelta(seconds=int(row["desired_interval_seconds"])))
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_targets
-                       SET last_planned_at = ?, next_due_at = ?, updated_at = ?
-                       WHERE id = ?""",
-                    (timestamp, next_due, timestamp, row["id"]),
+                       SET last_planned_at = :last_planned_at, next_due_at = :next_due_at,
+                           updated_at = :updated_at WHERE id = :id""",
+                    {
+                        "last_planned_at": timestamp, "next_due_at": next_due,
+                        "updated_at": timestamp, "id": row["id"],
+                    },
                 )
                 if cursor.rowcount:
-                    task = self.conn.execute(
-                        "SELECT * FROM sync_tasks WHERE id = ?", (cursor.lastrowid,)
-                    ).fetchone()
-                    created.append(dict(task))
+                    task = self._fetchone(
+                        "SELECT * FROM sync_tasks WHERE idempotency_key = :idempotency_key",
+                        {"idempotency_key": idempotency_key},
+                    )
+                    if task is not None:
+                        created.append(task)
         return created
 
     def enqueue_interactive_task(
@@ -430,34 +504,35 @@ class SyncQueueRepository:
         timestamp = _iso(current)
         cutoff = _iso(current - timedelta(seconds=cooldown_seconds))
         with self.transaction(write=True):
-            target = self.conn.execute(
+            target = self._fetchone(
                 """SELECT * FROM sync_targets
-                   WHERE resource_type = ? AND resource_key = ? AND status = 'active'""",
-                (str(resource_type), str(resource_key)),
-            ).fetchone()
+                   WHERE resource_type = :resource_type AND resource_key = :resource_key
+                     AND status = 'active'""",
+                {"resource_type": str(resource_type), "resource_key": str(resource_key)},
+            )
             if target is None:
                 raise SyncQueueError("同步目标尚未建立")
             if target["planning_mode"] != "live":
                 raise SyncQueueError("同步目标尚未进入 live 模式")
 
-            open_task = self.conn.execute(
+            open_task = self._fetchone(
                 """SELECT * FROM sync_tasks
-                   WHERE target_id = ? AND mode = 'live'
+                   WHERE target_id = :target_id AND mode = 'live'
                      AND status IN ('pending', 'running', 'retry_wait')
                    ORDER BY id DESC LIMIT 1""",
-                (target["id"],),
-            ).fetchone()
+                {"target_id": target["id"]},
+            )
             if open_task is not None:
-                return {"accepted": False, "reason": "deduplicated", "task": dict(open_task)}
+                return {"accepted": False, "reason": "deduplicated", "task": open_task}
 
-            recent = self.conn.execute(
+            recent = self._fetchone(
                 """SELECT * FROM sync_tasks
-                   WHERE target_id = ? AND mode = 'live' AND created_at > ?
+                   WHERE target_id = :target_id AND mode = 'live' AND created_at > :cutoff
                    ORDER BY created_at DESC, id DESC LIMIT 1""",
-                (target["id"], cutoff),
-            ).fetchone()
+                {"target_id": target["id"], "cutoff": cutoff},
+            )
             if recent is not None:
-                return {"accepted": False, "reason": "cooldown", "task": dict(recent)}
+                return {"accepted": False, "reason": "cooldown", "task": recent}
 
             priority = (
                 target["priority"]
@@ -475,35 +550,46 @@ class SyncQueueRepository:
                 "trigger": "interactive",
                 **dict(payload or {}),
             }
-            cursor = self.conn.execute(
-                """INSERT OR IGNORE INTO sync_tasks
+            cursor = self._execute(
+                """INSERT INTO sync_tasks
                    (target_id, task_type, resource_type, resource_key, priority,
                     priority_rank, mode, status, idempotency_key, due_at,
                     available_at, max_attempts, payload_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 'live', 'pending', ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    target["id"], resource_type, resource_type, resource_key,
-                    priority, priority_rank, idempotency_key, timestamp, timestamp,
-                    max_attempts, _json(task_payload), timestamp, timestamp,
-                ),
+                   VALUES (:target_id, :task_type, :resource_type, :resource_key,
+                           :priority, :priority_rank, 'live', 'pending', :idempotency_key,
+                           :due_at, :available_at, :max_attempts, :payload_json,
+                           :created_at, :updated_at)
+                   ON CONFLICT(idempotency_key) DO NOTHING""",
+                {
+                    "target_id": target["id"], "task_type": resource_type,
+                    "resource_type": resource_type, "resource_key": resource_key,
+                    "priority": priority, "priority_rank": priority_rank,
+                    "idempotency_key": idempotency_key, "due_at": timestamp,
+                    "available_at": timestamp, "max_attempts": max_attempts,
+                    "payload_json": _json(task_payload), "created_at": timestamp,
+                    "updated_at": timestamp,
+                },
             )
-            row = self.conn.execute(
-                "SELECT * FROM sync_tasks WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
+            row = self._fetchone(
+                "SELECT * FROM sync_tasks WHERE idempotency_key = :idempotency_key",
+                {"idempotency_key": idempotency_key},
+            )
             next_due = _iso(
                 current + timedelta(seconds=int(target["desired_interval_seconds"]))
             )
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_targets
-                   SET last_planned_at = ?, next_due_at = ?, updated_at = ?
-                   WHERE id = ?""",
-                (timestamp, next_due, timestamp, target["id"]),
+                   SET last_planned_at = :last_planned_at, next_due_at = :next_due_at,
+                       updated_at = :updated_at WHERE id = :id""",
+                {
+                    "last_planned_at": timestamp, "next_due_at": next_due,
+                    "updated_at": timestamp, "id": target["id"],
+                },
             )
             return {
                 "accepted": bool(cursor.rowcount),
                 "reason": "queued" if cursor.rowcount else "deduplicated",
-                "task": dict(row),
+                "task": row,
             }
 
     def set_target_modes(
@@ -525,31 +611,35 @@ class SyncQueueRepository:
         timestamp = _iso(now)
         changed_to_live = changed_to_shadow = unchanged = 0
         with self.transaction(write=True):
-            rows = self.conn.execute(
+            rows = self._fetchall(
                 "SELECT id, resource_type, planning_mode FROM sync_targets"
-            ).fetchall()
+            )
             for row in rows:
                 desired = "live" if row["resource_type"] in live_types else "shadow"
                 if row["planning_mode"] == desired:
                     unchanged += 1
                     continue
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_targets
-                       SET planning_mode = ?, next_due_at = NULL, updated_at = ?
-                       WHERE id = ?""",
-                    (desired, timestamp, row["id"]),
+                       SET planning_mode = :planning_mode, next_due_at = NULL,
+                           updated_at = :updated_at WHERE id = :id""",
+                    {"planning_mode": desired, "updated_at": timestamp, "id": row["id"]},
                 )
                 if desired == "live":
                     changed_to_live += 1
                 else:
                     changed_to_shadow += 1
-                    self.conn.execute(
+                    self._execute(
                         """UPDATE sync_tasks
-                           SET status = 'cancelled', finished_at = ?, updated_at = ?,
+                           SET status = 'cancelled', finished_at = :finished_at,
+                               updated_at = :updated_at,
                                last_error = '资源类型已回滚到旧调度路径'
-                           WHERE target_id = ? AND mode = 'live'
+                           WHERE target_id = :target_id AND mode = 'live'
                              AND status IN ('pending', 'retry_wait')""",
-                        (timestamp, timestamp, row["id"]),
+                        {
+                            "finished_at": timestamp, "updated_at": timestamp,
+                            "target_id": row["id"],
+                        },
                     )
         return {
             "live": changed_to_live,
@@ -567,36 +657,45 @@ class SyncQueueRepository:
             raise ValueError("retention_days must be positive")
         cutoff = _iso(_as_utc(now) - timedelta(days=retention_days))
         with self.transaction(write=True):
-            cursor = self.conn.execute(
-                "DELETE FROM sync_tasks WHERE mode = 'shadow' AND created_at < ?",
-                (cutoff,),
+            cursor = self._execute(
+                "DELETE FROM sync_tasks WHERE mode = 'shadow' AND created_at < :cutoff",
+                {"cutoff": cutoff},
             )
         return max(0, int(cursor.rowcount))
 
     def _recover_expired_leases_locked(self, timestamp: str) -> int:
-        rows = self.conn.execute(
+        rows = self._fetchall(
             """SELECT * FROM sync_tasks
                WHERE mode = 'live' AND status = 'running'
-                 AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?""",
-            (timestamp,),
-        ).fetchall()
+                 AND lease_expires_at IS NOT NULL AND lease_expires_at <= :timestamp""",
+            {"timestamp": timestamp},
+        )
         for row in rows:
             exhausted = int(row["attempt_count"]) >= int(row["max_attempts"])
             status = "dead" if exhausted else "retry_wait"
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_tasks
-                   SET status = ?, available_at = ?, lease_owner = NULL,
+                   SET status = :status, available_at = :available_at, lease_owner = NULL,
                        lease_expires_at = NULL, last_error = 'Worker 租约过期',
-                       updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE NULL END
-                   WHERE id = ? AND status = 'running'""",
-                (status, timestamp, timestamp, int(exhausted), timestamp, row["id"]),
+                       updated_at = :updated_at,
+                       finished_at = CASE WHEN :exhausted THEN :timestamp ELSE NULL END
+                   WHERE id = :id AND status = 'running'""",
+                {
+                    "status": status, "available_at": timestamp, "updated_at": timestamp,
+                    "exhausted": bool(exhausted), "timestamp": timestamp, "id": row["id"],
+                },
             )
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_attempts
-                   SET status = 'interrupted', finished_at = ?, error_type = 'LeaseExpired',
+                   SET status = 'interrupted', finished_at = :finished_at,
+                       error_type = 'LeaseExpired',
                        error_message = 'Worker 租约过期'
-                   WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
-                (timestamp, row["id"], row["attempt_count"]),
+                   WHERE task_id = :task_id AND attempt_no = :attempt_no
+                     AND status = 'running'""",
+                {
+                    "finished_at": timestamp, "task_id": row["id"],
+                    "attempt_no": row["attempt_count"],
+                },
             )
         return len(rows)
 
@@ -616,29 +715,35 @@ class SyncQueueRepository:
         timestamp = _iso(now)
         message = _limited(reason) or "Worker 进程重启"
         with self.transaction(write=True):
-            rows = self.conn.execute(
+            rows = self._fetchall(
                 "SELECT * FROM sync_tasks WHERE mode = 'live' AND status = 'running'"
-            ).fetchall()
+            )
             for row in rows:
                 exhausted = int(row["attempt_count"]) >= int(row["max_attempts"])
                 status = "dead" if exhausted else "retry_wait"
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_tasks
-                       SET status = ?, available_at = ?, lease_owner = NULL,
-                           lease_expires_at = NULL, last_error = ?, updated_at = ?,
-                           finished_at = CASE WHEN ? THEN ? ELSE NULL END
-                       WHERE id = ? AND status = 'running'""",
-                    (
-                        status, timestamp, message, timestamp,
-                        int(exhausted), timestamp, row["id"],
-                    ),
+                       SET status = :status, available_at = :available_at, lease_owner = NULL,
+                           lease_expires_at = NULL, last_error = :last_error,
+                           updated_at = :updated_at,
+                           finished_at = CASE WHEN :exhausted THEN :timestamp ELSE NULL END
+                       WHERE id = :id AND status = 'running'""",
+                    {
+                        "status": status, "available_at": timestamp, "last_error": message,
+                        "updated_at": timestamp, "exhausted": bool(exhausted),
+                        "timestamp": timestamp, "id": row["id"],
+                    },
                 )
-                self.conn.execute(
+                self._execute(
                     """UPDATE sync_attempts
-                       SET status = 'interrupted', finished_at = ?,
-                           error_type = 'WorkerRestarted', error_message = ?
-                       WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
-                    (timestamp, message, row["id"], row["attempt_count"]),
+                       SET status = 'interrupted', finished_at = :finished_at,
+                           error_type = 'WorkerRestarted', error_message = :error_message
+                       WHERE task_id = :task_id AND attempt_no = :attempt_no
+                         AND status = 'running'""",
+                    {
+                        "finished_at": timestamp, "error_message": message,
+                        "task_id": row["id"], "attempt_no": row["attempt_count"],
+                    },
                 )
             return len(rows)
 
@@ -664,48 +769,66 @@ class SyncQueueRepository:
         current = _as_utc(now)
         timestamp = _iso(current)
         lease_expires = _iso(current + timedelta(seconds=lease_seconds))
-        placeholders = ",".join("?" for _ in selected_priorities)
+        priority_binds = {
+            f"priority_{index}": priority
+            for index, priority in enumerate(selected_priorities)
+        }
+        placeholders = ",".join(f":{key}" for key in priority_binds)
         selected_types = tuple(dict.fromkeys(str(item).strip() for item in (resource_types or ())))
         type_filter = ""
-        type_params: tuple[object, ...] = ()
+        type_binds: dict[str, object] = {}
         if selected_types:
-            type_placeholders = ",".join("?" for _ in selected_types)
+            type_binds = {
+                f"resource_type_{index}": item for index, item in enumerate(selected_types)
+            }
+            type_placeholders = ",".join(f":{key}" for key in type_binds)
             type_filter = f" AND resource_type IN ({type_placeholders})"
-            type_params = selected_types
         with self.transaction(write=True):
             self._recover_expired_leases_locked(timestamp)
-            rows = self.conn.execute(
+            lock_clause = " FOR UPDATE SKIP LOCKED" if self._uses_row_locks() else ""
+            rows = self._fetchall(
                 f"""SELECT * FROM sync_tasks
                     WHERE mode = 'live' AND status IN ('pending', 'retry_wait')
-                      AND available_at <= ? AND due_at <= ?
+                      AND available_at <= :timestamp AND due_at <= :timestamp
                       AND priority IN ({placeholders}){type_filter}
                     ORDER BY priority_rank DESC, due_at, id
-                    LIMIT ?""",
-                (timestamp, timestamp, *selected_priorities, *type_params, int(limit)),
-            ).fetchall()
+                    LIMIT :limit{lock_clause}""",
+                {
+                    "timestamp": timestamp, **priority_binds, **type_binds,
+                    "limit": int(limit),
+                },
+            )
             claimed: list[dict] = []
             for row in rows:
                 attempt_no = int(row["attempt_count"]) + 1
-                cursor = self.conn.execute(
+                cursor = self._execute(
                     """UPDATE sync_tasks
-                       SET status = 'running', attempt_count = ?, lease_owner = ?,
-                           lease_expires_at = ?, started_at = COALESCE(started_at, ?),
-                           updated_at = ?
-                       WHERE id = ? AND status IN ('pending', 'retry_wait')""",
-                    (attempt_no, worker, lease_expires, timestamp, timestamp, row["id"]),
+                       SET status = 'running', attempt_count = :attempt_count,
+                           lease_owner = :lease_owner, lease_expires_at = :lease_expires_at,
+                           started_at = COALESCE(started_at, :started_at), updated_at = :updated_at
+                       WHERE id = :id AND status IN ('pending', 'retry_wait')""",
+                    {
+                        "attempt_count": attempt_no, "lease_owner": worker,
+                        "lease_expires_at": lease_expires, "started_at": timestamp,
+                        "updated_at": timestamp, "id": row["id"],
+                    },
                 )
                 if cursor.rowcount != 1:
                     continue
-                self.conn.execute(
+                self._execute(
                     """INSERT INTO sync_attempts
                        (task_id, attempt_no, worker_id, status, started_at)
-                       VALUES (?, ?, ?, 'running', ?)""",
-                    (row["id"], attempt_no, worker, timestamp),
+                       VALUES (:task_id, :attempt_no, :worker_id, 'running', :started_at)""",
+                    {
+                        "task_id": row["id"], "attempt_no": attempt_no,
+                        "worker_id": worker, "started_at": timestamp,
+                    },
                 )
-                claimed_row = self.conn.execute(
-                    "SELECT * FROM sync_tasks WHERE id = ?", (row["id"],)
-                ).fetchone()
-                claimed.append(dict(claimed_row))
+                claimed_row = self._fetchone(
+                    "SELECT * FROM sync_tasks WHERE id = :id", {"id": row["id"]}
+                )
+                if claimed_row is not None:
+                    claimed.append(claimed_row)
             return claimed
 
     def heartbeat(
@@ -722,11 +845,15 @@ class SyncQueueRepository:
         timestamp = _iso(current)
         expires = _iso(current + timedelta(seconds=lease_seconds))
         with self.transaction(write=True):
-            cursor = self.conn.execute(
-                """UPDATE sync_tasks SET lease_expires_at = ?, updated_at = ?
-                   WHERE id = ? AND mode = 'live' AND status = 'running'
-                     AND lease_owner = ?""",
-                (expires, timestamp, int(task_id), worker_id),
+            cursor = self._execute(
+                """UPDATE sync_tasks SET lease_expires_at = :lease_expires_at,
+                       updated_at = :updated_at
+                   WHERE id = :id AND mode = 'live' AND status = 'running'
+                     AND lease_owner = :lease_owner""",
+                {
+                    "lease_expires_at": expires, "updated_at": timestamp,
+                    "id": int(task_id), "lease_owner": worker_id,
+                },
             )
         if cursor.rowcount != 1:
             raise SyncQueueError("task is not leased by this worker")
@@ -746,34 +873,43 @@ class SyncQueueRepository:
         current = _as_utc(now)
         timestamp = _iso(current)
         with self.transaction(write=True):
-            row = self.conn.execute(
-                "SELECT * FROM sync_tasks WHERE id = ?", (int(task_id),)
-            ).fetchone()
+            row = self._fetchone(
+                "SELECT * FROM sync_tasks WHERE id = :id", {"id": int(task_id)}
+            )
             if row is None or row["status"] != "running" or row["lease_owner"] != worker_id:
                 raise SyncQueueError("task is not leased by this worker")
-            attempt = self.conn.execute(
+            attempt = self._fetchone(
                 """SELECT started_at FROM sync_attempts
-                   WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
-                (row["id"], row["attempt_count"]),
-            ).fetchone()
+                   WHERE task_id = :task_id AND attempt_no = :attempt_no
+                     AND status = 'running'""",
+                {"task_id": row["id"], "attempt_no": row["attempt_count"]},
+            )
             duration_ms = _duration_ms(attempt["started_at"], current) if attempt else None
             result_json = _json(result)
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_tasks
                    SET status = 'succeeded', lease_owner = NULL, lease_expires_at = NULL,
-                       result_json = ?, last_error = NULL, updated_at = ?, finished_at = ?
-                   WHERE id = ?""",
-                (result_json, timestamp, timestamp, row["id"]),
+                       result_json = :result_json, last_error = NULL,
+                       updated_at = :updated_at, finished_at = :finished_at
+                   WHERE id = :id""",
+                {
+                    "result_json": result_json, "updated_at": timestamp,
+                    "finished_at": timestamp, "id": row["id"],
+                },
             )
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_attempts
-                   SET status = 'succeeded', finished_at = ?, external_request_count = ?,
-                       duration_ms = ?, result_json = ?
-                   WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
-                (
-                    timestamp, external_request_count, duration_ms, result_json,
-                    row["id"], row["attempt_count"],
-                ),
+                   SET status = 'succeeded', finished_at = :finished_at,
+                       external_request_count = :external_request_count,
+                       duration_ms = :duration_ms, result_json = :result_json
+                   WHERE task_id = :task_id AND attempt_no = :attempt_no
+                     AND status = 'running'""",
+                {
+                    "finished_at": timestamp,
+                    "external_request_count": external_request_count,
+                    "duration_ms": duration_ms, "result_json": result_json,
+                    "task_id": row["id"], "attempt_no": row["attempt_count"],
+                },
             )
 
     def fail_task(
@@ -797,17 +933,18 @@ class SyncQueueRepository:
         current = _as_utc(now)
         timestamp = _iso(current)
         with self.transaction(write=True):
-            row = self.conn.execute(
-                "SELECT * FROM sync_tasks WHERE id = ?", (int(task_id),)
-            ).fetchone()
+            row = self._fetchone(
+                "SELECT * FROM sync_tasks WHERE id = :id", {"id": int(task_id)}
+            )
             if row is None or row["status"] != "running" or row["lease_owner"] != worker_id:
                 raise SyncQueueError("task is not leased by this worker")
             attempt_count = int(row["attempt_count"])
-            attempt = self.conn.execute(
+            attempt = self._fetchone(
                 """SELECT started_at FROM sync_attempts
-                   WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
-                (row["id"], attempt_count),
-            ).fetchone()
+                   WHERE task_id = :task_id AND attempt_no = :attempt_no
+                     AND status = 'running'""",
+                {"task_id": row["id"], "attempt_no": attempt_count},
+            )
             duration_ms = _duration_ms(attempt["started_at"], current) if attempt else None
             can_retry = retryable and attempt_count < int(row["max_attempts"])
             if can_retry:
@@ -824,22 +961,33 @@ class SyncQueueRepository:
                 finished_at = timestamp
             message = _limited(error) or "unknown sync error"
             normalized_type = _limited(error_type, 120) or type(error).__name__
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_tasks
-                   SET status = ?, available_at = ?, lease_owner = NULL,
-                       lease_expires_at = NULL, last_error = ?, updated_at = ?, finished_at = ?
-                   WHERE id = ?""",
-                (new_status, available_at, message, timestamp, finished_at, row["id"]),
+                   SET status = :status, available_at = :available_at, lease_owner = NULL,
+                       lease_expires_at = NULL, last_error = :last_error,
+                       updated_at = :updated_at, finished_at = :finished_at
+                   WHERE id = :id""",
+                {
+                    "status": new_status, "available_at": available_at,
+                    "last_error": message, "updated_at": timestamp,
+                    "finished_at": finished_at, "id": row["id"],
+                },
             )
-            self.conn.execute(
+            self._execute(
                 """UPDATE sync_attempts
-                   SET status = 'failed', finished_at = ?, error_type = ?, error_message = ?,
-                       external_request_count = ?, duration_ms = ?
-                   WHERE task_id = ? AND attempt_no = ? AND status = 'running'""",
-                (
-                    timestamp, normalized_type, message, external_request_count, duration_ms,
-                    row["id"], attempt_count,
-                ),
+                   SET status = 'failed', finished_at = :finished_at,
+                       error_type = :error_type, error_message = :error_message,
+                       external_request_count = :external_request_count,
+                       duration_ms = :duration_ms
+                   WHERE task_id = :task_id AND attempt_no = :attempt_no
+                     AND status = 'running'""",
+                {
+                    "finished_at": timestamp, "error_type": normalized_type,
+                    "error_message": message,
+                    "external_request_count": external_request_count,
+                    "duration_ms": duration_ms, "task_id": row["id"],
+                    "attempt_no": attempt_count,
+                },
             )
             return new_status
 
@@ -847,21 +995,21 @@ class SyncQueueRepository:
         """Return sanitized queue counts for diagnostics."""
         targets = {
             row["status"]: int(row["count"])
-            for row in self.conn.execute(
+            for row in self._fetchall(
                 "SELECT status, COUNT(*) AS count FROM sync_targets GROUP BY status"
-            ).fetchall()
+            )
         }
         tasks = {
             f"{row['mode']}:{row['status']}": int(row["count"])
-            for row in self.conn.execute(
+            for row in self._fetchall(
                 "SELECT mode, status, COUNT(*) AS count FROM sync_tasks GROUP BY mode, status"
-            ).fetchall()
+            )
         }
         priorities = {
             row["priority"]: int(row["count"])
-            for row in self.conn.execute(
+            for row in self._fetchall(
                 """SELECT priority, COUNT(*) AS count FROM sync_targets
                    WHERE status = 'active' GROUP BY priority"""
-            ).fetchall()
+            )
         }
         return {"targets": targets, "tasks": tasks, "active_priorities": priorities}

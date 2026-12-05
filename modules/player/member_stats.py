@@ -6,15 +6,15 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from modules.coc_sync.official.mapper import normalize_tag
 from modules.coc_sync.war_history import war_history_key
+from shared.db.sql import execute_sql, row_to_dict
 
 
 BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
@@ -57,6 +57,15 @@ def parse_coc_time(value: str | None) -> datetime | None:
 def _iso(value: str | None) -> str | None:
     parsed = parse_coc_time(value)
     return parsed.astimezone(timezone.utc).isoformat(timespec="seconds") if parsed else None
+
+
+def _named_in_clause(prefix: str, values: list[str]) -> tuple[str, dict[str, str]]:
+    binds = {f"{prefix}_{index}": value for index, value in enumerate(values)}
+    return ", ".join(f":{key}" for key in binds), binds
+
+
+def _fetchall(conn, statement: str, parameters: Mapping[str, object] | None = None) -> list[dict]:
+    return [row_to_dict(row) for row in execute_sql(conn, statement, parameters)]
 
 
 def previous_complete_periods(now: datetime, count: int = 3) -> list[str]:
@@ -136,7 +145,7 @@ def _incoming_attacks(item: dict, player_tag: str) -> list[dict]:
 
 
 def materialize_war_member_facts(
-    conn: sqlite3.Connection, item: dict, updated_at: str | None = None,
+    conn, item: dict, updated_at: str | None = None,
 ) -> MemberWarFactChanges:
     """幂等固化一场自有部落普通战的逐玩家事实及变化集合。"""
     key = war_history_key(item)
@@ -167,16 +176,17 @@ def materialize_war_member_facts(
         actual_attacks = len(effective)
         observed_attacks = len(raw_attacks)
         three_stars = sum(1 for attack in effective if _int(attack.get("stars")) == 3)
-        old = conn.execute(
+        old = row_to_dict(execute_sql(
+            conn,
             """SELECT end_time, status, category, available_attacks, actual_attacks,
                       observed_attacks, three_stars, town_hall_level_at_war, map_position,
                       offense_observed_attacks, offense_effective_attacks,
                       offense_effective_3stars, defense_observed_attacks,
                       defense_effective_attacks, defense_effective_3stars, metric_version
                FROM member_war_facts
-               WHERE clan_tag = ? AND war_key = ? AND player_tag = ?""",
-            (clan_tag, key, player_tag),
-        ).fetchone()
+               WHERE clan_tag = :clan_tag AND war_key = :war_key AND player_tag = :player_tag""",
+            {"clan_tag": clan_tag, "war_key": key, "player_tag": player_tag},
+        ).fetchone())
         new_values = (
             end_time, item.get("status") or "", item.get("category") or "normal",
             available_attacks, actual_attacks, observed_attacks, three_stars,
@@ -186,12 +196,20 @@ def materialize_war_member_facts(
             sum(1 for attack in effective_defense if _int(attack.get("stars")) == 3),
             2,
         )
-        old_values = tuple(old) if old is not None else None
+        old_columns = (
+            "end_time", "status", "category", "available_attacks", "actual_attacks",
+            "observed_attacks", "three_stars", "town_hall_level_at_war", "map_position",
+            "offense_observed_attacks", "offense_effective_attacks",
+            "offense_effective_3stars", "defense_observed_attacks",
+            "defense_effective_attacks", "defense_effective_3stars", "metric_version",
+        )
+        old_values = tuple(old[column] for column in old_columns) if old is not None else None
         if old_values == new_values:
             continue
         if old is not None and observed_attacks > _int(old["observed_attacks"]):
             activity_tags.add(player_tag)
-        conn.execute(
+        execute_sql(
+            conn,
             """INSERT INTO member_war_facts
                (clan_tag, war_key, player_tag, end_time, status, category,
                 available_attacks, actual_attacks, observed_attacks, three_stars,
@@ -199,7 +217,12 @@ def materialize_war_member_facts(
                 offense_observed_attacks, offense_effective_attacks,
                 offense_effective_3stars, defense_observed_attacks,
                 defense_effective_attacks, defense_effective_3stars, metric_version, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (:clan_tag, :war_key, :player_tag, :end_time, :status, :category,
+                       :available_attacks, :actual_attacks, :observed_attacks, :three_stars,
+                       :town_hall_level_at_war, :map_position, :offense_observed_attacks,
+                       :offense_effective_attacks, :offense_effective_3stars,
+                       :defense_observed_attacks, :defense_effective_attacks,
+                       :defense_effective_3stars, :metric_version, :updated_at)
                ON CONFLICT(clan_tag, war_key, player_tag) DO UPDATE SET
                    end_time = excluded.end_time,
                    status = excluded.status,
@@ -218,25 +241,33 @@ def materialize_war_member_facts(
                    defense_effective_3stars = excluded.defense_effective_3stars,
                    metric_version = excluded.metric_version,
                    updated_at = excluded.updated_at""",
-            (
-                clan_tag, key, player_tag, end_time, item.get("status") or "",
-                item.get("category") or "normal", available_attacks,
-                actual_attacks, observed_attacks, three_stars,
-                _int(member.get("town_hall_level")), _int(member.get("position")),
-                observed_attacks, actual_attacks, three_stars,
-                len(raw_defense), len(effective_defense),
-                sum(1 for attack in effective_defense if _int(attack.get("stars")) == 3),
-                2,
-                timestamp,
-            ),
+            {
+                "clan_tag": clan_tag, "war_key": key, "player_tag": player_tag,
+                "end_time": end_time, "status": item.get("status") or "",
+                "category": item.get("category") or "normal",
+                "available_attacks": available_attacks, "actual_attacks": actual_attacks,
+                "observed_attacks": observed_attacks, "three_stars": three_stars,
+                "town_hall_level_at_war": _int(member.get("town_hall_level")),
+                "map_position": _int(member.get("position")),
+                "offense_observed_attacks": observed_attacks,
+                "offense_effective_attacks": actual_attacks,
+                "offense_effective_3stars": three_stars,
+                "defense_observed_attacks": len(raw_defense),
+                "defense_effective_attacks": len(effective_defense),
+                "defense_effective_3stars": sum(
+                    1 for attack in effective_defense if _int(attack.get("stars")) == 3
+                ),
+                "metric_version": 2, "updated_at": timestamp,
+            },
         )
         changed_tags.add(player_tag)
     return MemberWarFactChanges(frozenset(changed_tags), frozenset(activity_tags))
 
 
-def materialize_cached_war_facts(conn: sqlite3.Connection) -> int:
+def materialize_cached_war_facts(conn) -> int:
     """为升级前已有的已结束战争补齐玩家事实；已有 war_key 不重复展开。"""
-    rows = conn.execute(
+    rows = _fetchall(
+        conn,
         """SELECT clan_tag, war_key, data_json, updated_at
            FROM war_history_cache history
            WHERE status = 'war_ended'
@@ -246,7 +277,7 @@ def materialize_cached_war_facts(conn: sqlite3.Connection) -> int:
                    AND facts.war_key = history.war_key
                    AND facts.metric_version >= 2
              )"""
-    ).fetchall()
+    )
     count = 0
     for row in rows:
         try:
@@ -280,7 +311,7 @@ def _rate(numerator: int, denominator: int) -> float | None:
 
 
 def member_summary_map(
-    conn: sqlite3.Connection,
+    conn,
     player_tags: list[str],
     *,
     clan_tags: list[str] | None = None,
@@ -289,19 +320,21 @@ def member_summary_map(
     if not player_tags:
         return {}
     result = {tag: {} for tag in player_tags}
-    placeholders = ",".join("?" for _ in player_tags)
+    placeholders, player_binds = _named_in_clause("player_tag", player_tags)
     scoped_clans = sorted({normalize_tag(tag) for tag in (clan_tags or []) if normalize_tag(tag)})
     scope_sql = ""
+    scope_binds: dict[str, str] = {}
     if clan_tags is not None:
         if not scoped_clans:
             return result
-        scope_placeholders = ",".join("?" for _ in scoped_clans)
+        scope_placeholders, scope_binds = _named_in_clause("clan_tag", scoped_clans)
         scope_sql = f" AND {{alias}}.clan_tag IN ({scope_placeholders})"
 
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=90)).isoformat(timespec="seconds")
     timestamp = now.isoformat(timespec="seconds")
-    war_rows = conn.execute(
+    war_rows = _fetchall(
+        conn,
         f"""SELECT facts.player_tag, facts.war_key, facts.actual_attacks, facts.three_stars,
                    facts.available_attacks, facts.updated_at
             FROM member_war_facts facts
@@ -309,12 +342,14 @@ def member_summary_map(
               ON history.clan_tag = facts.clan_tag AND history.war_key = facts.war_key
             WHERE facts.player_tag IN ({placeholders})
               AND facts.status = 'war_ended' AND history.status = 'war_ended'
-              AND facts.end_time >= ? AND facts.end_time <= ?
+              AND facts.end_time >= :cutoff AND facts.end_time <= :timestamp
               {scope_sql.format(alias='facts') if scope_sql else ''}
             ORDER BY facts.player_tag, facts.end_time DESC, facts.war_key DESC""",
-        (*player_tags, cutoff, timestamp, *scoped_clans),
-    ).fetchall()
-    wars_by_player: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        {
+            **player_binds, "cutoff": cutoff, "timestamp": timestamp, **scope_binds,
+        },
+    )
+    wars_by_player: dict[str, list[dict]] = defaultdict(list)
     for row in war_rows:
         if len(wars_by_player[row["player_tag"]]) < 15:
             wars_by_player[row["player_tag"]].append(row)
@@ -328,8 +363,9 @@ def member_summary_map(
         }
     )
     if periods:
-        period_placeholders = ",".join("?" for _ in periods)
-        cwl_rows = conn.execute(
+        period_placeholders, period_binds = _named_in_clause("period", periods)
+        cwl_rows = _fetchall(
+            conn,
             f"""SELECT lr.player_tag, lr.period, lr.offense_1stars,
                        lr.offense_3stars, lr.attacks, lr.appearances,
                        lr.missed_attacks, lr.fetched_at
@@ -340,8 +376,8 @@ def member_summary_map(
                       SELECT 1 FROM league_teams teams
                       WHERE teams.period = lr.period AND teams.clan_tag = lr.clan_tag
                   )""",
-            (*player_tags, *periods, *scoped_clans),
-        ).fetchall()
+            {**player_binds, **period_binds, **scope_binds},
+        )
         for row in cwl_rows:
             entry = cwl_by_player[row["player_tag"]]
             entry["one_stars"] += _int(row["offense_1stars"])
@@ -381,13 +417,14 @@ def member_summary_map(
             "combat_updated_at": updated,
         })
 
-    capital_rows = conn.execute(
+    capital_rows = _fetchall(
+        conn,
         f"""SELECT * FROM capital_raid_member_results
             WHERE player_tag IN ({placeholders})
               {scope_sql.format(alias='capital_raid_member_results') if scope_sql else ''}
             ORDER BY player_tag, start_time DESC""",
-        (*player_tags, *scoped_clans),
-    ).fetchall()
+        {**player_binds, **scope_binds},
+    )
     capital: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(lambda: {
         "attacks": 0, "available": 0, "looted": 0,
     }))
@@ -406,13 +443,14 @@ def member_summary_map(
             "loot_per_attack": round(looted / attacks, 1) if attacks else None,
         }
 
-    game_rows = conn.execute(
+    game_rows = _fetchall(
+        conn,
         f"""SELECT * FROM clan_games_member_snapshots
             WHERE player_tag IN ({placeholders})
               {scope_sql.format(alias='clan_games_member_snapshots') if scope_sql else ''}
             ORDER BY player_tag, period DESC""",
-        (*player_tags, *scoped_clans),
-    ).fetchall()
+        {**player_binds, **scope_binds},
+    )
     games: dict[str, list] = defaultdict(list)
     for row in game_rows:
         games[row["player_tag"]].append(row)

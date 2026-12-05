@@ -71,6 +71,10 @@ python scripts/fetch_cwl_data.py --period 2026-07
 不导入本地汇总 JSON，也不在档案不完整时清空已有投影。历史缺档先执行
 `backfill_cwl_live.py`（默认 dry-run），由该脚本把完整逐场档案写入后再重建。
 
+数据库由 `DATABASE_URL` 选择。未设置时沿用当前 SQLite 文件和 schema bootstrap；设置为
+PostgreSQL URL 时，目标库必须已先应用 Alembic 迁移，然后该命令通过 SQLAlchemy Core 连接和单个
+短写事务完成重建。它只迁移这条手动维护命令，不代表 Scheduler/Worker 已切到 PostgreSQL。
+
 ---
 
 ## 其他运维脚本

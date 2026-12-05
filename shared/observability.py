@@ -17,6 +17,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterator
 from urllib.error import HTTPError, URLError
 
+from shared.db.sql import execute_sql, executemany_sql, row_to_dict
+
 
 DEFAULT_RETENTION_DAYS = 30
 _MAX_TEXT_LENGTH = 500
@@ -183,13 +185,16 @@ def observe_external_request(
         )
 
 
-def start_job_run(conn, job_id: str, started_at: str) -> int:
-    cursor = conn.execute(
-        "INSERT INTO sync_job_runs (job_id, started_at, status) VALUES (?, ?, 'running')",
-        (job_id, started_at),
-    )
-    conn.commit()
-    return int(cursor.lastrowid)
+def start_job_run(conn, job_id: str, started_at: str, *, transaction) -> int:
+    """Start a run in a caller-owned short transaction; both backends return its ID."""
+    with transaction(write=True):
+        row = execute_sql(
+            conn,
+            """INSERT INTO sync_job_runs (job_id, started_at, status)
+               VALUES (:job_id, :started_at, 'running') RETURNING id""",
+            {"job_id": job_id, "started_at": started_at},
+        ).fetchone()
+        return int(row[0])
 
 
 def finish_job_run(
@@ -202,6 +207,7 @@ def finish_job_run(
     duration_ms: int,
     reason: str,
     events: list[ExternalRequestEvent],
+    transaction,
 ) -> None:
     successful_outcomes = {"success", "expected_http_status"}
     failures = sum(event.outcome not in successful_outcomes for event in events)
@@ -209,46 +215,51 @@ def finish_job_run(
         event.outcome == "rate_limited" or event.http_status == 429
         for event in events
     )
-    with conn:
+    with transaction(write=True):
         if events:
-            conn.executemany(
+            executemany_sql(
+                conn,
                 """INSERT INTO external_request_events
                    (run_id, job_id, provider, operation, resource_key, outcome,
                     http_status, duration_ms, error_type, started_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (:run_id, :job_id, :provider, :operation, :resource_key,
+                           :outcome, :http_status, :duration_ms, :error_type, :started_at)""",
                 [
-                    (
-                        run_id,
-                        event.job_id,
-                        event.provider,
-                        event.operation,
-                        event.resource_key,
-                        event.outcome,
-                        event.http_status,
-                        event.duration_ms,
-                        event.error_type,
-                        event.started_at,
-                    )
+                    {
+                        "run_id": run_id,
+                        "job_id": event.job_id,
+                        "provider": event.provider,
+                        "operation": event.operation,
+                        "resource_key": event.resource_key,
+                        "outcome": event.outcome,
+                        "http_status": event.http_status,
+                        "duration_ms": event.duration_ms,
+                        "error_type": event.error_type,
+                        "started_at": event.started_at,
+                    }
                     for event in events
                 ],
             )
-        conn.execute(
+        execute_sql(
+            conn,
             """UPDATE sync_job_runs
-               SET finished_at = ?, status = ?, duration_ms = ?, reason = ?,
-                   external_request_count = ?, external_failure_count = ?,
-                   rate_limited_count = ?
-               WHERE id = ? AND job_id = ?""",
-            (
-                finished_at,
-                status,
-                max(0, int(duration_ms)),
-                _limited(reason, 1000),
-                len(events),
-                failures,
-                rate_limited,
-                run_id,
-                job_id,
-            ),
+               SET finished_at = :finished_at, status = :status,
+                   duration_ms = :duration_ms, reason = :reason,
+                   external_request_count = :external_request_count,
+                   external_failure_count = :external_failure_count,
+                   rate_limited_count = :rate_limited_count
+               WHERE id = :id AND job_id = :job_id""",
+            {
+                "finished_at": finished_at,
+                "status": status,
+                "duration_ms": max(0, int(duration_ms)),
+                "reason": _limited(reason, 1000),
+                "external_request_count": len(events),
+                "external_failure_count": failures,
+                "rate_limited_count": rate_limited,
+                "id": run_id,
+                "job_id": job_id,
+            },
         )
 
 
@@ -259,6 +270,7 @@ def interrupt_running_job_runs(
     reason: str = DEFAULT_INTERRUPTED_REASON,
     job_id_prefix: str | None = None,
     exclude_job_prefixes: tuple[str, ...] = (),
+    transaction,
 ) -> int:
     """Close runs abandoned by a previous scheduler process.
 
@@ -268,34 +280,37 @@ def interrupt_running_job_runs(
     counters unknown instead of fabricating a completed measurement.
     """
     filters = ["status = 'running'"]
-    params: list[str] = []
+    params: dict[str, str] = {}
     if job_id_prefix:
-        filters.append("job_id LIKE ?")
-        params.append(f"{job_id_prefix}%")
-    for prefix in exclude_job_prefixes:
-        filters.append("job_id NOT LIKE ?")
-        params.append(f"{prefix}%")
+        filters.append("job_id LIKE :job_id_prefix")
+        params["job_id_prefix"] = f"{job_id_prefix}%"
+    for index, prefix in enumerate(exclude_job_prefixes):
+        key = f"excluded_prefix_{index}"
+        filters.append(f"job_id NOT LIKE :{key}")
+        params[key] = f"{prefix}%"
     where = " AND ".join(filters)
-    rows = conn.execute(
-        f"SELECT DISTINCT job_id FROM sync_job_runs WHERE {where}", params,
+    rows = execute_sql(
+        conn, f"SELECT DISTINCT job_id FROM sync_job_runs WHERE {where}", params,
     ).fetchall()
-    job_ids = [row[0] for row in rows]
+    job_ids = [row_to_dict(row)["job_id"] for row in rows]
     if not job_ids:
         return 0
 
     message = _limited(reason, 1000) or DEFAULT_INTERRUPTED_REASON
-    with conn:
-        cursor = conn.execute(
+    with transaction(write=True):
+        cursor = execute_sql(
+            conn,
             f"""UPDATE sync_job_runs
-               SET finished_at = ?, status = 'interrupted', reason = ?
+               SET finished_at = :interrupted_at, status = 'interrupted', reason = :reason
                WHERE {where}""",
-            (interrupted_at, message, *params),
+            {**params, "interrupted_at": interrupted_at, "reason": message},
         )
-        conn.executemany(
+        executemany_sql(
+            conn,
             """UPDATE sync_jobs
-               SET last_status = 'interrupted', last_error = ?
-               WHERE job_id = ? AND last_status = 'running'""",
-            [(message, job_id) for job_id in job_ids],
+               SET last_status = 'interrupted', last_error = :reason
+               WHERE job_id = :job_id AND last_status = 'running'""",
+            [{"reason": message, "job_id": job_id} for job_id in job_ids],
         )
     return max(0, int(cursor.rowcount))
 
@@ -305,6 +320,7 @@ def prune_observability_history(
     *,
     retention_days: int = DEFAULT_RETENTION_DAYS,
     now: datetime | None = None,
+    transaction,
 ) -> int:
     """Delete old run rows; request events are removed by ON DELETE CASCADE."""
     if retention_days <= 0:
@@ -315,9 +331,10 @@ def prune_observability_history(
     cutoff = (current.astimezone(timezone.utc) - timedelta(days=retention_days)).isoformat(
         timespec="seconds"
     )
-    with conn:
-        cursor = conn.execute(
-            "DELETE FROM sync_job_runs WHERE started_at < ?",
-            (cutoff,),
+    with transaction(write=True):
+        cursor = execute_sql(
+            conn,
+            "DELETE FROM sync_job_runs WHERE started_at < :cutoff",
+            {"cutoff": cutoff},
         )
     return max(0, int(cursor.rowcount))
