@@ -3,6 +3,11 @@
 > 数据库：SQLite `data/league.db`。DDL 与幂等迁移的唯一位置是
 > `shared/db/connection.py`；本文件说明业务语义，而不是替代代码。
 
+API worker 和 Scheduler 启动时可能同时首次连接数据库。`Database.init_schema()` 会按规范化后的
+数据库路径使用本机 advisory lock 串行执行建表和迁移；对应的 `.schema.lock` 文件只用于互斥，不承载
+数据库数据，进程退出后内核会自动释放锁。正常启动时
+只校验联盟触发器定义，只有发现旧版或漂移定义才在一个短事务中替换，避免每次启动都重写 SQLite schema。
+
 ## 表概览
 
 | 类别 | 表 | 键 / 身份 | 责任 |

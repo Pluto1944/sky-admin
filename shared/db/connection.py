@@ -10,9 +10,12 @@ db_path 传 ":memory:" 用于测试。
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import json
+import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 
@@ -1158,6 +1161,45 @@ _CHILDREN_DDL = (
 
 _SCHEMA = _ACCOUNTS_DDL.format(table="accounts") + _CHILDREN_DDL
 
+_LEGACY_ALLIANCE_TRIGGER_NAMES = (
+    "trg_alliance_clans_one_verified_insert",
+    "trg_alliance_clans_one_verified_update",
+    "trg_alliances_one_verified_on_activate",
+)
+
+
+def _trigger_statements(script: str) -> dict[str, str]:
+    """Extract complete trigger statements from a schema script."""
+    statements: dict[str, str] = {}
+    pending = ""
+    for line in script.splitlines(keepends=True):
+        pending += line
+        if not sqlite3.complete_statement(pending):
+            continue
+        statement = pending.strip()
+        pending = ""
+        match = re.match(
+            r"CREATE\s+TRIGGER(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z0-9_]+)",
+            statement,
+            re.IGNORECASE,
+        )
+        if match:
+            statements[match.group(1).lower()] = statement
+    return statements
+
+
+def _normalize_trigger_sql(sql: str | None) -> str:
+    normalized = " ".join((sql or "").split()).rstrip(";").casefold()
+    return re.sub(
+        r"^create trigger if not exists\s+",
+        "create trigger ",
+        normalized,
+        count=1,
+    )
+
+
+_ALLIANCE_TRIGGER_STATEMENTS = _trigger_statements(_ALLIANCE_CORE_DDL)
+
 # accounts 瘦身后的完整列清单（重建迁移按此拷贝存量数据；子表下沉/派生列不在其中）
 _ACCOUNTS_COLS = (
     "player_tag", "account_name", "exp_level", "trophies", "league_name",
@@ -1192,10 +1234,64 @@ class Database:
         self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.execute("PRAGMA foreign_keys = ON")
 
+    @contextmanager
+    def _schema_initialization_lock(self):
+        """Serialize schema bootstrap across API workers and background services."""
+        if self.db_path == ":memory:":
+            yield
+            return
+
+        resolved_path = os.path.realpath(os.path.abspath(self.db_path))
+        lock_path = f"{resolved_path}.schema.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
     def init_schema(self) -> None:
-        self.conn.executescript(_SCHEMA)
+        # Multiple API workers and the Scheduler may first-touch the database
+        # at the same time. SQLite's schema DDL needs a single writer, so guard
+        # the complete bootstrap/migration sequence with a per-database lock.
+        with self._schema_initialization_lock():
+            self.conn.executescript(_SCHEMA)
+            self.conn.commit()
+            self._migrate()
+
+    def _ensure_alliance_triggers(self) -> None:
+        """Remove retired triggers and replace current ones only when they drift."""
+        current = {
+            row["name"].lower(): row["sql"]
+            for row in self.conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+        legacy = [name for name in _LEGACY_ALLIANCE_TRIGGER_NAMES if name in current]
+        stale = [
+            name
+            for name, statement in _ALLIANCE_TRIGGER_STATEMENTS.items()
+            if _normalize_trigger_sql(current.get(name)) != _normalize_trigger_sql(statement)
+        ]
+        if not legacy and not stale:
+            return
+
+        # The migration path is rare. Run all trigger DDL in one short writer
+        # transaction; the normal startup path performs reads only here.
         self.conn.commit()
-        self._migrate()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for name in dict.fromkeys((*legacy, *stale)):
+                self.conn.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+            for name in stale:
+                self.conn.execute(_ALLIANCE_TRIGGER_STATEMENTS[name])
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def _migrate(self) -> None:
         """幂等迁移：把旧库 schema 拉齐到瘦身后的目标结构。
@@ -1216,35 +1312,38 @@ class Database:
 
         # 普通用户创建的免费联盟由数据库硬约束为“一人一个”；平台管理和历史
         # 迁移联盟使用独立 creation_source，不占用普通用户的创建名额。
-        self.conn.execute("DROP INDEX IF EXISTS idx_alliances_one_active_free_per_creator")
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_alliances_one_active_free_per_creator'"
+        ).fetchone():
+            self.conn.execute("DROP INDEX idx_alliances_one_active_free_per_creator")
         alliance_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(alliances)")}
         if "creation_source" not in alliance_cols:
             self.conn.execute(
                 "ALTER TABLE alliances ADD COLUMN creation_source TEXT NOT NULL DEFAULT 'user' "
                 "CHECK(creation_source IN ('user', 'platform', 'migration'))"
             )
-        self.conn.execute(
-            "UPDATE alliances SET creation_source='migration' WHERE alliance_key='sky-internal'"
-        )
-        self.conn.execute(
-            "UPDATE alliances SET creation_source='platform' WHERE alliance_key LIKE 'platform-%'"
-        )
+        if self.conn.execute(
+            "SELECT 1 FROM alliances WHERE alliance_key='sky-internal' "
+            "AND creation_source IS NOT 'migration' LIMIT 1"
+        ).fetchone():
+            self.conn.execute(
+                "UPDATE alliances SET creation_source='migration' "
+                "WHERE alliance_key='sky-internal' AND creation_source IS NOT 'migration'"
+            )
+        if self.conn.execute(
+            "SELECT 1 FROM alliances WHERE alliance_key LIKE 'platform-%' "
+            "AND creation_source IS NOT 'platform' LIMIT 1"
+        ).fetchone():
+            self.conn.execute(
+                "UPDATE alliances SET creation_source='platform' "
+                "WHERE alliance_key LIKE 'platform-%' AND creation_source IS NOT 'platform'"
+            )
         self.conn.execute(
             """CREATE UNIQUE INDEX IF NOT EXISTS idx_alliances_one_active_user_free
                ON alliances(created_by_user_id)
                WHERE plan_code='free' AND status='active'
                  AND creation_source='user' AND created_by_user_id IS NOT NULL"""
-        )
-
-        # 部落认证以 (alliance_id, clan_tag) 为单位。普通用户的自助认证流程仍在
-        # 服务层拒绝已被其他联盟认证的 Tag；超级管理员可人工建立多联盟认证，
-        # 因此移除旧库中“同一 Tag 只能有一个 verified”的全局触发器。
-        self.conn.executescript(
-            """
-            DROP TRIGGER IF EXISTS trg_alliance_clans_one_verified_insert;
-            DROP TRIGGER IF EXISTS trg_alliance_clans_one_verified_update;
-            DROP TRIGGER IF EXISTS trg_alliances_one_verified_on_activate;
-            """
         )
 
         # 平台超级管理员可以在“超级管理”内为单个联盟突破套餐部落数；普通入口
@@ -1255,73 +1354,10 @@ class Database:
                 "ALTER TABLE alliances ADD COLUMN clan_limit_override INTEGER "
                 "CHECK(clan_limit_override IS NULL OR clan_limit_override > 0)"
             )
-        self.conn.executescript(
-            """
-            DROP TRIGGER IF EXISTS trg_alliance_clans_active_limit_insert;
-            DROP TRIGGER IF EXISTS trg_alliance_clans_active_limit_update;
-            DROP TRIGGER IF EXISTS trg_alliances_plan_clan_limit_update;
-            DROP TRIGGER IF EXISTS trg_alliance_plans_max_clans_update;
-
-            CREATE TRIGGER trg_alliance_clans_active_limit_insert
-            BEFORE INSERT ON alliance_clans
-            WHEN NEW.status = 'active'
-            BEGIN
-                SELECT CASE WHEN (
-                    SELECT COUNT(*) FROM alliance_clans
-                    WHERE alliance_id = NEW.alliance_id AND status = 'active'
-                ) >= (
-                    SELECT COALESCE(a.clan_limit_override, p.max_clans)
-                    FROM alliances a
-                    JOIN alliance_plans p ON p.plan_code = a.plan_code
-                    WHERE a.id = NEW.alliance_id
-                ) THEN RAISE(ABORT, 'alliance active clan limit exceeded') END;
-            END;
-
-            CREATE TRIGGER trg_alliance_clans_active_limit_update
-            BEFORE UPDATE OF alliance_id, status ON alliance_clans
-            WHEN NEW.status = 'active'
-             AND (OLD.status != 'active' OR OLD.alliance_id != NEW.alliance_id)
-            BEGIN
-                SELECT CASE WHEN (
-                    SELECT COUNT(*) FROM alliance_clans
-                    WHERE alliance_id = NEW.alliance_id AND status = 'active' AND id != OLD.id
-                ) >= (
-                    SELECT COALESCE(a.clan_limit_override, p.max_clans)
-                    FROM alliances a
-                    JOIN alliance_plans p ON p.plan_code = a.plan_code
-                    WHERE a.id = NEW.alliance_id
-                ) THEN RAISE(ABORT, 'alliance active clan limit exceeded') END;
-            END;
-
-            CREATE TRIGGER trg_alliances_plan_clan_limit_update
-            BEFORE UPDATE OF plan_code ON alliances
-            WHEN OLD.plan_code != NEW.plan_code
-            BEGIN
-                SELECT CASE WHEN (
-                    SELECT COUNT(*) FROM alliance_clans
-                    WHERE alliance_id = OLD.id AND status = 'active'
-                ) > COALESCE(
-                    NEW.clan_limit_override,
-                    (SELECT max_clans FROM alliance_plans WHERE plan_code = NEW.plan_code)
-                ) THEN RAISE(ABORT, 'alliance active clan limit exceeded by plan change') END;
-            END;
-
-            CREATE TRIGGER trg_alliance_plans_max_clans_update
-            BEFORE UPDATE OF max_clans ON alliance_plans
-            WHEN NEW.max_clans < OLD.max_clans
-            BEGIN
-                SELECT CASE WHEN EXISTS (
-                    SELECT 1
-                    FROM alliances a
-                    WHERE a.plan_code = OLD.plan_code
-                      AND (
-                          SELECT COUNT(*) FROM alliance_clans c
-                          WHERE c.alliance_id = a.id AND c.status = 'active'
-                      ) > COALESCE(a.clan_limit_override, NEW.max_clans)
-                ) THEN RAISE(ABORT, 'plan max_clans is below an active alliance clan count') END;
-            END;
-            """
-        )
+        # Current trigger definitions are part of _SCHEMA. Only rewrite them
+        # when an older definition is detected; doing DROP/CREATE on every
+        # API/Scheduler startup needlessly takes SQLite's schema write lock.
+        self._ensure_alliance_triggers()
 
         reg_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(registrations)")}
 
@@ -1668,7 +1704,10 @@ class Database:
 
         # 普通战旧聚合任务已随旧表物理退役；清理历史运行状态，避免 --list
         # 显示一个不再存在且无法调度的任务。
-        self.conn.execute("DELETE FROM sync_jobs WHERE job_id = 'war_results'")
+        if self.conn.execute(
+            "SELECT 1 FROM sync_jobs WHERE job_id = 'war_results' LIMIT 1"
+        ).fetchone():
+            self.conn.execute("DELETE FROM sync_jobs WHERE job_id = 'war_results'")
 
         self.conn.commit()
         self.conn.execute("PRAGMA foreign_keys = ON")

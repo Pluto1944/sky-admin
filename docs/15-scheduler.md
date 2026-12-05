@@ -73,8 +73,9 @@ live 任务，旧路径恢复。不允许同时启用 `sync_shadow_plan`；它�
 运行，避免意外将目标切回影子模式。
 
 Worker 并发度默认为 3，最大限制为 8；任务使用租约、心跳、有上限重试和退避。Worker 重启时
-会立即中断上一进程的运行尝试并释放租约；Scheduler 重启只收口 Scheduler 自己的运行记录，
-不会误中断 Worker。`cwl_live` 虽由队列每 2 分钟唤醒高质量目标，仍由现有单场状态策略
+会立即中断上一进程的运行尝试并释放租约；启动收口遇到短暂 SQLite 写锁时会退避重试，避免
+systemd 每 5 秒反复拉起进程。Scheduler 重启只收口 Scheduler 自己的运行记录，不会误中断 Worker。
+`cwl_live` 虽由队列每 2 分钟唤醒高质量目标，仍由现有单场状态策略
 决定是否访问官方 API，不会因切换而重拉所有准备中战争。
 
 任务领取是原子事务；领取阶段遇到 SQLite `database is locked` / `database table is locked`
@@ -83,9 +84,11 @@ Worker 并发度默认为 3，最大限制为 8；任务使用租约、心跳、
 此保护仅覆盖领取事务，其他数据库错误及心跳、结算失败仍按原有错误路径处理；
 持续写锁应排查长事务，不能把延后领取当作写锁根因已消除。
 
-数据库 schema 由 API 首次连接与 Scheduler 进程启动时初始化。Scheduler 的周期任务、
-Worker 及其资源处理器只使用已初始化的共享 schema，不在每轮任务或每次 Worker 启动时
-重复执行完整迁移；新增 schema 仍须放在 `shared/db` 并随服务启动迁移。
+数据库 schema 由 API 首次连接与 Scheduler 进程启动时初始化；多个 API worker 与 Scheduler
+并发启动时，通过数据库路径对应的本机 advisory lock 串行化初始化。联盟触发器仅在发现定义漂移时
+替换，正常启动不再反复执行 DROP/CREATE。Scheduler 周期任务、Worker 及其资源处理器只使用已初始化的
+共享 schema，不在每轮任务或每次 Worker 启动时重复执行完整迁移；新增 schema 仍须放在 `shared/db`
+并随服务启动迁移。
 
 2026-10-11 生产已按上述顺序完成四类接管和一次 `clan_profile` 回滚/再接管演练。
 四类新旧目标均为 12/12，无 missing/extra；周期 Planner 和第二轮自动战斗日任务均已验收，

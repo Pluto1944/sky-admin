@@ -32,8 +32,15 @@ def get_db() -> Database:
     """获取 Database 单例。"""
     global _db
     if _db is None:
-        _db = Database(_get_db_path())
-        _db.init_schema()
+        candidate = Database(_get_db_path())
+        try:
+            candidate.init_schema()
+        except Exception:
+            # A transient SQLite lock during concurrent service startup must
+            # not leave this worker caching a partially initialized connection.
+            candidate.close()
+            raise
+        _db = candidate
     return _db
 
 

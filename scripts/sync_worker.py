@@ -57,6 +57,45 @@ def _execute(task: dict) -> TaskOutcome:
             return TaskOutcome(result=None, error=exc, retryable=True, events=captured.events)
 
 
+def _initialize_worker_database(
+    runtime_db,
+    identity,
+    *,
+    sleep=time.sleep,
+    max_attempts: int = 6,
+) -> None:
+    """Retry transient startup contention instead of entering a systemd crash loop."""
+    queue = SyncQueueRepository(runtime_db.conn)
+    for attempt in range(max_attempts):
+        try:
+            interrupt_running_job_runs(
+                runtime_db.conn,
+                interrupted_at=identity.started_at,
+                reason="M4 Worker 进程重启，上一轮未正常结束",
+                job_id_prefix="sync_worker:",
+            )
+            queue.interrupt_running_tasks(reason="M4 Worker 进程重启")
+            record_service_runtime(runtime_db.conn, identity)
+            return
+        except sqlite3.OperationalError as exc:
+            if str(exc).lower() not in {"database is locked", "database table is locked"}:
+                raise
+            try:
+                runtime_db.conn.rollback()
+            except sqlite3.Error:
+                pass
+            if attempt + 1 >= max_attempts:
+                raise
+            delay = min(2 ** attempt, 8)
+            print(
+                "sync worker: database busy during startup; "
+                f"retrying in {delay}s ({attempt + 1}/{max_attempts - 1})",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep(delay)
+
+
 class SyncWorker:
     def __init__(
         self,
@@ -205,16 +244,7 @@ def main() -> int:
     # Schema bootstrap is owned by the API and Scheduler.  The Worker only
     # consumes that schema; rerunning the large idempotent migration here
     # creates avoidable SQLite writer contention during service restarts.
-    interrupt_running_job_runs(
-        runtime_db.conn,
-        interrupted_at=identity.started_at,
-        reason="M4 Worker 进程重启，上一轮未正常结束",
-        job_id_prefix="sync_worker:",
-    )
-    SyncQueueRepository(runtime_db.conn).interrupt_running_tasks(
-        reason="M4 Worker 进程重启",
-    )
-    record_service_runtime(runtime_db.conn, identity)
+    _initialize_worker_database(runtime_db, identity)
     if not enabled or not types:
         if args.once:
             print("sync worker disabled or SYNC_QUEUE_LIVE_TYPES is empty")
