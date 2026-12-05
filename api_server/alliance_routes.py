@@ -1096,7 +1096,7 @@ def alliance_league_stats(
     context: AllianceContext = Depends(alliance_view_context),
     db: Database = Depends(get_db),
 ):
-    """按联盟各月配置的实战队伍返回 CWL 滚动窗口统计。"""
+    """返回当前已认证战营成员在联盟实战联赛队伍中的滚动统计。"""
     if context.role not in {"admin", "leader"} or not any(
         clan.management_allowed for clan in context.clans
     ):
@@ -1110,34 +1110,52 @@ def alliance_league_stats(
         "6m": set(legacy_routes._get_window_months(selected_period, 6)),
     }
     all_months = sorted(set().union(*windows.values()))
-    placeholders = ",".join("?" for _ in all_months)
-    rows = db.conn.execute(
-        f"""SELECT results.player_tag, results.account_name, results.period,
-                   results.attacks, results.offense_3stars,
-                   results.defense_3stars, results.defense_total,
-                   results.fetched_at
-            FROM league_results AS results
-            JOIN alliance_cwl_seasons AS seasons
-              ON seasons.alliance_id = ? AND seasons.period = results.period
-            JOIN alliance_cwl_teams AS teams
-              ON teams.season_id = seasons.id
-             AND teams.clan_tag = results.clan_tag
-             AND teams.category = 'combat'
-            WHERE results.period IN ({placeholders})""",
-        (context.alliance_id, *all_months),
-    ).fetchall()
-    tags = sorted({row["player_tag"] for row in rows if row["player_tag"]})
+    # The page is about today's camp roster, not everyone who ever appeared in
+    # league_results. Limit this private statistic to camps this manager can
+    # manage; history itself remains aggregated across the alliance's monthly
+    # combat teams, so transfers between camps do not erase a player's record.
+    member_clan_tags = sorted({
+        clan.clan_tag for clan in context.clans
+        if clan.category == "combat" and clan.management_allowed
+    })
     accounts = {}
-    if tags:
-        tag_placeholders = ",".join("?" for _ in tags)
+    if member_clan_tags:
+        clan_placeholders = ",".join("?" for _ in member_clan_tags)
         accounts = {
             row["player_tag"]: dict(row)
             for row in db.conn.execute(
                 f"""SELECT player_tag, account_name, town_hall_level
-                    FROM accounts WHERE player_tag IN ({tag_placeholders})""",
-                tags,
+                    FROM accounts
+                    WHERE COALESCE(membership_status, 'member') = 'member'
+                      AND clan_tag IN ({clan_placeholders})
+                      AND player_tag IS NOT NULL""",
+                member_clan_tags,
             ).fetchall()
         }
+    tags = sorted(accounts)
+    rows = []
+    if tags:
+        month_placeholders = ",".join("?" for _ in all_months)
+        clan_placeholders = ",".join("?" for _ in member_clan_tags)
+        rows = db.conn.execute(
+            f"""SELECT results.player_tag, results.account_name, results.period,
+                       results.attacks, results.offense_3stars,
+                       results.defense_3stars, results.defense_total,
+                       results.fetched_at
+                FROM league_results AS results
+                JOIN accounts AS current_members
+                  ON current_members.player_tag = results.player_tag
+                JOIN alliance_cwl_seasons AS seasons
+                  ON seasons.alliance_id = ? AND seasons.period = results.period
+                JOIN alliance_cwl_teams AS teams
+                  ON teams.season_id = seasons.id
+                 AND teams.clan_tag = results.clan_tag
+                 AND teams.category = 'combat'
+                WHERE results.period IN ({month_placeholders})
+                  AND COALESCE(current_members.membership_status, 'member') = 'member'
+                  AND current_members.clan_tag IN ({clan_placeholders})""",
+            (context.alliance_id, *all_months, *member_clan_tags),
+        ).fetchall()
     metrics: dict[str, dict[str, dict[str, int]]] = defaultdict(
         lambda: {
             key: {"offense_3stars": 0, "attacks": 0, "defense_3stars": 0, "defense_total": 0}

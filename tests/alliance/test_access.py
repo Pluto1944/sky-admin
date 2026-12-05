@@ -790,37 +790,52 @@ def test_platform_cwl_management_bypasses_plan_team_limit(db, monkeypatch):
     assert exc.value.status_code == 403
 
 
-def test_alliance_league_stats_only_uses_its_monthly_combat_teams(db):
+def test_alliance_league_stats_uses_current_combat_members_and_all_monthly_combat_teams(db):
     apply_sky_migration(db.conn, CLANS, now=NOW)
     user_id = _user(db, "paid-stats")
     alliance_id = _paid_alliance(db, key="paid-stats", name="统计联盟")
     _membership(db, alliance_id, user_id, "admin")
     _clan(db, alliance_id, "#BBB", category="combat", verification="verified")
+    _clan(db, alliance_id, "#BAD", category="combat", verification="unverified")
     season_id = db.conn.execute(
         """INSERT INTO alliance_cwl_seasons
            (alliance_id, period, status, created_at, updated_at, confirmed_at)
            VALUES (?, '2026-09', 'complete', ?, ?, ?)""",
         (alliance_id, NOW, NOW, NOW),
     ).lastrowid
-    db.conn.execute(
+    db.conn.executemany(
         """INSERT INTO alliance_cwl_teams
            (season_id, team_index, clan_tag, clan_name_snapshot, team_alias,
             category, sort_order, source, created_at, updated_at)
-           VALUES (?, 0, '#BBB', '统计队', '统计队', 'combat', 0, 'manual', ?, ?)""",
-        (season_id, NOW, NOW),
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)""",
+        [
+            (season_id, 0, "#BBB", "统计队", "统计队", "combat", 0, NOW, NOW),
+            (season_id, 1, "#CCC", "另一战营", "另一战营", "combat", 1, NOW, NOW),
+            (season_id, 2, "#OTHER", "壳子队", "壳子队", "shell", 2, NOW, NOW),
+        ],
     )
     db.conn.executemany(
-        "INSERT INTO accounts (player_tag, account_name, town_hall_level) VALUES (?, ?, 18)",
-        [("#P1", "成员一"), ("#P2", "外部成员")],
+        """INSERT INTO accounts
+           (player_tag, account_name, town_hall_level, clan_tag, membership_status)
+           VALUES (?, ?, 18, ?, ?)""",
+        [
+            ("#P1", "当前战营成员", "#BBB", "member"),
+            ("#P2", "已离开成员", "#BBB", "left"),
+            ("#P3", "无历史的新成员", "#BBB", "member"),
+            ("#P4", "未认证战营成员", "#BAD", "member"),
+        ],
     )
     db.conn.executemany(
         """INSERT INTO league_results
            (period, team_index, team_alias, clan_tag, category, player_tag,
             account_name, attacks, offense_3stars, defense_3stars, defense_total, fetched_at)
-           VALUES ('2026-09', ?, ?, ?, 'combat', ?, ?, 4, ?, 1, 2, ?)""",
+           VALUES ('2026-09', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
-            (0, "统计队", "#BBB", "#P1", "成员一", 3, NOW),
-            (1, "别的队", "#OTHER", "#P2", "外部成员", 4, NOW),
+            (0, "统计队", "#BBB", "combat", "#P1", "历史昵称", 4, 3, 1, 2, NOW),
+            (1, "另一战营", "#CCC", "combat", "#P1", "历史昵称", 2, 1, 0, 1, NOW),
+            (0, "统计队", "#BBB", "combat", "#P2", "已离开成员", 4, 4, 1, 2, NOW),
+            (0, "统计队", "#BBB", "combat", "#P4", "未认证成员", 4, 4, 1, 2, NOW),
+            (2, "壳子队", "#OTHER", "shell", "#P1", "错误队伍", 9, 9, 1, 2, NOW),
         ],
     )
     db.conn.commit()
@@ -832,5 +847,10 @@ def test_alliance_league_stats_only_uses_its_monthly_combat_teams(db):
         db=db,
     )
 
-    assert [item["player_tag"] for item in result["stats"]] == ["#P1"]
-    assert result["stats"][0]["offense_1m"] == 0.75
+    assert [item["player_tag"] for item in result["stats"]] == ["#P1", "#P3"]
+    assert result["stats"][0]["account_name"] == "当前战营成员"
+    assert result["stats"][0]["offense_1m"] == 0.667
+    assert result["stats"][0]["offense_1m_sample"] == {"three_stars": 4, "attacks": 6}
+    assert result["stats"][1]["account_name"] == "无历史的新成员"
+    assert result["stats"][1]["offense_1m"] is None
+    assert result["stats"][1]["offense_1m_sample"] == {"three_stars": 0, "attacks": 0}
