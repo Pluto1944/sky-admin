@@ -402,7 +402,8 @@ SQL 必须显式表达可移植语义：
   Worker handler 使用 fake，没有调用 COC 或其他外部 API。该结果验证代码路径，不代表生产服务已运行在 PostgreSQL。
 - 2026-12-06 16:29 CST 重新检查：根盘可用约 5.0 GB；候选 `sky_admin` 仍为空（约 10 MB schema），迁移副本约 934 MB。
   API、Scheduler、Worker 与备份 timer 均 active；API / Scheduler restart count 为 0，Worker 累计仍为 9，最近启动于 15:54:38，
-  到本次检查持续运行约 34 分钟，尚不足以证明已长期稳定。磁盘余量已高于 COSFS 1 GB 保留底线，但最终停写迁移前仍须按快照、目标库与 WAL 峰值重新核算。
+  到本次检查持续运行约 34 分钟，尚不足以证明已长期稳定。当天 03:15 的 COS 备份在 03:16 成功退出，timer 已安排次日运行；但仓库/主机尚无备份失败通知接收渠道，且未发现本机 mail/sendmail 命令，告警仍未演练。
+  磁盘余量已高于 COSFS 1 GB 保留底线，但最终停写迁移前仍须按快照、目标库与 WAL 峰值重新核算。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
