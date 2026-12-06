@@ -20,6 +20,9 @@
 > Worker 自 15:54:38 起 active，至 17:08 未再出现锁错误。代码已改为 SQLite 启动锁无固定次数上限、指数退避最高 60 秒，
 > 但尚未部署到生产 Worker；新逻辑全量测试 `592 passed`。候选空库 `sky_admin` 的 50 张业务表逐表精确计数均为 0，
 > Alembic revision 为 `0003_observability_indexes`，`alembic check` 无漂移。
+> 17:13 将运行进程的 `DATABASE_URL` 临时指向含真实迁移数据的 `sky_admin_migration_stage`，以 TestClient 发起只读请求：
+> `/api/ping`、`/api/system/version`、`/api/members?page=1&page_size=1` 与 `/api/clan/overview` 均返回 200，概览返回 11 个自有部落；
+> stage Alembic schema 检查无漂移。`skytest_pg_migration_verify` 测试库未遗留临时 schema，候选空库仍为 0 行。
 > 已创建正式候选空库 `sky_admin`，本地服务用户 `ubuntu` 以 Unix socket/peer 方式连接；该角色不是超级用户，且无建库/建角色权限。
 > Alembic 已在该库建立 50 张业务表并通过 `alembic check`，四个只读 API 烟测均为 200；SQLite→PG 迁移对该空库的
 > 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
@@ -27,7 +30,7 @@
 > 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
 > 此外，Worker 新重试逻辑尚需提交、部署并继续观察；备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
 > 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
-> 最后核对：2026-12-06 17:08 CST。
+> 最后核对：2026-12-06 17:13 CST。
 
 ## 目标与边界
 
@@ -414,6 +417,9 @@ SQL 必须显式表达可移植语义：
   隔离 `skytest_pg_migration_verify` 上全量测试 `592 passed`、仅有 2 条既有 Starlette/httpx 弃用警告。新代码尚未部署，未重启服务。
   候选 `sky_admin` 经当前本地 `ubuntu` peer 连接逐表精确计数，50 张业务表均为空，Alembic revision 为
   `0003_observability_indexes` 且 `alembic check` 无漂移；当日 COS 备份仍为 03:15 启动、03:16 成功退出。
+- 2026-12-06 17:13 CST 在含真实迁移数据的 `sky_admin_migration_stage` 上做只读 API 预生产烟测：TestClient 临时使用本机 peer URL，
+  `/api/ping`、`/api/system/version`、分页成员读取和部落概览均返回 200，概览含 11 个自有部落；Alembic 检查无 schema 漂移。
+  请求仅为 GET，未写入迁移副本；测试用 PostgreSQL 数据库没有遗留临时 schema，正式候选空库的 50 张业务表精确行数仍全为 0。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
