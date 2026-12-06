@@ -540,8 +540,10 @@ sudo systemctl enable --now sky-admin-cos-archive.timer
 ```
 
 计时器每天本机时间 03:15 执行；若主机当时关闭，`Persistent=true` 会在下次启动后补跑一次。
-备份目录为 `/sky_coc/rebuild/sky-admin/<UTC 时间戳>/`，含 SQLite 一致性快照、Git bundle、
-恢复资料、`SHA256SUMS` 和最后写入的 `manifest.json`。脚本只在该路径确认为活动
+备份目录为 `/sky_coc/rebuild/sky-admin/<UTC 时间戳>/`，含活动主库备份（SQLite 一致性快照或
+PostgreSQL custom-format dump）、Git bundle、恢复资料、`SHA256SUMS` 和最后写入的 `manifest.json`。
+PostgreSQL 模式要求兼容版本的 `pg_dump` / `pg_restore` 客户端，且上传前会校验 dump 目录可读。
+脚本只在该路径确认为活动
 `fuse.cosfs` 挂载时运行，`.env` 和所有密钥均不上传。
 
 挂载 drop-in 把 COSFS 的 `ensure_diskfree` 从 10GB 调整到 1GB。它仍为本地根盘保留空间，
@@ -551,7 +553,8 @@ sudo systemctl enable --now sky-admin-cos-archive.timer
 
 | 资产 | 每日 COS 备份 | 新服务器恢复方式 |
 | --- | --- | --- |
-| `league.db` / `war_layout.db` | SQLite Online Backup 一致快照 | 校验 SHA-256 与 `PRAGMA integrity_check` 后恢复 |
+| 活动主库 | SQLite 模式为 `league.db`；PostgreSQL 模式为 `league.pgdump` | 校验 SHA-256；SQLite 再执行 integrity check，PostgreSQL 用 `pg_restore --list` 检查归档并恢复到隔离空库演练 |
+| `war_layout.db` | 文件存在时继续做 SQLite Online Backup 一致快照 | 校验 SHA-256 与 `PRAGMA integrity_check` 后恢复 |
 | Git 历史与 Tag | `sky-admin.bundle` | `git bundle verify` 后克隆 |
 | 部署模板与非敏感恢复资料 | `recovery-context.tar.gz` | 仅作重建参考，仍以恢复后的 Git 代码为准 |
 | `.env` 与各类 Token | 不备份 | 从官方控制台重新签发或从独立机密备份恢复 |
@@ -578,11 +581,21 @@ sudo systemctl start sky-admin-cos-backup.service
 sudo systemctl --no-pager --full status sky-admin-cos-backup.service sky-admin-cos-backup.timer
 ```
 
-恢复前先下载完整目录并执行 `sha256sum -c SHA256SUMS`，然后核验 SQLite：
+恢复前先下载完整目录并执行 `sha256sum -c SHA256SUMS`。SQLite 使用对应快照恢复并核验：
 
 ```bash
 venv/bin/python -c 'import sqlite3; db=sqlite3.connect("file:league.db?mode=ro", uri=True); print(db.execute("PRAGMA integrity_check").fetchone()[0])'
 ```
+
+PostgreSQL dump 必须恢复到新建的隔离空数据库，禁止直接对生产库执行未经演练的 restore：
+
+```bash
+pg_restore --list league.pgdump
+pg_restore --exit-on-error --no-owner --no-acl --dbname=sky_admin_restore league.pgdump
+```
+
+连接参数应通过受限环境变量或 `.pgpass` 提供，不要把密码放在命令参数、shell 历史或日志中。首次生产切换前，
+需从 COS 下载一份真实归档并在隔离环境完成恢复、Alembic 版本与关键业务数据抽查；归档列表可读不代表恢复验收完成。
 
 ### 7.3 微信小程序代码上传密钥
 

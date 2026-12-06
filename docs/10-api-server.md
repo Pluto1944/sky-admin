@@ -7,7 +7,8 @@
 - **线上地址**: `https://api.skycoc.cc`
 - **框架**: FastAPI
 - **认证**: 微信 JWT 与互刷系统 JWT（均为 HS256、30 天有效期，受众和校验依赖隔离）
-- **数据库**: SQLite（与主项目共用 `data/` 下的 db 文件）
+- **数据库**: 线上当前仍为 SQLite（与主项目共用 `data/league.db`）；应用已支持通过 `DATABASE_URL` 使用 SQLite 或 PostgreSQL。
+  PostgreSQL 切换仍在预生产阶段，本机隔离迁移副本不代表线上服务已经切库。
 
 ---
 
@@ -30,15 +31,13 @@ api_server/
 
 ## 数据库连接生命周期
 
-文件数据库由 `get_db` 按 API 请求创建并在请求结束时关闭；同一请求中的
-`PlayerRepository` 和显式注入的 `Database` 共用这条连接。Schema bootstrap 只在每个
-API 进程首次访问主库时执行一次，后续请求不重复迁移。`:memory:` 测试库例外，保留进程级
-连接以维持测试数据共享。
+已迁移路由通过 `get_core_db()` 获得请求级 `CoreDatabaseSession`，结束请求时关闭连接；
+SQLite 迁移模式仍兼容旧 `get_db()`，并在进程首次访问主库时执行一次 schema bootstrap。
+PostgreSQL 模式不自动创建或升级 schema，必须先运行 Alembic。`:memory:` SQLite 测试库例外，
+保留进程级连接以维持测试数据共享。API lifespan 负责进程关闭时释放 Core Engine。
 
-请求级连接用于避免多个并发请求在同一个 SQLite Connection 上交错执行，也为后续连接池与
-PostgreSQL 适配建立生命周期边界。`PlayerRepository` 已由 `PlayerService` 统一事务提交与
-回滚；其他 Repository 仍有自行提交的旧行为，事务所有权尚未全局统一，不能据此认为
-PostgreSQL 适配已完成。
+当前 API 路由已统一使用 Core 会话；但线上数据库仍为 SQLite，不能据此认为 PostgreSQL 已上线。
+`PlayerService` 统一相关写事务，其他模块的业务事务边界以对应领域文档和 PostgreSQL 集成测试为准。
 
 ---
 

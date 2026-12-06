@@ -25,6 +25,40 @@
 | `sync_queue_plan` | 默认关闭；启用后默认每 1 分钟 | 同步需求、目标与 live/shadow 任务 | 按资源类型分阶段接管；Planner 本身不访问外部 API |
 | `war_layout` | 北京时间固定时刻 | 独立运行库、公众号草稿 | 默认仅草稿；群发硬开关不可绕过 |
 
+## PostgreSQL 迁移进度
+
+调度器控制面（`sync_jobs`、运行观测、服务心跳及 `--once/--list/--enable/--set-interval`）现通过
+`CoreDatabaseSession` 和显式短事务访问数据库。SQLite 模式仍先由旧 `Database` 幂等初始化 schema，业务访问再由
+Core 连接同一文件；PostgreSQL 模式通过 `DATABASE_URL` 连接，必须在部署前显式运行 Alembic。为逐项迁移后台任务，
+`current_wars`、`cwl_live`、`cwl_assembly`、`farm_stats`、`farm_monitor`、`coc_sync`、`player_details`、
+`capital_raid_status`、`capital_member_stats`、`clan_games_stats`、`member_combat_stats`、
+`sync_shadow_plan` 和 `sync_queue_plan` 已改为接收调度器注入的数据库会话；
+其中 SQL/服务可运行于 SQLite `Database` 或 SQLAlchemy Core `CoreDatabaseSession`，任务不再自行
+另开一条业务库连接。`current_wars` 先在短只读事务中读取当前缓存，完成全部 COC 请求后再开启写事务；
+结束战争归档、逐成员事实投影和 45 场历史保留清理都在同一个写事务内完成。`cwl_live` 在短只读事务中读取队伍和缓存，
+每次官方组/单场响应后单独提交缓存，全部网络请求结束后再统一更新完整性状态、联赛投影和赛季状态。`player_details` 先在短只读事务内选取成员和套餐权益，七天宽限期以 Python
+UTC 时间逻辑判断；`coc_sync` 也在短只读事务中读取临时对账所需的联盟 Tag。都城突袭状态/成员统计任务
+把缓存读取、结果汇总和数据库写入拆开；`clan_games_stats` 预先读取成员与最近基准，逐玩家 COC 请求
+和快照写入分离。`cwl_assembly` 的腾讯文档/COC 读取也在事务外执行，按快照或单部落分别提交短事务。
+玩家/部落资料通过 `PlayerService` 与共享事务入口写入，外部 COC 请求不包在数据库事务内。任务直接调用时
+仍有迁移期 SQLite 回退路径；正常 Scheduler 运行会向所有数据库任务注入同一会话。`war_layout` 使用独立运行库，
+不使用主库会话。
+
+Scheduler 与 Sync Worker 现均通过 Core 引擎和任务级会话连接数据库；Worker 的主线程会话与各执行线程会话
+相互隔离，PostgreSQL 领取任务使用队列仓储的行锁跳过语义。SQLite 模式仍复用已初始化的原文件；PostgreSQL
+模式要求部署 Alembic schema。一次性 PostgreSQL 16 集成测试已验证 Scheduler 的历史保留逻辑及 Worker 的
+领取、隔离执行会话和完成收口；Worker handler 使用 fake，不会调用外部 COC API。生产数据导入和预生产全服务验收
+尚未完成。历史普通战争与 CWL 回填脚本现也通过 Scheduler 的共享数据库会话工作：默认沿用 SQLite，显式配置
+`DATABASE_URL` 并提前应用 Alembic 后可写入 PostgreSQL；两者均已通过隔离 PostgreSQL 集成测试。其余维护/回填
+脚本已按用途分类：互刷填坑号导入、互刷账号运维、互刷统计兼容入口和只读观测报告支持显式 PostgreSQL；
+SQLite schema 迁移、旧结果清理和旧格式回填工具仍是 SQLite 专用，切换前应完成所需的一次性工作，切换后不得
+用这些旧脚本操作生产数据。详细清单见 `docs/27-postgresql-migration.md`。生产数据导入与预生产全服务验收
+尚未完成，因此当前仍不得配置生产 `DATABASE_URL` 指向 PostgreSQL。
+
+为防止半迁移时静默写入另一份 SQLite 数据，Scheduler 使用 Core URL 工厂；当 URL 指向 SQLite 时，仍验证它与
+旧 schema 初始化路径一致。Scheduler 与 Worker 的直接任务调用回退路径仍会拒绝 PostgreSQL、独立内存库或
+不同 SQLite 路径，避免在绕过会话注入时静默写到另一份数据库。
+
 ## 互刷部落监控
 
 `farm_monitor` 不接管普通 `current_wars`，也不写 `current_war_cache`。它只针对互刷当前场次快照，
@@ -138,6 +172,9 @@ systemd 每 5 秒反复拉起进程。Scheduler 重启只收口 Scheduler 自己
 
 网络错误、非最终状态或归档异常均不得触发清理。回填使用
 `scripts/backfill_war_history.py`：默认 dry-run，只有所有启用部落通过校验后才可 `--apply`。
+应用时所有部落的战争历史及成员事实在一个短事务中写入；数据库目标由 `DATABASE_URL` 决定。未配置时使用
+项目 SQLite 并按迁移期规则初始化 schema；使用 PostgreSQL 时必须先应用 Alembic。执行前应备份实际目标库：
+SQLite 使用项目一致性备份流程，PostgreSQL 使用已验证的 PostgreSQL 备份/恢复流程。
 
 ## CWL 原始档案和投影
 
@@ -157,6 +194,8 @@ CWL 的第二轮至最后一轮准备日与上一轮战斗日重叠，因此调�
 
 `cwl` 任务和 `scripts/fetch_cwl_data.py` 不访问第三方 API，也不直写成绩；它们只对本地完整档案
 进行重建。历史补档使用 `scripts/backfill_cwl_live.py`，默认 dry-run，已有同月原始缓存时拒绝覆盖。
+该脚本使用共享数据库会话；显式 PostgreSQL `DATABASE_URL` 时必须事先应用 Alembic，并在验证完成后
+以一个事务写入完整原始档案与 `league_results` 投影。外部历史请求在数据库事务外进行。
 
 ## 运维
 
@@ -200,4 +239,5 @@ venv/bin/python scripts/observability_report.py --hours 168 --json
 
 报告包含任务运行次数、失败数、中断数、仍在运行数、外部请求量、429、成功率、平均/P95/最大耗时，
 当前战争、部落资料、成员资料和当月 CWL 的数据新鲜度，以及 M4 需求、目标、任务、过期租约的聚合
-计数。该命令以 SQLite `mode=ro` 打开数据库，不执行迁移或写入，也不输出同步资源 Tag。
+计数。默认跟随 `DATABASE_URL`；SQLite 通过 `mode=ro` 打开，PostgreSQL 通过 Core 连接读取。该命令
+不执行迁移或写入，也不输出同步资源 Tag。指定 `--db` 时仅适用于 SQLite，且不能与 `DATABASE_URL` 同时使用。

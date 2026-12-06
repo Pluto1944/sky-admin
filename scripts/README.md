@@ -75,6 +75,41 @@ python scripts/fetch_cwl_data.py --period 2026-07
 PostgreSQL URL 时，目标库必须已先应用 Alembic 迁移，然后该命令通过 SQLAlchemy Core 连接和单个
 短写事务完成重建。它只迁移这条手动维护命令，不代表 Scheduler/Worker 已切到 PostgreSQL。
 
+### `migrate_sqlite_to_postgres.py` — SQLite 主库数据导入
+
+切库时先停止 API、Scheduler、Sync Worker 和所有手工写库任务，确保冻结写入；然后从当前 SQLite 主库生成独立、权限为
+`0600` 的一致性快照。该步骤通过 SQLite Online Backup API 读取源库，不覆盖已有文件，并在成功后检查完整性和外键：
+
+```bash
+source scripts/load_env.sh
+venv/bin/python scripts/snapshot_sqlite_for_migration.py \
+  --output /secure/path/league-migration-source.db
+```
+
+默认源路径来自 `config/settings.yaml` 的 `DB_PATH`；如在其他位置，可显式传入 `--source-db-path`。
+快照文件应留在安全的本机/受控存储中，不能提交 Git 或放到公开目录。
+
+`migrate_sqlite_to_postgres.py` 只接收该独立快照，不允许把活动 `league.db` 作为源。先在空 PostgreSQL 数据库执行
+`alembic upgrade head`，再用目标连接环境变量做只读预检：
+
+```bash
+source scripts/load_env.sh
+venv/bin/python scripts/migrate_sqlite_to_postgres.py --source-sqlite /secure/path/league-backup.db
+```
+
+预检检查 SQLite 完整性和外键、Alembic head、50 张业务表及列集合、目标表为空，并打印逐表行数。确认维护窗口、
+SQLite 恢复备份和 PostgreSQL 恢复方式后，才可执行：
+
+```bash
+venv/bin/python scripts/migrate_sqlite_to_postgres.py \
+  --source-sqlite /secure/path/league-backup.db \
+  --apply --confirm-target <DATABASE_URL中的数据库名>
+```
+
+导入按外键顺序分批写入，保留主键，在一个 PostgreSQL 事务中完成；任意失败会整体回滚，并在提交前检查每表行数、
+外键约束和自增序列。命令不会自动建库、运行 Alembic、停服务或切换应用配置。导入后还必须单独核对关键业务聚合、
+约束/触发器并运行应用烟测；PostgreSQL 接受生产新写入后不能直接切回旧 SQLite。
+
 ---
 
 ## 其他运维脚本
@@ -82,13 +117,22 @@ PostgreSQL URL 时，目标库必须已先应用 Alembic 迁移，然后该命�
 | 脚本 | 说明 |
 |------|------|
 | `load_env.sh` | 公共环境变量加载器，被其他脚本 source |
+| `snapshot_sqlite_for_migration.py` | 用 SQLite Online Backup 创建独立迁移源快照；拒绝覆盖，文件权限为 `0600`，并检查完整性和外键 |
 | `sync_and_export.sh` | 长期维护：COC 同步 → 导出玩家档案 |
 | `fetch_cwl_data.sh` | `fetch_cwl_data.py` 的便捷包装 |
-| `backfill_cwl_live.py` | 从 ClashKing 历史战争日志重建指定月份的联赛看板缓存；默认 dry-run，`--apply` 才写库 |
-| `backfill_war_history.py` | 从 ClashKing 重建各自有部落最近 45 场普通战争完整详情；默认 dry-run，`--apply` 才写库 |
+| `backfill_cwl_live.py` | 从 ClashKing 历史战争日志或专用赛季档案重建指定月份的联赛看板缓存；默认 dry-run，`--apply` 才写库；数据库由 `DATABASE_URL` 选择 |
+| `backfill_war_history.py` | 从 ClashKing 重建各自有部落最近普通战争完整详情；默认 dry-run，`--apply` 才写库；数据库由 `DATABASE_URL` 选择 |
 | `import_farm_fill_accounts.py` | 一次性从指定腾讯文档 Sheet 导入互刷填坑号；默认 dry-run，不进入周期调度 |
-| `retire_normal_war_legacy.py` | 校验新版普通战事实后，备份并删除旧投影表；默认 dry-run，`--yes` 才执行 |
-| `backup_to_cos.py` | 通过 SQLite Online Backup API 创建一致快照，上传到已挂载的 COS；`.env` 永不进入备份 |
+| `create_farm_account.py` / `manage_farm_account.py` | 受控创建或维护互刷独立账号；默认 SQLite，显式 `DATABASE_URL` 时使用 Core；自定义 `--db-path` 不能与 URL 同时指定 |
+| `migrate_sqlite_to_postgres.py` | 将一致性 SQLite 主库备份导入空 PostgreSQL；默认只读预检，目标须已应用 Alembic |
+| `observability_report.py` | 只读输出任务、外部请求和数据新鲜度；默认跟随 `DATABASE_URL`，`--db` 仅用于未配置 URL 时的 SQLite 文件 |
+| `sync_farm_stats.py` | 兼容别名，单次执行委托 Scheduler 的 `farm_stats`；`--loop` 已退役，正式周期刷新只由 Scheduler 管理 |
+| `prepare_farm_system.py` | 仅用于 SQLite 旧库互刷表结构准备；PostgreSQL 表由 Alembic 管理，配置 `DATABASE_URL` 时拒绝运行 |
+| `migrate_alliance_m1.py` / `migrate_alliance_cwl.py` | 一次性 SQLite 旧库迁移工具；配置 `DATABASE_URL` 时拒绝运行 |
+| `backfill_league_teams.py` / `backfill_league_results.sh` | SQLite 历史回填工具；配置 `DATABASE_URL` 时拒绝运行，避免本地/生产库混读写 |
+| `retire_legacy_results.py` / `retire_normal_war_legacy.py` | SQLite 旧表退役工具；配置 `DATABASE_URL` 时拒绝运行 |
+| `audit_farm_system.py` | SQLite 只读一致性检查；若配置 `DATABASE_URL`，必须显式传入离线备份的 `--db-path` |
+| `backup_to_cos.py` | 按 `DATABASE_URL` 备份活动主库：SQLite 使用 Online Backup，PostgreSQL 使用经 `pg_restore --list` 校验的 custom-format `pg_dump`；另保留阵型库快照并上传到已挂载 COS；`.env` 永不进入备份 |
 | `archive_local_backups_to_cos.py` | 将 `data/backups` 的历史 SQLite 备份校验后归档 COS；默认 dry-run，显式清理时保留最新两份本地副本 |
 
 ---
@@ -103,14 +147,16 @@ venv/bin/python scripts/backfill_cwl_live.py --period 2026-09
 ```
 
 确认全部月度队伍、轮次、对阵和已有历史汇总均通过，并完成 `data/league.db`
-一致性备份后，再显式写入：
+或实际 `DATABASE_URL` 目标库的备份后，再显式写入：
 
 ```bash
 venv/bin/python scripts/backfill_cwl_live.py --period 2026-09 --apply
 ```
 
 脚本不会覆盖目标月份已有的 `cwl_live_group_cache` 或 `cwl_live_war_cache`。
-它是一次性运维修复工具，不替代 `scheduler.py` 的月初实时同步。
+它是一次性运维修复工具，不替代 `scheduler.py` 的月初实时同步。未设置 `DATABASE_URL` 时沿用项目
+SQLite schema bootstrap；显式设置 PostgreSQL URL 时目标库必须已先应用 Alembic。外部历史请求在数据库事务外；
+回填档案和 `league_results` 投影在同一个短事务中提交。生产执行前应备份实际连接的数据库。
 
 战争日志偶尔会缺少单场，但 ClashKing 的专用 CWL 赛季档案仍可能完整保存整个分组。历史月份
 可传入 `--prefer-archive`，优先读取专用赛季档案，并用现有 `league_results` 的星数与刀数逐玩家
@@ -145,25 +191,34 @@ source scripts/load_env.sh
 venv/bin/python scripts/backfill_war_history.py
 ```
 
-确认输出完整并备份 `data/league.db` 后，才执行：
+确认输出完整并备份实际目标数据库后，才执行：
 
 ```bash
 venv/bin/python scripts/backfill_war_history.py --apply
 ```
 
 `--apply` 只有在全部已启用部落均拉取成功后才开启事务写入；写入历史战争时不会删除
-实时同步保存的准备日或战斗日快照。生产执行前仍须先备份 `data/league.db`。
+实时同步保存的准备日或战斗日快照。未设置 `DATABASE_URL` 时沿用项目 SQLite schema bootstrap；显式设置
+PostgreSQL URL 时目标库必须已先应用 Alembic，所有历史行和成员事实在一个短事务内提交。生产执行前仍须先备份
+该脚本实际连接的数据库（SQLite 按项目一致性备份流程，PostgreSQL 按生产 PostgreSQL 恢复流程）。
 
-脚本按部落幂等覆盖同一场战争并裁剪到最近 15 场；CWL 和不完整历史记录不会写入。
+脚本按部落幂等覆盖同一场战争并裁剪到最近 45 场（可通过 `--keep` 调整）；CWL 和不完整历史记录不会写入。
 
 ---
 
 ## `backup_to_cos.py` — 每日恢复备份
 
-`sky-admin-cos-backup.timer` 每天本机时间 03:15 调用本脚本。它会创建主库和阵型库的
-SQLite 一致性快照、Git bundle、非敏感恢复资料压缩包，并逐个校验 SHA-256 后写入
+`sky-admin-cos-backup.timer` 每天本机时间 03:15 调用本脚本。它会按 `DATABASE_URL` 创建主库
+备份（SQLite 一致性快照或 PostgreSQL custom-format dump）、可选的阵型库快照、Git bundle、
+非敏感恢复资料压缩包，并逐个校验 SHA-256 后写入
 `/sky_coc/rebuild/sky-admin/<UTC 时间戳>/`。最后写入的 `manifest.json` 是成功完成标记；
 没有该文件的目录不得用于恢复。
+
+SQLite 模式保留主 SQLite 库和独立阵型库的快照。PostgreSQL 模式不读取或上传旧 `league.db`，而是
+用 `pg_dump --format=custom` 备份 `DATABASE_URL` 所指数据库，并要求 `pg_dump` / `pg_restore` 可用；
+归档须通过 `pg_restore --list`，否则不写入 COS。连接信息由 libpq 环境变量传给客户端，密码不会出现在
+命令行参数或 manifest 中。切换前要安装与服务器兼容的 PostgreSQL client tools，并在隔离空库完成
+实际恢复演练；仅 `pg_restore --list` 通过不等于备份已可恢复。
 
 首次安装或排障时可只做本地验证：
 
