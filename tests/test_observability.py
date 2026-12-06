@@ -291,6 +291,53 @@ def test_prune_removes_old_runs_and_request_events():
     db.close()
 
 
+def test_prune_deletes_expired_runs_in_bounded_transactions():
+    db = Database(":memory:")
+    db.init_schema()
+    for index in range(5):
+        db.conn.execute(
+            """INSERT INTO sync_job_runs (job_id, started_at, finished_at, status)
+               VALUES (?, ?, ?, 'success')""",
+            (f"expired_{index}", "2026-08-01T00:00:00+00:00", "2026-08-01T00:00:01+00:00"),
+        )
+    db.conn.execute(
+        """INSERT INTO sync_job_runs (job_id, started_at, finished_at, status)
+           VALUES ('fresh_job', '2026-10-06T00:00:00+00:00', '2026-10-06T00:00:01+00:00', 'success')"""
+    )
+    db.conn.commit()
+
+    transaction_calls = []
+
+    def tracked_transaction(*, write=True):
+        transaction_calls.append(write)
+        return db.transaction(write=write)
+
+    deleted = prune_observability_history(
+        db.conn,
+        retention_days=30,
+        now=datetime(2026, 10, 7, tzinfo=timezone.utc),
+        transaction=tracked_transaction,
+        batch_size=2,
+    )
+
+    assert deleted == 5
+    assert transaction_calls == [True, True, True]
+    assert db.conn.execute("SELECT job_id FROM sync_job_runs").fetchall()[0][0] == "fresh_job"
+    db.close()
+
+
+def test_observability_retention_indexes_exist_after_sqlite_bootstrap():
+    db = Database(":memory:")
+    db.init_schema()
+
+    run_indexes = {row[1] for row in db.conn.execute("PRAGMA index_list(sync_job_runs)")}
+    event_indexes = {row[1] for row in db.conn.execute("PRAGMA index_list(external_request_events)")}
+
+    assert "idx_sync_job_runs_started_at" in run_indexes
+    assert "idx_external_requests_run_id" in event_indexes
+    db.close()
+
+
 def test_report_summarizes_requests_jobs_and_freshness():
     db = Database(":memory:")
     db.init_schema()

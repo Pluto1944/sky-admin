@@ -213,16 +213,25 @@ def test_core_database_session_commits_autobegun_reads_and_uses_nested_savepoint
         database.dispose()
 
 
-def test_canonical_metadata_matches_initial_postgres_baseline_inventory():
+def test_canonical_metadata_matches_initial_baseline_and_followup_indexes():
     baseline = importlib.import_module(
         "shared.db.migrations.versions.0001_initial_schema"
     )
 
     assert set(metadata.tables) == set(baseline.TABLE_NAMES)
     assert len(metadata.tables) == 50
+    index_names = {
+        index.name
+        for table in metadata.tables.values()
+        for index in table.indexes
+    }
     assert sum(len(table.indexes) for table in metadata.tables.values()) == len(
         baseline.INDEX_DDL
-    )
+    ) + 2
+    assert {
+        "idx_sync_job_runs_started_at",
+        "idx_external_requests_run_id",
+    } <= index_names
 
 
 @pytest.mark.skipif(

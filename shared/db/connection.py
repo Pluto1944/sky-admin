@@ -984,6 +984,9 @@ CREATE TABLE IF NOT EXISTS sync_job_runs (
 CREATE INDEX IF NOT EXISTS idx_sync_job_runs_job_started
 ON sync_job_runs(job_id, started_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_sync_job_runs_started_at
+ON sync_job_runs(started_at);
+
 CREATE TABLE IF NOT EXISTS external_request_events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id       INTEGER NOT NULL,
@@ -998,6 +1001,9 @@ CREATE TABLE IF NOT EXISTS external_request_events (
     started_at   TEXT NOT NULL,
     FOREIGN KEY(run_id) REFERENCES sync_job_runs(id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_external_requests_run_id
+ON external_request_events(run_id);
 
 CREATE INDEX IF NOT EXISTS idx_external_requests_provider_started
 ON external_request_events(provider, started_at DESC);

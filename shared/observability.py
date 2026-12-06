@@ -321,20 +321,47 @@ def prune_observability_history(
     retention_days: int = DEFAULT_RETENTION_DAYS,
     now: datetime | None = None,
     transaction,
+    batch_size: int = 250,
 ) -> int:
-    """Delete old run rows; request events are removed by ON DELETE CASCADE."""
+    """Delete old runs in short transactions; request events cascade by indexed run_id."""
     if retention_days <= 0:
         raise ValueError("retention_days must be positive")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     cutoff = (current.astimezone(timezone.utc) - timedelta(days=retention_days)).isoformat(
         timespec="seconds"
     )
-    with transaction(write=True):
-        cursor = execute_sql(
-            conn,
-            "DELETE FROM sync_job_runs WHERE started_at < :cutoff",
-            {"cutoff": cutoff},
-        )
-    return max(0, int(cursor.rowcount))
+    deleted = 0
+    while True:
+        with transaction(write=True):
+            expired = execute_sql(
+                conn,
+                """SELECT id FROM sync_job_runs
+                   WHERE started_at < :cutoff
+                   ORDER BY started_at
+                   LIMIT :batch_size""",
+                {"batch_size": batch_size, "cutoff": cutoff},
+            ).fetchall()
+            run_ids = [row[0] for row in expired]
+            if not run_ids:
+                break
+
+            params = {
+                f"run_id_{index}": run_id
+                for index, run_id in enumerate(run_ids)
+            }
+            placeholders = ", ".join(
+                f":run_id_{index}" for index in range(len(run_ids))
+            )
+            removed = execute_sql(
+                conn,
+                f"DELETE FROM sync_job_runs WHERE id IN ({placeholders}) RETURNING id",
+                params,
+            ).fetchall()
+            deleted += len(removed)
+        if len(run_ids) < batch_size:
+            break
+    return deleted
