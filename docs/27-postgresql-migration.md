@@ -10,8 +10,10 @@
 > PostgreSQL 集成测试全量结果为 `654 passed`，有 2 条既有 Starlette/httpx 弃用警告。切换相关两份备份已上传 COS 并通过
 > SHA-256 校验；第二份通过 `pg_restore --list` 检查。Scheduler 首轮 31 项成功、6 项按规则跳过、0 项失败。
 >
-> Sync Worker 当前仍按既定安全配置待机：`SYNC_QUEUE_WORKER_ENABLED=false` 且 live resource types 为空，因此本次验收不代表
-> 已启用真实 COC live 同步周期。备份失败告警接收邮箱尚未提供，不阻塞本次切换；配置完成前需人工核验后续备份。
+> M4 真实同步已接入生产：API、Scheduler、Sync Worker 的 systemd drop-in 均启用 Planner/Worker，live 类型为
+> `clan_profile,clan_members,current_war,cwl_live`。截至 2026-12-06 19:26 CST，最新 Planner 成功生成 22 个 live、0 个 shadow
+> 任务；切换后约 11 分钟内普通战和联赛任务均已成功执行，未发现切换后的 `OperationalError`，三项服务重启计数均为 0。
+> 这只是切换后的短时观察，不代替持续运行监控。备份失败告警接收邮箱尚未提供，不阻塞切换；配置完成前需人工核验后续备份。
 > 下方按时间记录的阶段状态是历史快照，若与本段冲突，以本段与当前运行状态为准。
 
 ## 目标与边界
@@ -126,7 +128,7 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   公众号阵型任务继续使用其隔离运行库。
   Worker 现使用 Core URL 工厂和独立任务会话；主线程领取/心跳/结算不与后台执行线程共享连接。SQLite busy
   退避仅用于 SQLite，PostgreSQL 领取由 `FOR UPDATE SKIP LOCKED` 实现。Worker 的 PostgreSQL 领取、独立执行和结算闭环有集成测试；
-  当前生产实例按安全配置待机，未启用真实 COC live handler。
+  当前集成测试使用 fake handler，不会发起真实 COC 请求；生产 live handler 的开关和切换后验收见文首及 §D，阶段状态以对应时间记录为准。
 - Scheduler / Worker SQLite 路径仍复用 `validate_legacy_sqlite_target`，确认 schema bootstrap 与 Core 引擎使用同一文件；
   未迁移的任务直接调用回退路径及 handlers 的旧式直接调用，在显式 PostgreSQL、独立内存库或不同 SQLite 文件时 fail-fast，
   防止静默读写分叉。
@@ -343,7 +345,8 @@ SQL 必须显式表达可移植语义：
 - 已完成 CLI 按命令作用域创建并关闭数据库会话；Scheduler 的 `sync_jobs` 控制面、运行观测、服务心跳及
   全部主库任务均使用调度器注入的 Core 会话。Sync Worker 的主线程/执行线程会话隔离、SQLite 锁退避和 handler
   注入也已完成；测试覆盖 SQLite/Core 会话事务边界、`cwl_assembly` 外部请求期间无数据库事务，以及 PostgreSQL
-  Worker 的任务领取/执行/结算闭环。生产数据导入和 PostgreSQL 切换已完成；真实外部同步是否启用仍由独立 Worker 配置决定。
+  Worker 的任务领取/执行/结算闭环。生产数据导入和 PostgreSQL 切换已完成；真实外部同步当前由三项服务的 systemd
+  drop-in 启用，生产值与观测记录见文首及 §D。
 
 ### C. Schema 版本化和 SQL 可移植化
 
@@ -370,7 +373,11 @@ SQL 必须显式表达可移植语义：
 - API、Scheduler、Sync Worker 已重启并登记同一运行版本 `v1.13.1`；版本端点为
   `healthy=true`、`consistent=true`。`/api/ping`、成员分页、部落概览只读烟测均为 HTTP 200。
 - PostgreSQL 集成测试全量 `654 passed`，有 2 条既有 Starlette/httpx 弃用警告。Scheduler 切换后首轮 31 项成功、6 项按规则跳过、
-  0 项失败。Sync Worker 的 live resource types 为空且 `SYNC_QUEUE_WORKER_ENABLED=false`，故它在健康待机；真实 COC live 同步仍未启用。
+  0 项失败。
+- 切换后已启用生产 `sync_queue_plan` 与 Sync Worker，四类资源均配置为 live，`sync_shadow_plan` 未启用。19:25:55 CST 的最近一次
+  Planner 运行成功：有效目标 50 个，本轮任务 22 个（live 22、shadow 0）；截至 19:26 CST，普通战 54 项、联赛 55 项已成功，另有
+  1 项联赛任务运行中，切换后的 OperationalError 为 0。三项服务均 active、`NRestarts=0`。实际 COC 请求沿用既有业务刷新策略和限频；
+  本次短时观察不代表长期稳定性已验证，后续按常规运维继续观察。
 - **回滚边界**：PostgreSQL 已接受生产写入。旧 SQLite 库和迁移快照只用于审计/灾难恢复参考，不能直接把 `DATABASE_URL` 改回 SQLite，
   否则会丢失 PostgreSQL 切换后的写入。故障处理优先在 PostgreSQL 上前向修复，或从已验证的 PostgreSQL 备份恢复；回切 SQLite 前必须另行完成并验证增量反向同步与全量对账。
 
@@ -478,8 +485,9 @@ go/no-go。当前没有 PG→SQLite 反向同步，因此 PostgreSQL 接受生�
 - 本次不改变前端；数据库后端切换完成后，小程序 API 契约保持不变。
 - 不把生产数据库地址、口令或证书写入仓库；凭证只由部署环境注入。
 - PostgreSQL 已是生产权威主库。禁止把旧 SQLite 快照当作无损回滚方案，或未经独立迁移计划把生产 `DATABASE_URL` 改回 SQLite。
-- 后续待办：用户提供备份失败告警邮箱后配置并演练通知；持续核验 COS PostgreSQL 备份；如需启用 Worker 的真实 COC live 同步，
-  应单独评估请求范围、频率和 API 额度后再打开配置。本次迁移不要求为验收而启用外部同步。
+- 后续待办：用户提供备份失败告警邮箱后配置并演练通知；持续核验 COS PostgreSQL 备份、Worker 失败/重试与外部 API 请求量。
+  生产 live Worker 已启用；如果后续需回滚某类资源，按 `docs/15-scheduler.md` 与 `deploy/README.md` 同步修改三个服务的
+  systemd drop-in，禁止只回切数据库 URL 或仅修改 `.env` 后误以为生产开关已生效。
 
 ## 验收条件
 
@@ -487,5 +495,6 @@ go/no-go。当前没有 PG→SQLite 反向同步，因此 PostgreSQL 接受生�
 - Alembic 从空 PostgreSQL 创建 schema，生产数据库位于 `0003_observability_indexes (head)` 且 `alembic check` 无漂移。
 - API、Scheduler、Worker 的生产连接均经统一 Core 工厂；明确标注的 SQLite-only 工具和兼容入口继续 fail-fast/仅限 SQLite。
 - 停写快照完整性与外键校验、逐表数据指纹/行数对账通过；生产健康、版本一致性、关键只读业务接口通过。
-- Scheduler 切换后首轮执行 31 项成功、6 项按规则跳过、0 项失败；Worker 保持关闭 live 同步的健康待机。运行中周期任务仍需按常规运维持续观察，
-  但未启用真实 COC 同步不是本次迁移失败，也不阻止切换完成。
+- Scheduler 切换后首轮执行 31 项成功、6 项按规则跳过、0 项失败；生产 Planner/Worker 已对接 PostgreSQL，并在切换后完成
+  `current_war`、`cwl_live` live 任务执行，最新 Planner 为 22 个 live / 0 个 shadow。Worker、Scheduler 与 API 均 active 且重启计数为 0；
+  切换后仅有约 11 分钟观察，仍需按常规运维持续观察队列延迟、失败/重试、数据库连接和 COC 请求量。

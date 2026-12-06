@@ -191,11 +191,12 @@ sudo tail -f /var/log/sky-sync-worker.log
 sudo tail -f /var/log/sky-sync-worker-error.log
 ```
 
-生产必须同时启用 `sync_queue_plan` 与 Worker，并按
-`clan_profile,clan_members,current_war,cwl_live` 顺序逐类增加
-`SYNC_QUEUE_LIVE_TYPES`。同一个 `.env` 由 API、Scheduler 和 Worker 加载，修改后需重启三个服务。
-回滚某类时，从该变量删除它并再重启；旧 Scheduler 任务会恢复。不要同时启用
-`sync_shadow_plan`。
+生产当前已通过 API、Scheduler、Worker 三个 systemd 服务的 `m4.conf` drop-in 启用
+`sync_queue_plan`、Worker 与四类 live 资源：
+`clan_profile,clan_members,current_war,cwl_live`。systemd `Environment` 优先于 `.env` 加载值；生产变更必须将三个服务
+drop-in 的开关保持一致，修改后执行 `systemctl daemon-reload` 并重启三个服务。回滚某类时，从三个服务的 live 类型列表中
+同时删除该类型并重启，Planner 才会取消该类待执行 live 任务、恢复旧调度路径。不要同时启用 `sync_shadow_plan`。
+其它新部署环境若未在 systemd 中显式设置这些键，才由 `.env` 提供开关值。
 
 调度器统一管理 **7 类周期任务**，状态落 `sync_jobs` 表（设计详见 `docs/15-scheduler.md`）：
 

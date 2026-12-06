@@ -25,39 +25,31 @@
 | `sync_queue_plan` | 默认关闭；启用后默认每 1 分钟 | 同步需求、目标与 live/shadow 任务 | 按资源类型分阶段接管；Planner 本身不访问外部 API |
 | `war_layout` | 北京时间固定时刻 | 独立运行库、公众号草稿 | 默认仅草稿；群发硬开关不可绕过 |
 
-## PostgreSQL 迁移进度
+## PostgreSQL 生产状态与 Core 接入
 
-调度器控制面（`sync_jobs`、运行观测、服务心跳及 `--once/--list/--enable/--set-interval`）现通过
-`CoreDatabaseSession` 和显式短事务访问数据库。SQLite 模式仍先由旧 `Database` 幂等初始化 schema，业务访问再由
-Core 连接同一文件；PostgreSQL 模式通过 `DATABASE_URL` 连接，必须在部署前显式运行 Alembic。为逐项迁移后台任务，
-`current_wars`、`cwl_live`、`cwl_assembly`、`farm_stats`、`farm_monitor`、`coc_sync`、`player_details`、
-`capital_raid_status`、`capital_member_stats`、`clan_games_stats`、`member_combat_stats`、
-`sync_shadow_plan` 和 `sync_queue_plan` 已改为接收调度器注入的数据库会话；
-其中 SQL/服务可运行于 SQLite `Database` 或 SQLAlchemy Core `CoreDatabaseSession`，任务不再自行
-另开一条业务库连接。`current_wars` 先在短只读事务中读取当前缓存，完成全部 COC 请求后再开启写事务；
-结束战争归档、逐成员事实投影和 45 场历史保留清理都在同一个写事务内完成。`cwl_live` 在短只读事务中读取队伍和缓存，
-每次官方组/单场响应后单独提交缓存，全部网络请求结束后再统一更新完整性状态、联赛投影和赛季状态。`player_details` 先在短只读事务内选取成员和套餐权益，七天宽限期以 Python
-UTC 时间逻辑判断；`coc_sync` 也在短只读事务中读取临时对账所需的联盟 Tag。都城突袭状态/成员统计任务
-把缓存读取、结果汇总和数据库写入拆开；`clan_games_stats` 预先读取成员与最近基准，逐玩家 COC 请求
-和快照写入分离。`cwl_assembly` 的腾讯文档/COC 读取也在事务外执行，按快照或单部落分别提交短事务。
-玩家/部落资料通过 `PlayerService` 与共享事务入口写入，外部 COC 请求不包在数据库事务内。任务直接调用时
-仍有迁移期 SQLite 回退路径；正常 Scheduler 运行会向所有数据库任务注入同一会话。`war_layout` 使用独立运行库，
-不使用主库会话。
+2026-12-06 已完成生产主库切换：API、Scheduler 与 Sync Worker 通过共享 Core 工厂访问本机 PostgreSQL 16.16，schema
+由 Alembic 管理。生产运行版本、数据对账、备份及全量测试验收见 `docs/27-postgresql-migration.md`。Scheduler 的控制面
+（`sync_jobs`、运行观测、服务心跳及 `--once/--list/--enable/--set-interval`）通过 `CoreDatabaseSession` 和显式短事务访问。
 
-Scheduler 与 Sync Worker 现均通过 Core 引擎和任务级会话连接数据库；Worker 的主线程会话与各执行线程会话
-相互隔离，PostgreSQL 领取任务使用队列仓储的行锁跳过语义。SQLite 模式仍复用已初始化的原文件；PostgreSQL
-模式要求部署 Alembic schema。一次性 PostgreSQL 16 集成测试已验证 Scheduler 的历史保留逻辑及 Worker 的
-领取、隔离执行会话和完成收口；Worker handler 使用 fake，不会调用外部 COC API。生产数据导入和预生产全服务验收
-尚未完成。历史普通战争与 CWL 回填脚本现也通过 Scheduler 的共享数据库会话工作：默认沿用 SQLite，显式配置
-`DATABASE_URL` 并提前应用 Alembic 后可写入 PostgreSQL；两者均已通过隔离 PostgreSQL 集成测试。其余维护/回填
-脚本已按用途分类：互刷填坑号导入、互刷账号运维、互刷统计兼容入口和只读观测报告支持显式 PostgreSQL；
-SQLite schema 迁移、旧结果清理和旧格式回填工具仍是 SQLite 专用，切换前应完成所需的一次性工作，切换后不得
-用这些旧脚本操作生产数据。详细清单见 `docs/27-postgresql-migration.md`。生产数据导入与预生产全服务验收
-尚未完成，因此当前仍不得配置生产 `DATABASE_URL` 指向 PostgreSQL。
+为逐项迁移后台任务，`current_wars`、`cwl_live`、`cwl_assembly`、`farm_stats`、`farm_monitor`、`coc_sync`、
+`player_details`、`capital_raid_status`、`capital_member_stats`、`clan_games_stats`、`member_combat_stats`、
+`sync_shadow_plan` 和 `sync_queue_plan` 均接收 Scheduler 注入的数据库会话；SQL/服务可运行于 SQLite `Database` 或
+SQLAlchemy Core `CoreDatabaseSession`，任务不再自行另开业务库连接。`current_wars` 先在短只读事务中读取当前缓存，完成
+COC 请求后再开启写事务；结束战争归档、逐成员事实投影和 45 场历史保留清理在同一写事务内完成。`cwl_live` 在短只读事务中
+读取队伍和缓存，每次官方组/单场响应后单独提交缓存，全部网络请求结束后再统一更新完整性状态、联赛投影和赛季状态。
+`player_details` 先选取成员和套餐权益，七天宽限期以 Python UTC 时间逻辑判断；`coc_sync` 也在短只读事务中读取临时对账所需的
+联盟 Tag。都城突袭状态/成员统计把缓存读取、结果汇总和数据库写入拆开；`clan_games_stats` 预先读取成员与最近基准，逐玩家
+COC 请求和快照写入分离。`cwl_assembly` 的腾讯文档/COC 读取也在事务外执行，按快照或单部落分别提交短事务。玩家/部落资料
+通过 `PlayerService` 与共享事务入口写入，外部 COC 请求不包在数据库事务内。`war_layout` 使用独立运行库，不使用主库会话。
 
-为防止半迁移时静默写入另一份 SQLite 数据，Scheduler 使用 Core URL 工厂；当 URL 指向 SQLite 时，仍验证它与
-旧 schema 初始化路径一致。Scheduler 与 Worker 的直接任务调用回退路径仍会拒绝 PostgreSQL、独立内存库或
-不同 SQLite 路径，避免在绕过会话注入时静默写到另一份数据库。
+Scheduler 与 Sync Worker 现均通过 Core 引擎和任务级会话连接数据库；Worker 主线程与各执行线程会话相互隔离，PostgreSQL
+领取任务使用队列仓储的行锁跳过语义。集成测试使用 fake handler，不会调用外部 COC API；生产 live handler 已另行启用，
+当前开关与切换后观察结果见下文 M4 live 章节及 `docs/27-postgresql-migration.md`。历史普通战争与 CWL 回填、填坑号导入、
+互刷账号运维和观测报告等按用途支持显式 PostgreSQL；SQLite schema 迁移、旧结果清理和旧格式回填工具仍是 SQLite 专用，
+切换后不得用它们操作生产数据。
+
+SQLite 保留给隔离测试、迁移前来源和明确标注的兼容/维护工具。Scheduler 与 Worker 的直接任务调用回退路径仍会拒绝
+PostgreSQL、独立内存库或不同 SQLite 路径；正常常驻运行由服务注入统一 Core 会话，避免静默写入另一份 SQLite。
 
 ## 互刷部落监控
 
@@ -100,6 +92,11 @@ SYNC_QUEUE_PLANNER_ENABLED=true
 SYNC_QUEUE_WORKER_ENABLED=true
 SYNC_QUEUE_LIVE_TYPES=clan_profile,clan_members,current_war,cwl_live
 ```
+
+生产当前已通过 API、Scheduler、Sync Worker 三个 systemd 服务的 `m4.conf` drop-in 启用 Planner、Worker 和上述四类
+live 资源；`sync_shadow_plan` 不启用。systemd `Environment` 优先于 `.env` 加载值。变更生产开关时，需同步修改三个服务的
+drop-in、执行 `systemctl daemon-reload` 并重启三个服务，再检查 `/api/system/version` 和队列运行记录。2026-12-06 切换后
+首次 Planner/Worker 观察通过；详细数据见 `docs/27-postgresql-migration.md`，短时通过不替代长期监控。
 
 `SYNC_QUEUE_LIVE_TYPES` 既是切换顺序，也是回滚开关：只有列入的类型会生成 live 任务，对应
 旧任务才会跳过。删除某个类型并同时重启 Scheduler/Worker 后，Planner 会取消该类型待执行
