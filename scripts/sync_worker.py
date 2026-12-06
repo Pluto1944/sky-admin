@@ -66,11 +66,18 @@ def _initialize_worker_database(
     identity,
     *,
     sleep=time.sleep,
-    max_attempts: int = 6,
+    max_attempts: int | None = None,
 ) -> None:
-    """Retry transient startup contention instead of entering a systemd crash loop."""
+    """Retry transient startup contention instead of entering a systemd crash loop.
+
+    SQLite's busy timeout is finite, while another application writer may remain active
+    across several attempts.  The production worker therefore retries lock contention
+    without a fixed attempt limit; tests may pass ``max_attempts`` to exercise failure
+    handling deterministically.
+    """
     queue = SyncQueueRepository(runtime_db.conn, runtime_db.transaction)
-    for attempt in range(max_attempts):
+    attempt = 0
+    while True:
         try:
             interrupt_running_job_runs(
                 runtime_db.conn,
@@ -91,15 +98,21 @@ def _initialize_worker_database(
                 runtime_db.conn.rollback()
             except Exception:  # noqa: BLE001 - 保留原始锁错误
                 pass
-            if attempt + 1 >= max_attempts:
+            if max_attempts is not None and attempt + 1 >= max_attempts:
                 raise
-            delay = min(2 ** attempt, 8)
+            delay = min(2 ** min(attempt, 6), 60)
+            retry_detail = (
+                f"retry {attempt + 1}; unbounded"
+                if max_attempts is None
+                else f"{attempt + 1}/{max_attempts - 1} retries"
+            )
             print(
                 "sync worker: database busy during startup; "
-                f"retrying in {delay}s ({attempt + 1}/{max_attempts - 1})",
+                f"retrying in {delay}s ({retry_detail})",
                 file=sys.stderr,
                 flush=True,
             )
+            attempt += 1
             sleep(delay)
 
 

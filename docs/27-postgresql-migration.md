@@ -4,27 +4,30 @@
 > 运行路径已接入 Core；主要 CLI、历史回填、填坑号导入和互刷账号运维入口可显式使用 PostgreSQL，默认仍为
 > SQLite。SQLite→PostgreSQL 全库迁移工具已实现，并在隔离 PostgreSQL 16 上验证 50 张表、行数、逐表内容
 > SHA-256 指纹和自增序列。已按“暂放同一台机器”安装 PostgreSQL 16.16，服务仅监听 `127.0.0.1:5432`；生产
-> SQLite 一致性快照已导入隔离迁移库，并完成 Alembic head / schema 检查。2026-12-06 完整测试 `591 passed`，有 2 条
+> SQLite 一致性快照已导入隔离迁移库，并完成 Alembic head / schema 检查。2026-12-06 完整测试 `592 passed`，有 2 条
 > Starlette/httpx 依赖弃用警告；隔离 API 烟测和本机 `pg_dump` → 空库 `pg_restore` 演练均通过。
 > 2026-12-06 已将隔离迁移库的 PostgreSQL custom-format 备份上传真实 COS 挂载，校验远端清单后从挂载读取并恢复到
 > 独立空库；50 张业务表、1,958,540 行、4 个触发器、29 个序列值、Alembic head 与 schema 检查均一致。
 > 这仍是预生产演练：线上服务仍使用 SQLite，尚未切换 `DATABASE_URL`。2026-12-06 的真实 COS 恢复演练已通过，
-> 临时恢复库已在核验后清理；隔离 PostgreSQL 全量测试 `591 passed`。为避免 SQLite 可观测性过期记录清理长期持有写锁，
+> 临时恢复库已在核验后清理；隔离 PostgreSQL 全量测试 `592 passed`。为避免 SQLite 可观测性过期记录清理长期持有写锁，
 > 已增加短事务分批清理及索引；应用到迁移副本 PostgreSQL 后，Alembic 为 `0003_observability_indexes (head)`，
 > `alembic check` 无漂移，4 个实际数据 API 烟测均为 200。另从当前 SQLite 活库创建一致性快照，在一次性 PostgreSQL
 > 库完整迁入并逐表核对 50 张表、1,946,526 行及内容指纹，Alembic schema 检查通过；临时库与快照已清理。
 > 空白 PostgreSQL 临时库上的 Scheduler `sync_queue_plan` 单次运行成功，Worker 对空 `current_war` 队列完成启动和领取检查
 >（0 任务、未调用外部 API）；相关观测与 Worker PostgreSQL 集成用例 `23 passed`。生产仍使用 SQLite：Scheduler
-> 最近启动于 15:58:49，当前 restart count 为 0；Worker 在此前 SQLite 锁期间累计重启 9 次，最近启动于 15:54:38，
-> 之后持续 active 且心跳更新至 16:14。仍需更长运行观察及完成有业务数据的 PG 预生产验收。
+> restart count 为 0。2026-12-06 15:46–15:54，Worker 因 SQLite 写锁导致启动恢复事务连续失败并触发 9 次自动重启；
+> 失败点是启动时清理上次遗留的 running job/task（`interrupt_running_job_runs` / `interrupt_running_tasks`），不是外部同步任务。
+> Worker 自 15:54:38 起 active，至 17:08 未再出现锁错误。代码已改为 SQLite 启动锁无固定次数上限、指数退避最高 60 秒，
+> 但尚未部署到生产 Worker；新逻辑全量测试 `592 passed`。候选空库 `sky_admin` 的 50 张业务表逐表精确计数均为 0，
+> Alembic revision 为 `0003_observability_indexes`，`alembic check` 无漂移。
 > 已创建正式候选空库 `sky_admin`，本地服务用户 `ubuntu` 以 Unix socket/peer 方式连接；该角色不是超级用户，且无建库/建角色权限。
 > Alembic 已在该库建立 50 张业务表并通过 `alembic check`，四个只读 API 烟测均为 200；SQLite→PG 迁移对该空库的
 > 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
 > systemd 服务仍使用 SQLite。PostgreSQL `max_connections=100`；API 两 worker、Scheduler、Worker 各按默认池上限 15 估算共 60，
 > 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
-> 此外，备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
+> 此外，Worker 新重试逻辑尚需提交、部署并继续观察；备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
 > 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
-> 最后核对：2026-12-06。
+> 最后核对：2026-12-06 17:08 CST。
 
 ## 目标与边界
 
@@ -404,6 +407,13 @@ SQL 必须显式表达可移植语义：
   API、Scheduler、Worker 与备份 timer 均 active；API / Scheduler restart count 为 0，Worker 累计仍为 9，最近启动于 15:54:38，
   到本次检查持续运行约 34 分钟，尚不足以证明已长期稳定。当天 03:15 的 COS 备份在 03:16 成功退出，timer 已安排次日运行；但仓库/主机尚无备份失败通知接收渠道，且未发现本机 mail/sendmail 命令，告警仍未演练。
   磁盘余量已高于 COSFS 1 GB 保留底线，但最终停写迁移前仍须按快照、目标库与 WAL 峰值重新核算。
+- 2026-12-06 17:08 CST 复核发现 Worker 在 15:46–15:54 的 9 次自动重启均由 SQLite 锁引起：启动恢复依次写入
+  `sync_job_runs` 与 `sync_tasks` 时，`BEGIN IMMEDIATE` 超过 5 秒 busy timeout；旧逻辑最多尝试 6 次，之后退出并在 5 秒后由 systemd 重启，
+  因而锁持续期间形成重启循环。当前 Worker 自 15:54:38 active，至 17:08 的错误日志没有新锁错误。为避免同类持续竞争再次触发重启风暴，
+  `scripts/sync_worker.py` 改为锁错误持续重试，间隔从 1 秒指数增加并封顶 60 秒；其它错误仍直接失败。新增持续锁测试，Worker PostgreSQL 集成用例通过，
+  隔离 `skytest_pg_migration_verify` 上全量测试 `592 passed`、仅有 2 条既有 Starlette/httpx 弃用警告。新代码尚未部署，未重启服务。
+  候选 `sky_admin` 经当前本地 `ubuntu` peer 连接逐表精确计数，50 张业务表均为空，Alembic revision 为
+  `0003_observability_indexes` 且 `alembic check` 无漂移；当日 COS 备份仍为 03:15 启动、03:16 成功退出。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在

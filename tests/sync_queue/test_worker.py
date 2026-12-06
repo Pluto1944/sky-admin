@@ -54,6 +54,40 @@ def test_worker_startup_retries_transient_database_lock(monkeypatch):
     assert delays == [1, 2]
 
 
+def test_worker_startup_keeps_retrying_sqlite_lock_with_capped_backoff(monkeypatch):
+    attempts = {"interrupt_runs": 0, "interrupt_tasks": 0, "record_runtime": 0}
+    delays = []
+
+    def interrupt_runs(*_args, **_kwargs):
+        attempts["interrupt_runs"] += 1
+        if attempts["interrupt_runs"] < 9:
+            raise sqlite3.OperationalError("database is locked")
+
+    class FakeQueue:
+        def __init__(self, _conn, _transaction):
+            pass
+
+        def interrupt_running_tasks(self, **_kwargs):
+            attempts["interrupt_tasks"] += 1
+
+    def record_runtime(*_args, **_kwargs):
+        attempts["record_runtime"] += 1
+
+    monkeypatch.setattr(sync_worker, "interrupt_running_job_runs", interrupt_runs)
+    monkeypatch.setattr(sync_worker, "SyncQueueRepository", FakeQueue)
+    monkeypatch.setattr(sync_worker, "record_service_runtime", record_runtime)
+
+    runtime_db = SimpleNamespace(
+        conn=SimpleNamespace(rollback=lambda: None),
+        transaction=lambda **_kwargs: None,
+    )
+    identity = SimpleNamespace(started_at="2026-12-05T00:00:00+00:00")
+    sync_worker._initialize_worker_database(runtime_db, identity, sleep=delays.append)
+
+    assert attempts == {"interrupt_runs": 9, "interrupt_tasks": 1, "record_runtime": 1}
+    assert delays == [1, 2, 4, 8, 16, 32, 60, 60]
+
+
 def test_worker_rejects_live_types_when_enable_switch_is_off(monkeypatch):
     monkeypatch.setenv("SYNC_QUEUE_LIVE_TYPES", "current_war")
     monkeypatch.setenv("SYNC_QUEUE_WORKER_ENABLED", "false")
