@@ -337,6 +337,13 @@ def test_current_wars_uses_injected_core_session_without_network_transaction(
     db_path = str(tmp_path / "core-current-war.sqlite3")
     legacy_db = Database(db_path)
     legacy_db.init_schema()
+    legacy_db.conn.execute(
+        """INSERT INTO current_war_cache
+           (clan_tag, clan_name, category, status, data_json, updated_at, attempted_at)
+           VALUES ('#CORE', 'Core 部落', 'combat', 'not_in_war', '{}',
+                   '2026-09-30T00:00:00+00:00', '2026-09-30T00:00:00+00:00')"""
+    )
+    legacy_db.conn.commit()
     legacy_db.close()
 
     core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")

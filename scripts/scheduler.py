@@ -433,12 +433,12 @@ def _run_current_wars(
     failed = 0
     with _task_database(db) as active_db:
         with active_db.transaction(write=False):
-            cached_by_tag = {
-                row["clan_tag"]: row_to_dict(row)
-                for row in execute_sql(
-                    active_db.conn, "SELECT * FROM current_war_cache",
-                ).fetchall()
-            }
+            cached_by_tag = {}
+            for raw_row in execute_sql(
+                active_db.conn, "SELECT * FROM current_war_cache",
+            ).fetchall():
+                row = row_to_dict(raw_row)
+                cached_by_tag[row["clan_tag"]] = row
         due_clans = []
         for clan in clans:
             cached = cached_by_tag.get(clan["tag"])
@@ -1383,12 +1383,12 @@ def _run_capital_raid_status(
 
     with _task_database(db) as active_db:
         with active_db.transaction(write=False):
-            cached_by_tag = {
-                row["clan_tag"]: row_to_dict(row)
-                for row in execute_sql(
-                    active_db.conn, "SELECT * FROM capital_raid_status_cache",
-                ).fetchall()
-            }
+            cached_by_tag = {}
+            for raw_row in execute_sql(
+                active_db.conn, "SELECT * FROM capital_raid_status_cache",
+            ).fetchall():
+                row = row_to_dict(raw_row)
+                cached_by_tag[row["clan_tag"]] = row
 
         due = []
         finalize_tags = []

@@ -127,6 +127,13 @@ def test_capital_status_job_uses_injected_core_session(tmp_path, monkeypatch):
     db_path = str(tmp_path / "capital-status-core.sqlite3")
     legacy_db = Database(db_path)
     legacy_db.init_schema()
+    legacy_db.conn.execute(
+        """INSERT INTO capital_raid_status_cache
+           (clan_tag, clan_name, status, weekend_start, weekend_end, attempted_at)
+           VALUES ('#OPEN', '已开启', 'not_started', '2026-09-25T07:00:00+00:00',
+                   '2026-09-28T07:00:00+00:00', '2026-09-28T07:00:00+00:00')"""
+    )
+    legacy_db.conn.commit()
     legacy_db.close()
     core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")
     monkeypatch.setattr(config, "CLANS", [
