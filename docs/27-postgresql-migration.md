@@ -4,12 +4,12 @@
 > 运行路径已接入 Core；主要 CLI、历史回填、填坑号导入和互刷账号运维入口可显式使用 PostgreSQL，默认仍为
 > SQLite。SQLite→PostgreSQL 全库迁移工具已实现，并在隔离 PostgreSQL 16 上验证 50 张表、行数、逐表内容
 > SHA-256 指纹和自增序列。已按“暂放同一台机器”安装 PostgreSQL 16.16，服务仅监听 `127.0.0.1:5432`；生产
-> SQLite 一致性快照已导入隔离迁移库，并完成 Alembic head / schema 检查。当前完整测试 `590 passed`，有 2 条
+> SQLite 一致性快照已导入隔离迁移库，并完成 Alembic head / schema 检查。2026-12-06 完整测试 `591 passed`，有 2 条
 > Starlette/httpx 依赖弃用警告；隔离 API 烟测和本机 `pg_dump` → 空库 `pg_restore` 演练均通过。
 > 2026-12-06 已将隔离迁移库的 PostgreSQL custom-format 备份上传真实 COS 挂载，校验远端清单后从挂载读取并恢复到
 > 独立空库；50 张业务表、1,958,540 行、4 个触发器、29 个序列值、Alembic head 与 schema 检查均一致。
 > 这仍是预生产演练：线上服务仍使用 SQLite，尚未切换 `DATABASE_URL`。2026-12-06 的真实 COS 恢复演练已通过，
-> 临时恢复库已在核验后清理；隔离 PostgreSQL 全量测试 `590 passed`。为避免 SQLite 可观测性过期记录清理长期持有写锁，
+> 临时恢复库已在核验后清理；隔离 PostgreSQL 全量测试 `591 passed`。为避免 SQLite 可观测性过期记录清理长期持有写锁，
 > 已增加短事务分批清理及索引；应用到迁移副本 PostgreSQL 后，Alembic 为 `0003_observability_indexes (head)`，
 > `alembic check` 无漂移，4 个实际数据 API 烟测均为 200。另从当前 SQLite 活库创建一致性快照，在一次性 PostgreSQL
 > 库完整迁入并逐表核对 50 张表、1,946,526 行及内容指纹，Alembic schema 检查通过；临时库与快照已清理。
@@ -396,6 +396,13 @@ SQL 必须显式表达可移植语义：
   正式候选库 `sky_admin` 的空 schema 上，`/api/ping`、`/api/system/version`、`/api/members`、`/api/clan/overview` 均返回 200；
   对 `2026-12-05` SQLite 备份执行迁移 dry-run 时核实 50 张表、1,939,147 行与候选 schema 匹配，未写入数据。
   `pg_dump` 的 Unix socket 参数回归测试通过，且实际候选库归档 `pg_restore --list` 检查成功；这不是 COS 备份告警演练。
+- 2026-12-06 PostgreSQL 专项集成测试现识别 loopback TCP 与明确的本地 Unix socket URL；此前 Unix socket URL 会被误判为非本地并跳过。
+  在一次性 `skytest_pg_migration_verify` 数据库上，数据库 Core/API、SQLite→PG 导入、Worker、Scheduler、观测和历史回填等 68 项测试通过；
+  随后 PostgreSQL 集成用例启用的完整测试集为 `591 passed`，无跳过，仅有 2 条既有 Starlette/httpx 弃用警告。测试使用随机 schema，
+  Worker handler 使用 fake，没有调用 COC 或其他外部 API。该结果验证代码路径，不代表生产服务已运行在 PostgreSQL。
+- 2026-12-06 16:29 CST 重新检查：根盘可用约 5.0 GB；候选 `sky_admin` 仍为空（约 10 MB schema），迁移副本约 934 MB。
+  API、Scheduler、Worker 与备份 timer 均 active；API / Scheduler restart count 为 0，Worker 累计仍为 9，最近启动于 15:54:38，
+  到本次检查持续运行约 34 分钟，尚不足以证明已长期稳定。磁盘余量已高于 COSFS 1 GB 保留底线，但最终停写迁移前仍须按快照、目标库与 WAL 峰值重新核算。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
