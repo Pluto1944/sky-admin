@@ -18,7 +18,9 @@
 > restart count 为 0。2026-12-06 15:46–15:54，Worker 因 SQLite 写锁导致启动恢复事务连续失败并触发 9 次自动重启；
 > 失败点是启动时清理上次遗留的 running job/task（`interrupt_running_job_runs` / `interrupt_running_tasks`），不是外部同步任务。
 > Worker 自 15:54:38 起 active，至 17:08 未再出现锁错误。代码已改为 SQLite 启动锁无固定次数上限、指数退避最高 60 秒，
-> 但尚未部署到生产 Worker；新逻辑全量测试 `592 passed`。候选空库 `sky_admin` 的 50 张业务表逐表精确计数均为 0，
+> 后于 17:19:18 仅重启 Worker 应用修复；当前进程报告提交 `02851da`（包含修复提交 `e1eb5c6`），NRestarts=0，退出码 0。
+> 至 17:21 错误日志仍未更新，队列无 pending/running 项；这只是短时观察，不代表长期稳定。新逻辑全量测试 `592 passed`。
+> 候选空库 `sky_admin` 的 50 张业务表逐表精确计数均为 0，
 > Alembic revision 为 `0003_observability_indexes`，`alembic check` 无漂移。
 > 17:13 将运行进程的 `DATABASE_URL` 临时指向含真实迁移数据的 `sky_admin_migration_stage`，以 TestClient 发起只读请求：
 > `/api/ping`、`/api/system/version`、`/api/members?page=1&page_size=1` 与 `/api/clan/overview` 均返回 200，概览返回 11 个自有部落；
@@ -28,9 +30,9 @@
 > 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
 > systemd 服务仍使用 SQLite。PostgreSQL `max_connections=100`；API 两 worker、Scheduler、Worker 各按默认池上限 15 估算共 60，
 > 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
-> 此外，Worker 新重试逻辑尚需提交、部署并继续观察；备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
+> 此外，Worker 新重试逻辑已提交并加载，仍需继续观察；备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
 > 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
-> 最后核对：2026-12-06 17:13 CST。
+> 最后核对：2026-12-06 17:21 CST。
 
 ## 目标与边界
 
@@ -420,6 +422,11 @@ SQL 必须显式表达可移植语义：
 - 2026-12-06 17:13 CST 在含真实迁移数据的 `sky_admin_migration_stage` 上做只读 API 预生产烟测：TestClient 临时使用本机 peer URL，
   `/api/ping`、`/api/system/version`、分页成员读取和部落概览均返回 200，概览含 11 个自有部落；Alembic 检查无 schema 漂移。
   请求仅为 GET，未写入迁移副本；测试用 PostgreSQL 数据库没有遗留临时 schema，正式候选空库的 50 张业务表精确行数仍全为 0。
+- 2026-12-06 17:21 CST 完整复核 Worker 历史日志：系统日志在 12-05 08:24 曾报告 restart counter=24,200；后续不同启动周期又报告
+  75（12-05 20:33）、13（12-06 08:12）和 9（12-06 15:54）。这些是不同周期的计数读数，不能相加当作总重启次数；历史错误日志包含
+  SQLite 锁发生在旧版 schema bootstrap / 任务领取路径的记录，最近一轮则明确为 Worker 启动恢复写锁。最新修复已在 17:19:18 通过
+  systemd 重启加载，登记版本为 `02851da`（包含 `e1eb5c6`），API 与 Scheduler 未重启。至 17:21 Worker active、NRestarts=0、退出码 0，
+  错误日志仍停留在 15:54；队列短暂清空。新实例观察时间很短，仍需继续验证，不据此宣称锁问题已彻底消失。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
