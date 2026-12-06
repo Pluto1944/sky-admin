@@ -88,6 +88,23 @@ def test_postgres_dump_uses_libpq_environment_and_verifies_archive(monkeypatch, 
     assert any(call[0][0] == "/fake/pg_restore-test" and "--list" in call[0] for call in calls)
 
 
+def test_postgres_environment_supports_passwordless_unix_socket(monkeypatch):
+    from sqlalchemy.engine import make_url
+
+    from scripts.backup_to_cos import _postgres_environment
+
+    monkeypatch.setenv("PGHOST", "ambient-host")
+    monkeypatch.setenv("PGPASSWORD", "ambient-password")
+    url = make_url(
+        "postgresql+psycopg://ubuntu@/sky_admin?host=%2Fvar%2Frun%2Fpostgresql"
+    )
+
+    environment = _postgres_environment(url)
+
+    assert environment["PGHOST"] == "/var/run/postgresql"
+    assert "PGPASSWORD" not in environment
+
+
 def test_daily_backup_uses_postgres_archive_without_snapshotting_sqlite(
     monkeypatch, tmp_path, capsys
 ):

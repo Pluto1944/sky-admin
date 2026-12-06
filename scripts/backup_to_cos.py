@@ -147,6 +147,10 @@ def create_context_archive(target: Path) -> None:
 def _postgres_environment(database_url) -> dict[str, str]:
     """Build libpq connection settings without putting credentials in argv."""
     environment = os.environ.copy()
+    if database_url.password is None:
+        # A password inherited from the shell must not silently override an
+        # explicit passwordless (for example peer-authenticated socket) URL.
+        environment.pop("PGPASSWORD", None)
     direct_values = {
         "PGHOST": database_url.host,
         "PGPORT": str(database_url.port) if database_url.port else None,
@@ -159,6 +163,7 @@ def _postgres_environment(database_url) -> dict[str, str]:
             environment[key] = value
 
     query_to_environment = {
+        "host": "PGHOST",
         "sslmode": "PGSSLMODE",
         "sslrootcert": "PGSSLROOTCERT",
         "sslcert": "PGSSLCERT",
