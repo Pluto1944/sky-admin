@@ -12,6 +12,7 @@ from modules.sync_queue.repository import SyncQueueRepository
 from modules.sync_queue.handlers import SyncTaskExecutionError
 from scripts import sync_worker
 from shared.db.connection import Database
+from tests.postgres_test_utils import is_local_postgres_test_url
 
 
 NOW = datetime(2026, 10, 11, 0, 0, tzinfo=timezone.utc)
@@ -246,7 +247,7 @@ def test_worker_claims_executes_and_settles_with_postgres_sessions(monkeypatch):
 
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("worker PostgreSQL integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for worker integration")

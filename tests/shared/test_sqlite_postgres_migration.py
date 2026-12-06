@@ -17,6 +17,7 @@ from scripts.migrate_sqlite_to_postgres import (
     inspect_migration_source,
 )
 from shared.db.connection import Database
+from tests.postgres_test_utils import is_local_postgres_test_url
 
 
 def _sqlite_backup(path: Path) -> Database:
@@ -111,7 +112,7 @@ def test_source_inspection_rejects_invalid_sqlite_file(tmp_path):
 )
 def test_sqlite_to_postgres_copy_preserves_rows_and_sequences(tmp_path, monkeypatch):
     url = make_url(os.environ["TEST_POSTGRES_URL"])
-    if url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(url):
         pytest.skip("migration integration test is restricted to local PostgreSQL")
     if not (url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for migration checks")

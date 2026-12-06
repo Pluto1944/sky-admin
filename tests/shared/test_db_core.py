@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from shared.db.core import CoreDatabase, create_database_engine, resolve_database_url
 from shared.db.schema import metadata
+from tests.postgres_test_utils import is_local_postgres_test_url
 from modules.player.repository import PlayerRepository
 from modules.player.service import PlayerService
 from modules.cwl_registration.repository import RegistrationRepository
@@ -273,7 +274,7 @@ def test_postgres_core_database_supports_named_parameters_and_nested_rollback():
 def test_postgres_core_database_session_commits_autobegun_reads():
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("session integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for session integration")
@@ -314,7 +315,7 @@ def test_postgres_core_database_session_commits_autobegun_reads():
 def test_postgres_api_core_dependency_uses_request_scoped_connections(monkeypatch):
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("API dependency integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for API dependency checks")
@@ -369,7 +370,7 @@ def test_postgres_api_core_dependency_uses_request_scoped_connections(monkeypatc
 def test_postgres_farm_account_repository_uses_core_connection(monkeypatch):
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("farm repository integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for repository checks")
@@ -465,7 +466,7 @@ def test_postgres_farm_account_repository_uses_core_connection(monkeypatch):
 def test_postgres_migrated_api_routes_use_core_dependency(monkeypatch):
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("API dependency integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for API dependency checks")
@@ -925,7 +926,7 @@ def test_postgres_migrated_api_routes_use_core_dependency(monkeypatch):
 def test_postgres_alembic_baseline_creates_schema_and_invariants(monkeypatch):
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("schema migration integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for schema migration checks")
@@ -1475,7 +1476,7 @@ def test_postgres_alembic_baseline_creates_schema_and_invariants(monkeypatch):
 def test_postgres_cli_database_and_roster_queries_use_core(monkeypatch, capsys):
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("CLI PostgreSQL integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for CLI integration")
@@ -1574,7 +1575,7 @@ def test_postgres_cli_database_and_roster_queries_use_core(monkeypatch, capsys):
 def test_postgres_alliance_cwl_config_repository_operations(monkeypatch):
     database_url = os.environ["TEST_POSTGRES_URL"]
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("schema migration integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for migration checks")

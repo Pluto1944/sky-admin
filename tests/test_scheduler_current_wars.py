@@ -6,6 +6,7 @@ import modules.coc_sync.service as service_module
 from scripts.scheduler import _archive_current_war, _current_war_refresh_minutes, _run_current_wars
 from shared.db.connection import Database
 from shared.db.core import CoreDatabase
+from tests.postgres_test_utils import is_local_postgres_test_url
 
 
 def test_scheduler_writes_success_and_error_cache(tmp_path, monkeypatch):
@@ -404,7 +405,7 @@ def test_postgres_archive_current_war_keeps_latest_forty_five_ended_wars(monkeyp
         pytest.skip("set TEST_POSTGRES_URL to run the PostgreSQL scheduler integration test")
 
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("scheduler PostgreSQL integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for scheduler integration")

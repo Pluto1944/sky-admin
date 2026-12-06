@@ -12,6 +12,7 @@ from scripts.backfill_cwl_live import (
     _write_cache,
     run,
 )
+from tests.postgres_test_utils import is_local_postgres_test_url
 
 
 def _side(tag, name):
@@ -289,7 +290,7 @@ def test_apply_backfill_uses_postgres_database_url(monkeypatch):
         pytest.skip("set TEST_POSTGRES_URL to run the CWL backfill PostgreSQL integration test")
 
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("CWL backfill PostgreSQL integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for PostgreSQL integration")

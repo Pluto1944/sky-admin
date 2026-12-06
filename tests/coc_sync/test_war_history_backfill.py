@@ -6,6 +6,7 @@ from scripts.scheduler import _archive_current_war
 from shared.db.connection import Database
 
 from scripts.backfill_war_history import prepare_clan_history
+from tests.postgres_test_utils import is_local_postgres_test_url
 
 from .test_current_war import _war
 
@@ -94,7 +95,7 @@ def test_apply_backfill_uses_postgres_database_url(monkeypatch):
         pytest.skip("set TEST_POSTGRES_URL to run the backfill PostgreSQL integration test")
 
     parsed_url = make_url(database_url)
-    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+    if not is_local_postgres_test_url(parsed_url):
         pytest.skip("backfill PostgreSQL integration test is restricted to local PostgreSQL")
     if not (parsed_url.database or "").startswith(("test", "skytest")):
         pytest.skip("use a disposable test_*/skytest database for PostgreSQL integration")
