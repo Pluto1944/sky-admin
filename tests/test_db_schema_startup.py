@@ -204,6 +204,33 @@ def test_scheduler_core_sqlite_engine_uses_bootstrapped_legacy_file(tmp_path, mo
         verify.close()
 
 
+def test_scheduler_retries_transient_sqlite_schema_lock(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from scripts import scheduler
+
+    attempts = []
+    delays = []
+    rollbacks = []
+
+    class FakeDatabase:
+        conn = SimpleNamespace(rollback=lambda: rollbacks.append("rollback"))
+
+        def init_schema(self):
+            attempts.append("init")
+            if len(attempts) < 3:
+                raise sqlite3.OperationalError("database is locked")
+
+    scheduler._initialize_scheduler_schema(
+        FakeDatabase(), sleep=delays.append, max_attempts=4,
+    )
+
+    assert attempts == ["init", "init", "init"]
+    assert rollbacks == ["rollback", "rollback"]
+    assert delays == [1, 2]
+
+
 def test_legacy_database_guard_refuses_a_different_sqlite_path(tmp_path, monkeypatch):
     other_path = tmp_path / "other.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+pysqlite:///{other_path}")

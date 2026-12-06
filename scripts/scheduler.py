@@ -2296,13 +2296,46 @@ def _open_db():
 
     legacy = Database(database_path)
     try:
-        legacy.init_schema()
+        _initialize_scheduler_schema(legacy)
     except Exception:
         legacy.close()
         database.dispose()
         raise
     legacy.close()
     return database
+
+
+def _initialize_scheduler_schema(
+    database,
+    *,
+    sleep=time.sleep,
+    max_attempts: int = 4,
+) -> None:
+    """Retry SQLite schema bootstrap after transient contention with live writers."""
+    for attempt in range(max_attempts):
+        try:
+            database.init_schema()
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            is_busy = any(
+                marker in message
+                for marker in ("database is locked", "database table is locked")
+            )
+            if not is_busy or attempt + 1 >= max_attempts:
+                raise
+            try:
+                database.conn.rollback()
+            except Exception:  # noqa: BLE001 - preserve the original lock error
+                pass
+            delay = min(2 ** attempt, 8)
+            print(
+                "scheduler: database busy during SQLite schema bootstrap; "
+                f"retrying in {delay}s ({attempt + 1}/{max_attempts - 1})",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep(delay)
 
 
 @contextmanager

@@ -175,6 +175,41 @@ def test_worker_defers_claim_on_write_lock_and_recovers(monkeypatch, tmp_path):
         worker.close()
 
 
+def test_worker_releases_runtime_session_transaction_before_poll_sleep(monkeypatch, tmp_path):
+    path = tmp_path / "worker-session-rotation.db"
+    _queued_database(path)
+    monkeypatch.setattr(config, "DB_PATH", str(path))
+    worker = sync_worker.SyncWorker(resource_types=("current_war",), poll_seconds=0.01)
+
+    class StopPolling(Exception):
+        pass
+
+    def leave_transaction_open():
+        worker.db.conn.exec_driver_sql(
+            "UPDATE sync_tasks SET updated_at = '2026-10-11T00:00:00+00:00' WHERE id = 1"
+        )
+        assert worker.db.conn.in_transaction()
+        return 0
+
+    def verify_session_closed(_seconds):
+        assert not worker.db.conn.in_transaction()
+        contender = sqlite3.connect(str(path), timeout=0.1)
+        try:
+            contender.execute("BEGIN IMMEDIATE")
+            contender.rollback()
+        finally:
+            contender.close()
+        raise StopPolling()
+
+    monkeypatch.setattr(worker, "_claim", leave_transaction_open)
+    monkeypatch.setattr(sync_worker.time, "sleep", verify_session_closed)
+    try:
+        with pytest.raises(StopPolling):
+            worker.run()
+    finally:
+        worker.close()
+
+
 def test_worker_does_not_hide_other_claim_errors(monkeypatch, tmp_path):
     path = tmp_path / "worker-sql-error.db"
     _queued_database(path)

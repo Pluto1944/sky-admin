@@ -146,19 +146,27 @@ class SyncWorker:
         self.poll_seconds = max(0.2, float(poll_seconds))
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
         self.database = _open_worker_database()
-        self._session_context = self.database.session()
         try:
-            self.db = self._session_context.__enter__()
+            self._open_runtime_session()
         except Exception:
             self.database.dispose()
             raise
-        self.queue = SyncQueueRepository(self.db.conn, self.db.transaction)
         self.executor = ThreadPoolExecutor(
             max_workers=self.concurrency,
             thread_name_prefix="sync-worker",
         )
         self.active: dict[Future, dict] = {}
         self.last_heartbeat = 0.0
+
+    def _open_runtime_session(self) -> None:
+        self._session_context = self.database.session()
+        self.db = self._session_context.__enter__()
+        self.queue = SyncQueueRepository(self.db.conn, self.db.transaction)
+
+    def _renew_runtime_session(self) -> None:
+        """Close the poll's session so any abandoned SQLite transaction cannot persist."""
+        self._session_context.__exit__(None, None, None)
+        self._open_runtime_session()
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
@@ -266,6 +274,7 @@ class SyncWorker:
             claimed += self._claim()
             if once and not self.active:
                 break
+            self._renew_runtime_session()
             time.sleep(self.poll_seconds)
         return {"claimed": claimed, "settled": settled}
 
