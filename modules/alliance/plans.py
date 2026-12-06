@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Mapping
+
+from shared.db.sql import execute_sql, row_to_dict
 
 
 FREE_PLAN = "free"
@@ -118,7 +119,7 @@ def plan_uses_automatic_refresh(plan_code: str) -> bool:
 
 
 def ensure_plan_catalog(
-    conn: sqlite3.Connection,
+    conn,
     *,
     now: str,
 ) -> dict[str, int]:
@@ -132,25 +133,30 @@ def ensure_plan_catalog(
     for plan in PLAN_ROWS:
         code = str(plan["plan_code"])
         entitlement_json = _canonical_json(plan["entitlements"])
-        row = conn.execute(
+        row = row_to_dict(execute_sql(
+            conn,
             """SELECT display_name, max_clans, sync_tier, entitlements_json, status
-               FROM alliance_plans WHERE plan_code=?""",
-            (code,),
-        ).fetchone()
+               FROM alliance_plans WHERE plan_code = :plan_code""",
+            {"plan_code": code},
+        ).fetchone())
         expected = (
             plan["display_name"], int(plan["max_clans"]), plan["sync_tier"],
             entitlement_json, "active",
         )
         if row is None:
-            conn.execute(
+            execute_sql(
+                conn,
                 """INSERT INTO alliance_plans
                        (plan_code, display_name, max_clans, sync_tier,
                         entitlements_json, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?)""",
-                (
-                    code, plan["display_name"], int(plan["max_clans"]),
-                    plan["sync_tier"], entitlement_json, now, now,
-                ),
+                   VALUES (:plan_code, :display_name, :max_clans, :sync_tier,
+                           :entitlements_json, 'active', :created_at, :updated_at)""",
+                {
+                    "plan_code": code, "display_name": plan["display_name"],
+                    "max_clans": int(plan["max_clans"]), "sync_tier": plan["sync_tier"],
+                    "entitlements_json": entitlement_json,
+                    "created_at": now, "updated_at": now,
+                },
             )
             inserted += 1
         elif code == INTERNAL_PLAN:
@@ -161,50 +167,70 @@ def ensure_plan_catalog(
                 plan["display_name"], int(row["max_clans"]), "internal",
                 row["entitlements_json"], "active",
             )
-            if tuple(row) != internal_expected:
-                conn.execute(
+            if tuple(row[key] for key in (
+                "display_name", "max_clans", "sync_tier", "entitlements_json", "status",
+            )) != internal_expected:
+                execute_sql(
+                    conn,
                     """UPDATE alliance_plans
-                       SET display_name=?, sync_tier='internal', status='active',
-                           updated_at=?
-                       WHERE plan_code=?""",
-                    (plan["display_name"], now, code),
+                       SET display_name = :display_name, sync_tier = 'internal', status = 'active',
+                           updated_at = :updated_at
+                       WHERE plan_code = :plan_code""",
+                    {"display_name": plan["display_name"], "updated_at": now, "plan_code": code},
                 )
                 updated += 1
-        elif tuple(row) != expected:
-            conn.execute(
+        elif tuple(row[key] for key in (
+            "display_name", "max_clans", "sync_tier", "entitlements_json", "status",
+        )) != expected:
+            execute_sql(
+                conn,
                 """UPDATE alliance_plans
-                   SET display_name=?, max_clans=?, sync_tier=?,
-                       entitlements_json=?, status='active', updated_at=?
-                   WHERE plan_code=?""",
-                (*expected[:4], now, code),
+                   SET display_name = :display_name, max_clans = :max_clans,
+                       sync_tier = :sync_tier, entitlements_json = :entitlements_json,
+                       status = 'active', updated_at = :updated_at
+                   WHERE plan_code = :plan_code""",
+                {
+                    "display_name": expected[0], "max_clans": expected[1],
+                    "sync_tier": expected[2], "entitlements_json": expected[3],
+                    "updated_at": now, "plan_code": code,
+                },
             )
             updated += 1
 
-    legacy = conn.execute(
-        "SELECT 1 FROM alliance_plans WHERE plan_code=?",
-        (LEGACY_PAID_PLAN,),
+    legacy = execute_sql(
+        conn,
+        "SELECT 1 FROM alliance_plans WHERE plan_code = :plan_code",
+        {"plan_code": LEGACY_PAID_PLAN},
     ).fetchone()
     migrated_alliances = 0
     migrated_grants = 0
     if legacy is not None:
-        migrated_alliances = conn.execute(
-            "UPDATE alliances SET plan_code=?, updated_at=? WHERE plan_code=?",
-            (PREMIUM_PLAN, now, LEGACY_PAID_PLAN),
+        migrated_alliances = execute_sql(
+            conn,
+            "UPDATE alliances SET plan_code = :premium, updated_at = :updated_at "
+            "WHERE plan_code = :legacy",
+            {"premium": PREMIUM_PLAN, "updated_at": now, "legacy": LEGACY_PAID_PLAN},
         ).rowcount
-        migrated_grants = conn.execute(
-            "UPDATE alliance_plan_grants SET plan_code=?, updated_at=? WHERE plan_code=?",
-            (PREMIUM_PLAN, now, LEGACY_PAID_PLAN),
+        migrated_grants = execute_sql(
+            conn,
+            "UPDATE alliance_plan_grants SET plan_code = :premium, updated_at = :updated_at "
+            "WHERE plan_code = :legacy",
+            {"premium": PREMIUM_PLAN, "updated_at": now, "legacy": LEGACY_PAID_PLAN},
         ).rowcount
-        legacy_row = conn.execute(
-            "SELECT display_name, status FROM alliance_plans WHERE plan_code=?",
-            (LEGACY_PAID_PLAN,),
-        ).fetchone()
-        if legacy_row is not None and tuple(legacy_row) != ("历史付费版", "inactive"):
-            conn.execute(
+        legacy_row = row_to_dict(execute_sql(
+            conn,
+            "SELECT display_name, status FROM alliance_plans WHERE plan_code = :plan_code",
+            {"plan_code": LEGACY_PAID_PLAN},
+        ).fetchone())
+        if legacy_row is not None and (
+            legacy_row["display_name"], legacy_row["status"],
+        ) != ("历史付费版", "inactive"):
+            execute_sql(
+                conn,
                 """UPDATE alliance_plans
-                   SET display_name='历史付费版', status='inactive', updated_at=?
-                   WHERE plan_code=?""",
-                (now, LEGACY_PAID_PLAN),
+                   SET display_name='历史付费版', status='inactive', updated_at=:updated_at
+                   WHERE plan_code = :plan_code""",
+                {"updated_at": now, "plan_code": LEGACY_PAID_PLAN},
             )
     return {
         "inserted": inserted,

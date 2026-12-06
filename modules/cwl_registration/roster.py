@@ -45,6 +45,7 @@ from modules.cwl_registration.sorter import sort_accounts
 from modules.alliance.cwl_config import sync_sky_league_teams
 from modules.coc_sync.official.api_client import CocApiClient, CocApiError
 from modules.player.service import PlayerService
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 from shared.io_adapter.base import ExcelIO
 
 
@@ -175,13 +176,15 @@ class LeagueArranger:
 
         数据只从 league_results 读取；没有数据时返回空 dict，升降级自动跳过。
         """
-        rows = self.reg_repo.conn.execute(
+        rows = execute_sql(
+            self.reg_repo.conn,
             "SELECT player_tag, account_name, total_stars FROM league_results "
-            "WHERE period = ? AND category = ?",
-            (cwl_period, LEAGUE_COMBAT),
+            "WHERE period = :period AND category = :category",
+            {"period": cwl_period, "category": LEAGUE_COMBAT},
         ).fetchall()
         star_data: dict[str, int] = {}
-        for r in rows:
+        for raw_row in rows:
+            r = row_to_dict(raw_row)
             name = r["account_name"]
             stars = r["total_stars"]
             if name and stars is not None:
@@ -194,23 +197,24 @@ class LeagueArranger:
         优先读 league_teams 表；若为空（冷启动/旧数据），回退到 config 中的 TEAMS。
         返回的列表格式与 TEAMS 配置兼容。
         """
-        rows = self.reg_repo.conn.execute(
-            "SELECT * FROM league_teams WHERE period = ? ORDER BY team_index",
-            (cwl_period,),
+        rows = execute_sql(
+            self.reg_repo.conn,
+            "SELECT * FROM league_teams WHERE period = :period ORDER BY team_index",
+            {"period": cwl_period},
         ).fetchall()
         if rows:
             return [
                 {
-                    "name": r["team_alias"],
-                    "clan_tag": r["clan_tag"],
-                    "leader": r["leader"],
-                    "member_count": r["member_count"],
-                    "league_level": r["league_level"],
-                    "category": r["category"],
-                    "reserved_slots": r["reserved_slots"] if r["reserved_slots"] is not None else 0,
-                    "coc_name": r["team_name"],  # COC 真实名称
+                    "name": row["team_alias"],
+                    "clan_tag": row["clan_tag"],
+                    "leader": row["leader"],
+                    "member_count": row["member_count"],
+                    "league_level": row["league_level"],
+                    "category": row["category"],
+                    "reserved_slots": row["reserved_slots"] if row["reserved_slots"] is not None else 0,
+                    "coc_name": row["team_name"],  # COC 真实名称
                 }
-                for r in rows
+                for row in (row_to_dict(raw_row) for raw_row in rows)
             ]
         return None
 
@@ -233,18 +237,20 @@ class LeagueArranger:
         """
         # 上月 registrations 保存的是当时最终编排顺序。优先按稳定的
         # player_tag 关联，昵称仅作为旧数据/无 tag 时的回退。
-        rank_rows = self.reg_repo.conn.execute(
+        rank_rows = execute_sql(
+            self.reg_repo.conn,
             """
             SELECT player_tag, account_name, rank_order
             FROM registrations
-            WHERE period = ? AND league_type = ? AND rank_order IS NOT NULL
+            WHERE period = :period AND league_type = :league_type AND rank_order IS NOT NULL
             ORDER BY rank_order, id
             """,
-            (cwl_period, LEAGUE_COMBAT),
+            {"period": cwl_period, "league_type": LEAGUE_COMBAT},
         ).fetchall()
         rank_by_tag: dict[str, int] = {}
         rank_by_name: dict[str, int] = {}
-        for row in rank_rows:
+        for raw_row in rank_rows:
+            row = row_to_dict(raw_row)
             if row["player_tag"]:
                 rank_by_tag.setdefault(row["player_tag"], row["rank_order"])
             if row["account_name"]:
@@ -260,24 +266,30 @@ class LeagueArranger:
                 return rank_by_name.get(account_name)
             return None
 
-        lr_rows = self.reg_repo.conn.execute(
+        lr_rows = execute_sql(
+            self.reg_repo.conn,
             """SELECT results.*
                FROM league_results AS results
-               WHERE results.period = ? AND results.category = ?
+               WHERE results.period = :period AND results.category = :category
                  AND (
                    results.clan_tag IS NULL
                    OR EXISTS (
                      SELECT 1 FROM league_teams AS teams
-                     WHERE teams.period = results.period
-                       AND teams.clan_tag = results.clan_tag
-                       AND teams.category = ?
+                       WHERE teams.period = results.period
+                         AND teams.clan_tag = results.clan_tag
+                         AND teams.category = :team_category
                    )
                  )
                ORDER BY results.team_index, results.id""",
-            (cwl_period, LEAGUE_COMBAT, LEAGUE_COMBAT),
+            {
+                "period": cwl_period,
+                "category": LEAGUE_COMBAT,
+                "team_category": LEAGUE_COMBAT,
+            },
         ).fetchall()
         result: list[dict] = []
-        for r in lr_rows:
+        for raw_row in lr_rows:
+            r = row_to_dict(raw_row)
             if not r["player_tag"] or not r["team_alias"]:
                 continue
             result.append({
@@ -302,31 +314,36 @@ class LeagueArranger:
         teams_cfg 已通过 _fetch_clan_info 注入了 coc_name（COC 真实名称），
         直接写入即可。
         """
-        with self.reg_repo.conn:
+        with transaction_scope(self.reg_repo.conn, write=True):
             # 同月重排可能减少队伍或改变顺序；先替换整个月度快照，避免旧的尾部
             # team_index 残留并在联盟配置同步时与新 Tag 产生唯一键冲突。
-            self.reg_repo.conn.execute(
-                "DELETE FROM league_teams WHERE period = ?", (period,)
+            execute_sql(
+                self.reg_repo.conn,
+                "DELETE FROM league_teams WHERE period = :period",
+                {"period": period},
             )
             for team_index, team in enumerate(teams_cfg):
                 coc_name = team.get("coc_name", "")
-                self.reg_repo.conn.execute(
+                execute_sql(
+                    self.reg_repo.conn,
                     """INSERT INTO league_teams
                        (period, team_index, team_alias, team_name, clan_tag, category,
                         member_count, leader, league_level, reserved_slots)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        period,
-                        team_index,
-                        team["name"],
-                        coc_name,
-                        team.get("clan_tag"),
-                        team["category"],
-                        team["member_count"],
-                        team.get("leader"),
-                        team.get("league_level"),
-                        team.get("reserved_slots", 0),
-                    ),
+                       VALUES (:period, :team_index, :team_alias, :team_name, :clan_tag,
+                               :category, :member_count, :leader, :league_level,
+                               :reserved_slots)""",
+                    {
+                        "period": period,
+                        "team_index": team_index,
+                        "team_alias": team["name"],
+                        "team_name": coc_name,
+                        "clan_tag": team.get("clan_tag"),
+                        "category": team["category"],
+                        "member_count": team["member_count"],
+                        "leader": team.get("leader"),
+                        "league_level": team.get("league_level"),
+                        "reserved_slots": team.get("reserved_slots", 0),
+                    },
                 )
         # 苍穹报名编排继续以 league_teams 为兼容快照，同时把结果映射到通用的
         # 联盟月度配置。已冻结月份会被同步器安全跳过。

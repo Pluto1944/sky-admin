@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import json
-from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Callable
 
 from modules.sync_queue.config import active_live_resource_types
 from modules.sync_queue.planner import SyncPlanner
 from modules.sync_queue.refresh_policy import PROFILE_INTERVAL_SECONDS, as_utc, parse_time
 from modules.sync_queue.repository import SyncQueueError, SyncQueueRepository
 from shared.db.connection import Database
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .management import _assert_manager
 from .repository import FarmAccountRepository, FarmClanRepository
@@ -24,14 +24,14 @@ class FarmClanSyncService:
 
     def __init__(
         self,
-        db: Database,
+        db: Database | CoreDatabaseSession,
     ):
         self.db = db
         self.conn = db.conn
-        self.transaction: Callable[..., AbstractContextManager] = db.transaction
+        self.transaction = db.transaction
         self.accounts = FarmAccountRepository(db)
         self.clans = FarmClanRepository(db)
-        self.queue = SyncQueueRepository(db.conn, db.transaction)
+        self.queue = SyncQueueRepository(self.conn, self.transaction)
 
     def request(self, actor: dict, clan_tag: str, account_id: int) -> dict:
         _assert_manager(actor)
@@ -98,18 +98,20 @@ class FarmClanSyncService:
         profile = self._profile(tag)
         if profile is not None:
             return self._payload(tag, account, status="ready", profile=profile)
-        target = self.conn.execute(
+        target = row_to_dict(execute_sql(
+            self.conn,
             """SELECT * FROM sync_targets
-               WHERE resource_type='clan_profile' AND resource_key=?""",
-            (tag,),
-        ).fetchone()
+               WHERE resource_type='clan_profile' AND resource_key=:resource_key""",
+            {"resource_key": tag},
+        ).fetchone())
         if target is None:
             return self._payload(tag, account, status="not_requested")
-        task = self.conn.execute(
-            """SELECT * FROM sync_tasks WHERE target_id=?
+        task = row_to_dict(execute_sql(
+            self.conn,
+            """SELECT * FROM sync_tasks WHERE target_id=:target_id
                ORDER BY id DESC LIMIT 1""",
-            (int(target["id"]),),
-        ).fetchone()
+            {"target_id": int(target["id"])},
+        ).fetchone())
         if task is None:
             return self._payload(tag, account, status="syncing", task_status="pending")
         task_status = task["status"]
@@ -275,10 +277,11 @@ class FarmClanSyncService:
         }
 
     def _profile_cache_row(self, tag: str):
-        rows = self.conn.execute(
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT clan_tag, status, data_json, error, updated_at, attempted_at
-               FROM clan_profile_cache"""
-        ).fetchall()
+               FROM clan_profile_cache""",
+        ).fetchall()]
         return next(
             (row for row in rows if coc_tag_key(row["clan_tag"]) == tag),
             None,
@@ -302,10 +305,11 @@ class FarmClanSyncService:
         return account
 
     def _profile(self, tag: str):
-        rows = self.conn.execute(
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT clan_tag, clan_name, status, data_json, error, updated_at
-               FROM clan_profile_cache WHERE data_json IS NOT NULL"""
-        ).fetchall()
+               FROM clan_profile_cache WHERE data_json IS NOT NULL""",
+        ).fetchall()]
         for row in rows:
             if coc_tag_key(row["clan_tag"]) != tag or row["status"] not in {"success", "stale"}:
                 continue
@@ -344,20 +348,22 @@ class FarmClanSyncService:
         from shared.db.connection import now_iso
 
         task = queued.get("task") or {}
-        with self.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """INSERT INTO farm_audit_logs
                    (actor_account_id, action, entity_type, entity_id,
                     after_json, created_at)
-                   VALUES (?, 'clan.sync_requested', 'farm_clan', ?, ?, ?)""",
-                (
-                    int(actor["id"]), tag,
-                    json.dumps({
+                   VALUES (:actor_id, 'clan.sync_requested', 'farm_clan',
+                           :entity_id, :after_json, :created_at)""",
+                {
+                    "actor_id": int(actor["id"]), "entity_id": tag,
+                    "after_json": json.dumps({
                         "account_id": int(account["id"]),
                         "accepted": bool(queued.get("accepted")),
                         "reason": queued.get("reason"),
                         "task_id": task.get("id"),
                     }, ensure_ascii=False, sort_keys=True),
-                    now_iso(),
-                ),
+                    "created_at": now_iso(),
+                },
             )

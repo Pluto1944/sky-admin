@@ -5,6 +5,11 @@ import json
 
 import pytest
 
+from modules.player.repository import PlayerRepository
+from modules.player.service import PlayerService
+from shared.db.connection import Database
+from shared.db.core import CoreDatabase
+
 
 def test_resolve_finds_coc_account(player_service):
     player_service.update_from_coc({"player_tag": "#A", "account_name": "甲"})
@@ -105,3 +110,26 @@ def test_nested_database_transaction_uses_savepoint(db):
         "SELECT 1 FROM accounts WHERE player_tag = ?", ("#INNER",)
     ).fetchone() is None
     db.conn.rollback()
+
+
+def test_list_members_by_clan_closes_core_read_transaction(tmp_path):
+    db_path = str(tmp_path / "player-members.sqlite3")
+    legacy_db = Database(db_path)
+    legacy_db.init_schema()
+    legacy_db.conn.execute(
+        """INSERT INTO accounts
+           (player_tag, account_name, clan_tag, membership_status)
+           VALUES ('#P1', '玩家', '#CLAN', 'member')"""
+    )
+    legacy_db.conn.commit()
+    legacy_db.close()
+
+    core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")
+    try:
+        with core.session() as session:
+            service = PlayerService(PlayerRepository(session.conn), session.transaction)
+            members = service.list_members_by_clan(["#CLAN"])
+            assert [member["player_tag"] for member in members] == ["#P1"]
+            assert not session.conn.in_transaction()
+    finally:
+        core.dispose()

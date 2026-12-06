@@ -7,7 +7,6 @@ from modules.player.member_stats import (
     materialize_war_member_facts,
     member_summary_map,
 )
-from modules.player.repository import PlayerRepository
 from scripts.scheduler import _archive_current_war
 
 
@@ -154,7 +153,7 @@ def test_member_api_derives_public_fields_and_hides_raw(db, monkeypatch):
     monkeypatch.setattr(routes, "CLANS", [
         {"tag": "#OWN1", "name": "自有一营", "category": "combat", "enabled": True},
     ])
-    response = routes.list_members(PlayerRepository(db.conn), db)
+    response = routes.list_members(db)
     member = next(item for item in response["members"] if item["player_tag"] == "#P1")
     assert member["clan_name"] == "自有一营"
     assert member["donations"] == 10
@@ -182,7 +181,7 @@ def test_member_api_paginates_filters_searches_and_sorts(db, monkeypatch):
     ])
 
     first = routes.list_members(
-        PlayerRepository(db.conn), db, page=1, page_size=1,
+        db, page=1, page_size=1,
         membership_status="member", sort_key="town_hall_level", sort_order="desc",
     )
     assert first["count"] == 2
@@ -192,7 +191,7 @@ def test_member_api_paginates_filters_searches_and_sorts(db, monkeypatch):
     assert [item["player_tag"] for item in first["members"]] == ["#P2"]
 
     searched = routes.list_members(
-        PlayerRepository(db.conn), db, membership_status="all", search="离开",
+        db, membership_status="all", search="离开",
     )
     assert searched["count"] == 1
     assert searched["members"][0]["player_tag"] == "#LEFT"

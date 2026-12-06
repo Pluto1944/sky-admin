@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 
 from shared.db.connection import Database
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict
 
 from .repository import FarmAccountRepository, FarmClanRepository
 from .service import FarmAuthService
@@ -25,18 +26,18 @@ def _assert_manager(actor: dict) -> None:
 
 
 class FarmManagementService:
-    def __init__(self, db: Database):
+    def __init__(self, db: Database | CoreDatabaseSession):
         self.db = db
         self.conn = db.conn
         self.accounts = FarmAccountRepository(db)
         self.clans = FarmClanRepository(db)
         self.auth = FarmAuthService(self.accounts)
 
-    def list_accounts(self, actor: dict) -> list[sqlite3.Row]:
+    def list_accounts(self, actor: dict) -> list[dict]:
         _assert_manager(actor)
         return self.accounts.list_accounts()
 
-    def create_account(self, actor: dict, payload: dict) -> sqlite3.Row:
+    def create_account(self, actor: dict, payload: dict) -> dict:
         _assert_manager(actor)
         role = payload.get("role") or "member"
         if role == "creator":
@@ -51,7 +52,7 @@ class FarmManagementService:
             actor_account_id=int(actor["id"]),
         )
 
-    def update_account(self, actor: dict, account_id: int, payload: dict) -> sqlite3.Row:
+    def update_account(self, actor: dict, account_id: int, payload: dict) -> dict:
         _assert_manager(actor)
         target = self.accounts.get_by_id(account_id)
         if target is None:
@@ -76,11 +77,11 @@ class FarmManagementService:
             actor_account_id=int(actor["id"]),
         )
 
-    def list_clans(self, actor: dict) -> list[sqlite3.Row]:
+    def list_clans(self, actor: dict) -> list[dict]:
         _assert_manager(actor)
         return self.clans.list_clans()
 
-    def list_own_clans(self, actor: dict) -> list[sqlite3.Row]:
+    def list_own_clans(self, actor: dict) -> list[dict]:
         return self.clans.list_clans(int(actor["id"]))
 
     def get_clan_detail(self, actor: dict, clan_tag: str) -> dict:
@@ -93,10 +94,11 @@ class FarmManagementService:
         ):
             raise FarmPermissionError("只能查看当前账号绑定的互刷部落")
         key = coc_tag_key(clan["clan_tag"])
-        rows = self.conn.execute(
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT clan_tag, status, data_json, error, updated_at, attempted_at
-               FROM clan_profile_cache"""
-        ).fetchall()
+               FROM clan_profile_cache""",
+        ).fetchall()]
         profile_row = next(
             (row for row in rows if coc_tag_key(row["clan_tag"]) == key),
             None,
@@ -108,14 +110,13 @@ class FarmManagementService:
                 profile = loaded if isinstance(loaded, dict) else None
             except (TypeError, json.JSONDecodeError):
                 profile = None
+        current_war_rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
+            """SELECT clan_tag, status, data_json, error, updated_at, attempted_at
+               FROM current_war_cache""",
+        ).fetchall()]
         current_war_row = next(
-            (
-                row for row in self.conn.execute(
-                    """SELECT clan_tag, status, data_json, error, updated_at, attempted_at
-                       FROM current_war_cache"""
-                ).fetchall()
-                if coc_tag_key(row["clan_tag"]) == key
-            ),
+            (row for row in current_war_rows if coc_tag_key(row["clan_tag"]) == key),
             None,
         )
         current_war = self._json_object(
@@ -130,13 +131,14 @@ class FarmManagementService:
         round_row = FarmRoundService(self.db).current_round()
         round_clan = None
         if round_row is not None:
-            round_clan = self.conn.execute(
+            round_clan = row_to_dict(execute_sql(
+                self.conn,
                 """SELECT rc.*, c.score AS current_score
                    FROM farm_round_clans rc
                    JOIN farm_clans c ON c.id = rc.clan_id
-                   WHERE rc.round_id = ? AND rc.clan_id = ?""",
-                (int(round_row["id"]), int(clan["id"])),
-            ).fetchone()
+                   WHERE rc.round_id = :round_id AND rc.clan_id = :clan_id""",
+                {"round_id": int(round_row["id"]), "clan_id": int(clan["id"])},
+            ).fetchone())
 
         # 动态添加的互刷部落可能尚未进入常规 current_war_cache；此时用本轮
         # 登记时保存的官方战争摘要补足“当前部落战”，仍然不在读接口调用 COC API。
@@ -144,13 +146,14 @@ class FarmManagementService:
         current_war_updated_at = current_war_row["updated_at"] if current_war_row else None
         current_war_error = current_war_row["error"] if current_war_row else None
         if current_war is None and round_row is not None:
-            attempt = self.conn.execute(
+            attempt = row_to_dict(execute_sql(
+                self.conn,
                 """SELECT summary_json, error_message, created_at
                    FROM farm_registration_attempts
-                   WHERE round_id = ? AND clan_id = ?
+                   WHERE round_id = :round_id AND clan_id = :clan_id
                    ORDER BY id DESC LIMIT 1""",
-                (int(round_row["id"]), int(clan["id"])),
-            ).fetchone()
+                {"round_id": int(round_row["id"]), "clan_id": int(clan["id"])},
+            ).fetchone())
             current_war = self._json_object(attempt["summary_json"] if attempt else None)
             if current_war is not None:
                 current_war_source = "registration_attempt"
@@ -218,7 +221,7 @@ class FarmManagementService:
             return None
         return loaded if isinstance(loaded, dict) else None
 
-    def create_clan(self, actor: dict, payload: dict) -> sqlite3.Row:
+    def create_clan(self, actor: dict, payload: dict) -> dict:
         _assert_manager(actor)
         target = self._active_account(payload.get("account_id"))
         tag, name = self._cached_official_profile(payload.get("clan_tag"))
@@ -229,7 +232,7 @@ class FarmManagementService:
             actor_account_id=int(actor["id"]),
         )
 
-    def update_clan(self, actor: dict, clan_tag: str, payload: dict) -> sqlite3.Row:
+    def update_clan(self, actor: dict, clan_tag: str, payload: dict) -> dict:
         _assert_manager(actor)
         return self.clans.update_clan(
             clan_tag,
@@ -238,7 +241,7 @@ class FarmManagementService:
             actor_account_id=int(actor["id"]),
         )
 
-    def transfer_clan(self, actor: dict, clan_tag: str, account_id: int) -> sqlite3.Row:
+    def transfer_clan(self, actor: dict, clan_tag: str, account_id: int) -> dict:
         _assert_manager(actor)
         target = self._active_account(account_id)
         return self.clans.transfer(
@@ -247,7 +250,7 @@ class FarmManagementService:
             actor_account_id=int(actor["id"]),
         )
 
-    def _active_account(self, account_id) -> sqlite3.Row:
+    def _active_account(self, account_id) -> dict:
         try:
             row = self.accounts.get_by_id(int(account_id))
         except (TypeError, ValueError):
@@ -262,10 +265,11 @@ class FarmManagementService:
         key = coc_tag_key(clan_tag)
         if not key:
             raise ValueError("部落标签不能为空")
-        rows = self.conn.execute(
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT clan_tag, clan_name, status, data_json
-               FROM clan_profile_cache WHERE data_json IS NOT NULL"""
-        ).fetchall()
+               FROM clan_profile_cache WHERE data_json IS NOT NULL""",
+        ).fetchall()]
         for row in rows:
             if coc_tag_key(row["clan_tag"]) != key:
                 continue

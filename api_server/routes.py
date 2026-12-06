@@ -30,13 +30,22 @@ from modules.coc_sync.current_war import current_war_summary
 from modules.coc_sync.cwl_live import build_cwl_attack_reminder, build_cwl_dashboard, group_war_tags
 from modules.coc_sync.official.mapper import normalize_tag
 from modules.coc_sync.war_history import war_history_summary
-from .deps import get_repo, get_db
+from .deps import get_core_db
 from .auth import create_token, require_user
-from shared.db.connection import Database
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 from shared.service_runtime import build_system_version, get_service_runtime
 from config import CLANS, CLAN_CATEGORY_LABELS, DB_PATH, LEAGUE_COMBAT, get_farm_clans
 
 router = APIRouter(prefix="/api")
+
+
+def _fetchall_dict(conn, statement: str, parameters: dict | None = None) -> list[dict]:
+    return [row_to_dict(row) for row in execute_sql(conn, statement, parameters).fetchall()]
+
+
+def _fetchone_dict(conn, statement: str, parameters: dict | None = None) -> dict | None:
+    return row_to_dict(execute_sql(conn, statement, parameters).fetchone())
 
 
 @router.get("/ping")
@@ -51,7 +60,7 @@ def ping(request: Request):
 
 
 @router.get("/system/version")
-def system_version(request: Request, db: Database = Depends(get_db)):
+def system_version(request: Request, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回 API、调度器与 M4 Worker 的运行身份。"""
     from modules.sync_queue.config import live_resource_types, worker_enabled
 
@@ -68,8 +77,7 @@ def system_version(request: Request, db: Database = Depends(get_db)):
 
 @router.get("/members")
 def list_members(
-    repo: PlayerRepository = Depends(get_repo),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
     page: int = 1,
     page_size: int = 100,
     membership_status: str = "member",
@@ -99,7 +107,7 @@ def list_members(
     try:
         from modules.player.member_stats import member_summary_map
 
-        raw_members = repo.list_all()
+        raw_members = PlayerRepository(db.conn).list_all()
         summaries = member_summary_map(
             db.conn, [member["player_tag"] for member in raw_members]
         )
@@ -245,7 +253,12 @@ def _sort_member_items(members: list[dict], key: str, order: str) -> list[dict]:
     return [member for member, _ in present + missing]
 
 
-def _clan_operating_status(db: Database) -> tuple[dict[str, dict], dict[str, dict]]:
+def _named_in_clause(prefix: str, values: list[str]) -> tuple[str, dict[str, str]]:
+    binds = {f"{prefix}_{index}": value for index, value in enumerate(values)}
+    return ",".join(f":{key}" for key in binds), binds
+
+
+def _clan_operating_status(db: CoreDatabaseSession) -> tuple[dict[str, dict], dict[str, dict]]:
     war_status = {
         normalize_tag(row["clan_tag"]): {
             "status": row["status"],
@@ -253,10 +266,11 @@ def _clan_operating_status(db: Database) -> tuple[dict[str, dict], dict[str, dic
             "attempted_at": row["attempted_at"],
             "error": row["error"],
         }
-        for row in db.conn.execute(
+        for row in _fetchall_dict(
+            db.conn,
             """SELECT clan_tag, status, updated_at, attempted_at, error
                FROM current_war_cache"""
-        ).fetchall()
+        )
     }
     capital_status = {
         normalize_tag(row["clan_tag"]): {
@@ -268,27 +282,29 @@ def _clan_operating_status(db: Database) -> tuple[dict[str, dict], dict[str, dic
             "attempted_at": row["attempted_at"],
             "error": row["error"],
         }
-        for row in db.conn.execute(
+        for row in _fetchall_dict(
+            db.conn,
             """SELECT clan_tag, status, raid_state, weekend_start, weekend_end,
                       updated_at, attempted_at, error
                FROM capital_raid_status_cache"""
-        ).fetchall()
+        )
     }
     return war_status, capital_status
 
 
-def _clan_overview_items(db: Database) -> list[dict]:
+def _clan_overview_items(db: CoreDatabaseSession) -> list[dict]:
     """从本地 accounts 快照聚合自有部落概览。
 
     请求路径不访问 COC API；每个配置部落始终占一个固定顺序的卡片，
     即使尚未同步到成员数据，也返回空聚合而不影响其他部落。
     """
-    rows = db.conn.execute(
+    rows = _fetchall_dict(
+        db.conn,
         """SELECT account_name, town_hall_level, trophies, clan_tag, clan_role,
                   coc_raw, last_synced_at
            FROM accounts
            WHERE membership_status = 'member'"""
-    ).fetchall()
+    )
     grouped: dict[str, list] = defaultdict(list)
     for row in rows:
         tag = normalize_tag(row["clan_tag"])
@@ -373,7 +389,7 @@ def _clan_overview_items(db: Database) -> list[dict]:
 
 
 @router.get("/clan/overview")
-def clan_overview(db: Database = Depends(get_db)):
+def clan_overview(db: CoreDatabaseSession = Depends(get_core_db)):
     """返回全部已启用自有部落的轻量概览卡片。"""
     details = _clan_overview_items(db)
     summary_fields = (
@@ -391,7 +407,7 @@ def clan_overview(db: Database = Depends(get_db)):
 
 
 @router.get("/clan/overview/{clan_tag}")
-def clan_overview_detail(clan_tag: str, db: Database = Depends(get_db)):
+def clan_overview_detail(clan_tag: str, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回单个已启用自有部落的聚合详情。"""
     normalized = normalize_tag(clan_tag)
     item = next(
@@ -400,11 +416,12 @@ def clan_overview_detail(clan_tag: str, db: Database = Depends(get_db)):
     )
     if item is None:
         raise HTTPException(status_code=404, detail="部落不在允许查询的自有部落列表中")
-    profile_row = db.conn.execute(
+    profile_row = _fetchone_dict(
+        db.conn,
         """SELECT status, data_json, updated_at
-           FROM clan_profile_cache WHERE clan_tag = ?""",
-        (normalized,),
-    ).fetchone()
+           FROM clan_profile_cache WHERE clan_tag = :clan_tag""",
+        {"clan_tag": normalized},
+    )
     profile = None
     if profile_row and profile_row["data_json"]:
         try:
@@ -440,12 +457,13 @@ def _pending_current_war(clan: dict) -> dict:
     }
 
 
-def _cached_current_wars(db: Database) -> dict[str, dict]:
-    rows = db.conn.execute(
+def _cached_current_wars(db: CoreDatabaseSession) -> dict[str, dict]:
+    rows = _fetchall_dict(
+        db.conn,
         """SELECT clan_tag, status, data_json, error, updated_at, attempted_at,
                   failure_count
            FROM current_war_cache"""
-    ).fetchall()
+    )
     result = {}
     for row in rows:
         try:
@@ -463,7 +481,7 @@ def _cached_current_wars(db: Database) -> dict[str, dict]:
 
 
 @router.get("/clan/current-wars")
-def current_wars(db: Database = Depends(get_db)):
+def current_wars(db: CoreDatabaseSession = Depends(get_core_db)):
     """返回全部已启用自有部落的当前战争摘要。"""
     cached = _cached_current_wars(db)
     clans = []
@@ -497,7 +515,7 @@ def current_wars(db: Database = Depends(get_db)):
 
 
 @router.get("/clan/current-wars/{clan_tag}")
-def current_war_detail(clan_tag: str, db: Database = Depends(get_db)):
+def current_war_detail(clan_tag: str, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回单个配置部落的当前战争详情。"""
     normalized = normalize_tag(clan_tag)
     configured = next(
@@ -516,7 +534,7 @@ def current_war_detail(clan_tag: str, db: Database = Depends(get_db)):
 
 
 def _war_history_for_clans(
-    db: Database,
+    db: CoreDatabaseSession,
     configured_clans: list[dict],
     clan_tag: Optional[str] = None,
 ) -> dict:
@@ -528,12 +546,13 @@ def _war_history_for_clans(
     if selected and selected not in configured_by_tag:
         raise HTTPException(status_code=404, detail="部落不在允许查询的自有部落列表中")
 
-    rows = db.conn.execute(
+    rows = _fetchall_dict(
+        db.conn,
         """SELECT clan_tag, war_key, data_json, updated_at
            FROM war_history_cache
            WHERE status = 'war_ended'
            ORDER BY end_time DESC, war_key DESC"""
-    ).fetchall()
+    )
     counts: dict[str, int] = defaultdict(int)
     wars = []
     updated = []
@@ -582,23 +601,24 @@ def _war_history_for_clans(
 
 
 @router.get("/clan/war-history")
-def war_history(clan_tag: Optional[str] = None, db: Database = Depends(get_db)):
+def war_history(clan_tag: Optional[str] = None, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回每个自有部落最近 15 场已结束普通部落战的轻量摘要。"""
     return _war_history_for_clans(db, _enabled_clans(), clan_tag)
 
 
 def _war_history_detail_for_clan(
-    db: Database,
+    db: CoreDatabaseSession,
     configured: dict,
     war_key: str,
 ) -> dict:
     """从本地档案返回一场指定部落的已结束普通战详情。"""
     normalized = normalize_tag(configured["tag"])
-    row = db.conn.execute(
+    row = _fetchone_dict(
+        db.conn,
         """SELECT data_json FROM war_history_cache
-           WHERE clan_tag = ? AND war_key = ? AND status = 'war_ended'""",
-        (normalized, war_key),
-    ).fetchone()
+           WHERE clan_tag = :clan_tag AND war_key = :war_key AND status = 'war_ended'""",
+        {"clan_tag": normalized, "war_key": war_key},
+    )
     item = _load_json(row["data_json"]) if row else None
     if not item:
         raise HTTPException(status_code=404, detail="历史部落战不存在")
@@ -613,7 +633,7 @@ def _war_history_detail_for_clan(
 
 
 @router.get("/clan/war-history/{clan_tag}/{war_key}")
-def war_history_detail(clan_tag: str, war_key: str, db: Database = Depends(get_db)):
+def war_history_detail(clan_tag: str, war_key: str, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回一场已归档普通部落战的完整详情。"""
     normalized = normalize_tag(clan_tag)
     configured = next(
@@ -639,19 +659,20 @@ def _valid_period(value: str) -> bool:
         return False
 
 
-def _cwl_live_teams(db: Database, period: str) -> list[dict]:
-    rows = db.conn.execute(
+def _cwl_live_teams(db: CoreDatabaseSession, period: str) -> list[dict]:
+    rows = _fetchall_dict(
+        db.conn,
         """SELECT period, team_index, team_alias, team_name, clan_tag,
                   category, member_count, league_level, leader
            FROM league_teams
-           WHERE period = ? AND category IN ('combat', 'shell')
+           WHERE period = :period AND category IN ('combat', 'shell')
            ORDER BY team_index""",
-        (period,),
-    ).fetchall()
+        {"period": period},
+    )
     management = _cwl_roster_team_metadata(db, period)
     result = []
     for row in rows:
-        item = dict(row)
+        item = row
         item["clan_tag"] = normalize_tag(item.get("clan_tag"))
         metadata = management.get(item["clan_tag"], {})
         item["leader_name"] = (
@@ -673,11 +694,12 @@ def _load_json(value: str | None) -> dict | None:
         return None
 
 
-def _cwl_roster_team_metadata(db: Database, period: str) -> dict[str, dict]:
-    row = db.conn.execute(
-        "SELECT data_json FROM cwl_roster_snapshots WHERE period = ? AND is_active = 1",
-        (period,),
-    ).fetchone()
+def _cwl_roster_team_metadata(db: CoreDatabaseSession, period: str) -> dict[str, dict]:
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT data_json FROM cwl_roster_snapshots WHERE period = :period AND is_active = 1",
+        {"period": period},
+    )
     roster = _load_json(row["data_json"] if row else None) or {}
     return {
         normalize_tag(team.get("clan_tag")): team
@@ -686,23 +708,25 @@ def _cwl_roster_team_metadata(db: Database, period: str) -> dict[str, dict]:
     }
 
 
-def _cwl_live_group_row(db: Database, period: str, clan_tag: str) -> dict | None:
-    row = db.conn.execute(
-        "SELECT * FROM cwl_live_group_cache WHERE period = ? AND clan_tag = ?",
-        (period, clan_tag),
-    ).fetchone()
-    return dict(row) if row else None
+def _cwl_live_group_row(db: CoreDatabaseSession, period: str, clan_tag: str) -> dict | None:
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM cwl_live_group_cache WHERE period = :period AND clan_tag = :clan_tag",
+        {"period": period, "clan_tag": clan_tag},
+    )
+    return row
 
 
-def _cwl_live_wars(db: Database, group: dict) -> dict[str, dict]:
+def _cwl_live_wars(db: CoreDatabaseSession, group: dict) -> dict[str, dict]:
     war_tags = group_war_tags(group)
     if not war_tags:
         return {}
-    placeholders = ",".join("?" for _ in war_tags)
-    rows = db.conn.execute(
+    placeholders, binds = _named_in_clause("war_tag", war_tags)
+    rows = _fetchall_dict(
+        db.conn,
         f"SELECT war_tag, data_json FROM cwl_live_war_cache WHERE war_tag IN ({placeholders})",
-        war_tags,
-    ).fetchall()
+        binds,
+    )
     result = {}
     for row in rows:
         data = _load_json(row["data_json"])
@@ -739,14 +763,15 @@ def _pending_cwl_summary(team: dict, cache: dict | None = None) -> dict:
     }
 
 
-def _cwl_live_available_periods(db: Database) -> list[dict]:
+def _cwl_live_available_periods(db: CoreDatabaseSession) -> list[dict]:
     """返回当前月份，以及原始档案已完成校验的历史月份。
 
     ``raw_status`` 由调度器/补档流程在逐场战争全部封存后写入。列表接口只读这项
     持久化完整性结论，不能为了生成月份选择器重复解析全部历史战争 JSON。
     """
     current = _current_cwl_live_period()
-    rows = db.conn.execute(
+    rows = _fetchall_dict(
+        db.conn,
         """SELECT lt.period,
                   COUNT(*) AS team_count,
                   SUM(CASE WHEN cache.raw_status = 'complete' THEN 1 ELSE 0 END)
@@ -757,7 +782,7 @@ def _cwl_live_available_periods(db: Database) -> list[dict]:
            WHERE lt.category IN ('combat', 'shell')
            GROUP BY lt.period
            ORDER BY lt.period DESC"""
-    ).fetchall()
+    )
 
     result = [
         {"period": current, "label": f"{current[:4]}年{int(current[5:])}月", "current": True}
@@ -773,7 +798,7 @@ def _cwl_live_available_periods(db: Database) -> list[dict]:
 
 
 def _build_cwl_live_summary(
-    db: Database,
+    db: CoreDatabaseSession,
     period: str,
     teams: list[dict] | None = None,
 ) -> dict:
@@ -811,7 +836,7 @@ def _build_cwl_live_summary(
 
 
 @router.get("/clan/cwl-live")
-def cwl_live(period: Optional[str] = None, db: Database = Depends(get_db)):
+def cwl_live(period: Optional[str] = None, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回当月联赛参赛部落卡片；只读本地缓存。"""
     selected_period = period or _current_cwl_live_period()
     if not _valid_period(selected_period):
@@ -819,7 +844,7 @@ def cwl_live(period: Optional[str] = None, db: Database = Depends(get_db)):
     return _build_cwl_live_summary(db, selected_period)
 
 
-def _build_cwl_check_in(db: Database, period: str, teams: list[dict]) -> dict:
+def _build_cwl_check_in(db: CoreDatabaseSession, period: str, teams: list[dict]) -> dict:
     """从指定月度队伍和共享缓存组装联赛点名，供旧接口与联盟接口复用。"""
     items = []
     updated = []
@@ -877,18 +902,19 @@ def _build_cwl_check_in(db: Database, period: str, teams: list[dict]) -> dict:
 
 
 @router.get("/clan/cwl-check-in")
-def cwl_check_in(db: Database = Depends(get_db)):
+def cwl_check_in(db: CoreDatabaseSession = Depends(get_core_db)):
     """返回当月各队当前未出刀成员及此前已结束场次漏刀记录。"""
     period = _current_cwl_live_period()
     return _build_cwl_check_in(db, period, _cwl_live_teams(db, period))
 
 
-def _active_cwl_roster_snapshot(db: Database, period: str) -> dict | None:
-    row = db.conn.execute(
-        "SELECT * FROM cwl_roster_snapshots WHERE period = ? AND is_active = 1",
-        (period,),
-    ).fetchone()
-    return dict(row) if row else None
+def _active_cwl_roster_snapshot(db: CoreDatabaseSession, period: str) -> dict | None:
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM cwl_roster_snapshots WHERE period = :period AND is_active = 1",
+        {"period": period},
+    )
+    return row
 
 
 def _cwl_assembly_item(team: dict, cache: dict | None) -> dict:
@@ -919,15 +945,16 @@ def _cwl_assembly_item(team: dict, cache: dict | None) -> dict:
     }
 
 
-def _build_cwl_assembly(db: Database, period: str, teams: list[dict]) -> dict:
+def _build_cwl_assembly(db: CoreDatabaseSession, period: str, teams: list[dict]) -> dict:
     """从指定月度队伍和共享缓存组装联赛集结汇总。"""
     snapshot = _active_cwl_roster_snapshot(db, period)
     caches = {
-        normalize_tag(row["clan_tag"]): dict(row)
-        for row in db.conn.execute(
-            "SELECT * FROM cwl_assembly_cache WHERE period = ?",
-            (period,),
-        ).fetchall()
+        normalize_tag(row["clan_tag"]): row
+        for row in _fetchall_dict(
+            db.conn,
+            "SELECT * FROM cwl_assembly_cache WHERE period = :period",
+            {"period": period},
+        )
     }
     items = [_cwl_assembly_item(team, caches.get(team.get("clan_tag"))) for team in teams]
     updated = [item["updated_at"] for item in items if item.get("updated_at")]
@@ -959,14 +986,14 @@ def _build_cwl_assembly(db: Database, period: str, teams: list[dict]) -> dict:
 
 
 @router.get("/clan/cwl-assembly")
-def cwl_assembly(db: Database = Depends(get_db)):
+def cwl_assembly(db: CoreDatabaseSession = Depends(get_core_db)):
     """返回当月联赛集结检查的部落汇总；只读本地缓存。"""
     period = _current_cwl_live_period()
     return _build_cwl_assembly(db, period, _cwl_live_teams(db, period))
 
 
 def _build_cwl_assembly_detail(
-    db: Database,
+    db: CoreDatabaseSession,
     period: str,
     clan_tag: str,
     teams: list[dict],
@@ -979,11 +1006,12 @@ def _build_cwl_assembly_detail(
     if team is None:
         raise HTTPException(status_code=404, detail="部落不在当月联赛队伍列表中")
     snapshot = _active_cwl_roster_snapshot(db, period)
-    row = db.conn.execute(
-        "SELECT * FROM cwl_assembly_cache WHERE period = ? AND clan_tag = ?",
-        (period, normalized),
-    ).fetchone()
-    cache = dict(row) if row else None
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM cwl_assembly_cache WHERE period = :period AND clan_tag = :clan_tag",
+        {"period": period, "clan_tag": normalized},
+    )
+    cache = row
     result = _cwl_assembly_item(team, cache)
     payload = _load_json((cache or {}).get("data_json")) or {}
     result.update({
@@ -998,7 +1026,7 @@ def _build_cwl_assembly_detail(
 
 
 @router.get("/clan/cwl-assembly/{clan_tag}")
-def cwl_assembly_detail(clan_tag: str, db: Database = Depends(get_db)):
+def cwl_assembly_detail(clan_tag: str, db: CoreDatabaseSession = Depends(get_core_db)):
     """返回当月单个联赛部落的集结详情。"""
     period = _current_cwl_live_period()
     return _build_cwl_assembly_detail(
@@ -1011,7 +1039,7 @@ def cwl_live_detail(
     clan_tag: str,
     period: Optional[str] = None,
     round: Optional[int] = None,
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
     view: Optional[str] = None,
 ):
     """按需返回单个自有联赛部落的战斗日或联赛总览。"""
@@ -1026,7 +1054,7 @@ def cwl_live_detail(
 
 
 def _build_cwl_live_detail(
-    db: Database,
+    db: CoreDatabaseSession,
     clan_tag: str,
     selected_period: str,
     *,
@@ -1157,22 +1185,33 @@ def _max_fetched_at(conn, table: str, column: str, values: list) -> Optional[str
     用于前端展示「数据更新于」信息。
     fetched_at 可能包含非时间戳标记（如 "local_json"），需过滤掉。
     """
-    placeholders = ",".join("?" for _ in values)
-    row = conn.execute(
+    if not values:
+        return None
+    # Identifiers are internal call-site constants; values remain bound parameters.
+    if table != "league_results" or column != "period":
+        raise ValueError("unsupported fetched_at lookup")
+    placeholders, binds = _named_in_clause("period", values)
+    rows = _fetchall_dict(
+        conn,
         f"""SELECT fetched_at FROM {table}
-            WHERE {column} IN ({placeholders})
-              AND fetched_at IS NOT NULL
-              AND fetched_at GLOB '[0-9][0-9][0-9][0-9]-*'
-            ORDER BY fetched_at DESC LIMIT 1""",
-        values,
-    ).fetchone()
-    return row["fetched_at"] if row else None
+            WHERE {column} IN ({placeholders}) AND fetched_at IS NOT NULL""",
+        binds,
+    )
+    timestamps = [
+        str(row["fetched_at"])
+        for row in rows
+        if isinstance(row["fetched_at"], str)
+        and len(row["fetched_at"]) >= 5
+        and row["fetched_at"][:4].isdigit()
+        and row["fetched_at"][4] == "-"
+    ]
+    return max(timestamps, default=None)
 
 
 @router.get("/clan/league-stats")
 def league_stats(
     period: Optional[str] = None,
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """获取联赛战绩统计（滚动窗口三星率）。
 
@@ -1199,22 +1238,24 @@ def league_stats(
         return {"stats": [], "period": period}
 
     # ── 1. 查询当月战营成员 ──
-    member_rows = conn.execute(
+    member_rows = _fetchall_dict(
+        conn,
         """SELECT a.player_tag, a.account_name, a.town_hall_level
            FROM registrations r
            JOIN accounts a ON a.account_name = r.account_name
-           WHERE r.period = ?
-             AND r.account_type = ?
+           WHERE r.period = :period
+             AND r.account_type = :account_type
            ORDER BY a.account_name""",
-        (period, LEAGUE_COMBAT),
-    ).fetchall()
+        {"period": period, "account_type": LEAGUE_COMBAT},
+    )
 
     if not member_rows:
         return {"stats": [], "period": period}
 
     # ── 2. LEFT JOIN 查询 league_results 表中所有相关月份的数据 ──
-    placeholders = ",".join("?" for _ in all_months)
-    lr_rows = conn.execute(
+    placeholders, binds = _named_in_clause("period", all_months)
+    lr_rows = _fetchall_dict(
+        conn,
         f"""SELECT lr.player_tag, lr.period, lr.attacks, lr.offense_3stars,
                    lr.defense_3stars, lr.defense_total
             FROM league_results lr
@@ -1223,10 +1264,10 @@ def league_stats(
                   SELECT a.player_tag
                   FROM registrations r
                   JOIN accounts a ON a.account_name = r.account_name
-                  WHERE r.period = ? AND r.account_type = ?
+                  WHERE r.period = :member_period AND r.account_type = :account_type
               )""",
-        (*all_months, period, LEAGUE_COMBAT),
-    ).fetchall()
+        {**binds, "member_period": period, "account_type": LEAGUE_COMBAT},
+    )
 
     # ── 3. 按 player_tag 分组聚合 ──
     # 每个窗口累计值
@@ -1312,44 +1353,48 @@ def league_stats(
 # ── 部落战战绩统计 ──────────────────────────────────────────────
 
 
-def _war_stats_for_clan(db: Database, configured: dict) -> dict:
+def _war_stats_for_clan(db: CoreDatabaseSession, configured: dict) -> dict:
     """从本地事实表计算一个已授权战营部落的固定窗口战绩。"""
     conn = db.conn
     selected = normalize_tag(configured["tag"])
 
-    member_rows = conn.execute(
+    member_rows = _fetchall_dict(
+        conn,
         """SELECT player_tag, account_name, town_hall_level
            FROM accounts
-           WHERE clan_tag = ? AND COALESCE(membership_status, 'member') != 'left'
+           WHERE clan_tag = :clan_tag AND COALESCE(membership_status, 'member') != 'left'
            ORDER BY account_name""",
-        (selected,),
-    ).fetchall()
-    history_rows = conn.execute(
+        {"clan_tag": selected},
+    )
+    history_rows = _fetchall_dict(
+        conn,
         """SELECT war_key, updated_at FROM war_history_cache
-           WHERE clan_tag = ? AND status = 'war_ended'
+           WHERE clan_tag = :clan_tag AND status = 'war_ended'
            ORDER BY end_time DESC, war_key DESC LIMIT 45""",
-        (selected,),
-    ).fetchall()
+        {"clan_tag": selected},
+    )
     windows = {"5": [row["war_key"] for row in history_rows[:5]],
                "15": [row["war_key"] for row in history_rows[:15]],
                "45": [row["war_key"] for row in history_rows]}
     member_tags = [row["player_tag"] for row in member_rows]
     facts_by_player: dict[str, dict[str, dict]] = defaultdict(dict)
     if member_tags and history_rows:
-        member_placeholders = ",".join("?" for _ in member_tags)
-        key_placeholders = ",".join("?" for _ in history_rows)
-        fact_rows = conn.execute(
+        member_placeholders, member_binds = _named_in_clause("player_tag", member_tags)
+        history_keys = [row["war_key"] for row in history_rows]
+        key_placeholders, key_binds = _named_in_clause("war_key", history_keys)
+        fact_rows = _fetchall_dict(
+            conn,
             f"""SELECT player_tag, war_key, offense_effective_attacks,
                        offense_effective_3stars, defense_effective_attacks,
                        defense_effective_3stars
                 FROM member_war_facts
-                WHERE clan_tag = ? AND status = 'war_ended'
+                WHERE clan_tag = :clan_tag AND status = 'war_ended'
                   AND player_tag IN ({member_placeholders})
                   AND war_key IN ({key_placeholders})""",
-            (selected, *member_tags, *(row["war_key"] for row in history_rows)),
-        ).fetchall()
+            {"clan_tag": selected, **member_binds, **key_binds},
+        )
         for row in fact_rows:
-            facts_by_player[row["player_tag"]][row["war_key"]] = dict(row)
+            facts_by_player[row["player_tag"]][row["war_key"]] = row
 
     def _aggregate(player_tag: str, keys: list[str]) -> dict[str, int]:
         facts = facts_by_player.get(player_tag, {})
@@ -1392,7 +1437,7 @@ def _war_stats_for_clan(db: Database, configured: dict) -> dict:
 @router.get("/clan/war-stats")
 def war_stats(
     clan_tag: Optional[str] = None,
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """按配置中的战营标签返回固定战争窗口战绩；旧入口保留兼容。"""
     configured_clans = _enabled_clans()
@@ -1417,13 +1462,14 @@ def war_stats(
 # ── 互刷部落配置 ──────────────────────────────────────────────
 
 
-def _farm_config_for_clans(db: Database, configured_clans: list[dict]) -> dict:
+def _farm_config_for_clans(db: CoreDatabaseSession, configured_clans: list[dict]) -> dict:
     """从本地缓存组装指定互刷部落，供旧接口和联盟范围接口复用。"""
     conn = db.conn
-    rows = conn.execute(
+    rows = _fetchall_dict(
+        conn,
         "SELECT clan_tag, clan_name, category, member_count, stats_json, updated_at "
         "FROM farm_stats"
-    ).fetchall()
+    )
     rows_by_tag = {canonical_tag(row["clan_tag"]): row for row in rows}
     management = farm_management_by_clan(
         conn, [clan["tag"] for clan in configured_clans]
@@ -1457,7 +1503,8 @@ def _farm_config_for_clans(db: Database, configured_clans: list[dict]) -> dict:
     has_fill_accounts = any(item["fill_accounts"] for item in management.values())
     fill_updated = None
     if has_fill_accounts:
-        fill_updated = conn.execute(
+        fill_updated = execute_sql(
+            conn,
             "SELECT MAX(updated_at) FROM farm_fill_accounts WHERE status = 'active'"
         ).fetchone()[0]
     configured_keys = {
@@ -1468,10 +1515,11 @@ def _farm_config_for_clans(db: Database, configured_clans: list[dict]) -> dict:
     member_updated = max(
         (
             row["last_synced_at"]
-            for row in conn.execute(
+            for row in _fetchall_dict(
+                conn,
                 """SELECT clan_tag, last_synced_at FROM accounts
                    WHERE COALESCE(membership_status, 'member') = 'member'"""
-            ).fetchall()
+            )
             if canonical_tag(row["clan_tag"]) in configured_keys
             and row["last_synced_at"]
         ),
@@ -1495,7 +1543,7 @@ def _farm_config_for_clans(db: Database, configured_clans: list[dict]) -> dict:
 
 
 @router.get("/clan/farm-config")
-def farm_config(db: Database = Depends(get_db)):
+def farm_config(db: CoreDatabaseSession = Depends(get_core_db)):
     """获取所有互刷部落的配置及清退辅助名单。
 
     战争配置从 farm_stats 缓存读取；填坑号和不活跃名单只读本地事实表。
@@ -1535,7 +1583,7 @@ def _wechat_code2openid(code: str) -> str:
 
 
 @router.post("/wechat/login")
-def wechat_login(payload: dict, db: Database = Depends(get_db)):
+def wechat_login(payload: dict, db: CoreDatabaseSession = Depends(get_core_db)):
     """微信登录。
 
     入参：{ "code": "微信 wx.login() 返回的 code" }
@@ -1548,55 +1596,55 @@ def wechat_login(payload: dict, db: Database = Depends(get_db)):
         raise HTTPException(status_code=400, detail="缺少 code 参数")
 
     openid = _wechat_code2openid(code)
-    conn = db.conn
-
-    # 查已有用户
-    row = conn.execute("SELECT * FROM wechat_users WHERE openid = ?", (openid,)).fetchone()
-
-    if row:
-        token = create_token(openid, row["role"])
-        return {
-            "token": token,
-            "user": {
-                "openid": row["openid"],
-                "nickname": row["nickname"],
-                "role": row["role"],
-                "account_name": row["account_name"],
-                "player_tag": row["player_tag"],
-            },
-        }
-
-    # 新用户：插入记录
+    # 微信网络请求在事务外完成；账号读取/幂等创建使用同一个短事务。
     from shared.db.connection import now_iso
     now = now_iso()
-    conn.execute(
-        "INSERT INTO wechat_users (openid, role, created_at, updated_at) VALUES (?, 'member', ?, ?)",
-        (openid, now, now),
-    )
-    conn.commit()
+    with transaction_scope(db.conn):
+        row = _fetchone_dict(
+            db.conn,
+            "SELECT * FROM wechat_users WHERE openid = :openid",
+            {"openid": openid},
+        )
+        if row is None:
+            execute_sql(
+                db.conn,
+                """INSERT INTO wechat_users (openid, role, created_at, updated_at)
+                   VALUES (:openid, 'member', :now, :now)
+                   ON CONFLICT(openid) DO NOTHING""",
+                {"openid": openid, "now": now},
+            )
+            # A concurrent login may have created the same openid first.
+            row = _fetchone_dict(
+                db.conn,
+                "SELECT * FROM wechat_users WHERE openid = :openid",
+                {"openid": openid},
+            )
 
-    token = create_token(openid, "member")
+    token = create_token(openid, row["role"])
     return {
         "token": token,
         "user": {
-            "openid": openid,
-            "nickname": None,
-            "role": "member",
-            "account_name": None,
-            "player_tag": None,
+            "openid": row["openid"],
+            "nickname": row["nickname"],
+            "role": row["role"],
+            "account_name": row["account_name"],
+            "player_tag": row["player_tag"],
         },
     }
 
 
 @router.get("/wechat/me")
-def wechat_me(user: dict = Depends(require_user), db: Database = Depends(get_db)):
+def wechat_me(user: dict = Depends(require_user), db: CoreDatabaseSession = Depends(get_core_db)):
     """获取当前用户信息。
 
     需要登录（Authorization: Bearer <token>）。
     """
     openid = user["openid"]
-    conn = db.conn
-    row = conn.execute("SELECT * FROM wechat_users WHERE openid = ?", (openid,)).fetchone()
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM wechat_users WHERE openid = :openid",
+        {"openid": openid},
+    )
     if not row:
         raise HTTPException(status_code=404, detail="用户不存在")
     return {
@@ -1614,7 +1662,7 @@ def wechat_me(user: dict = Depends(require_user), db: Database = Depends(get_db)
 def update_wechat_profile(
     payload: dict,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """更新当前用户主动填写的小程序昵称。
 
@@ -1631,22 +1679,27 @@ def update_wechat_profile(
     if any(ord(char) < 32 for char in nickname):
         raise HTTPException(status_code=400, detail="昵称包含不支持的字符")
 
-    conn = db.conn
-    row = conn.execute(
-        "SELECT * FROM wechat_users WHERE openid = ?", (user["openid"],),
-    ).fetchone()
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM wechat_users WHERE openid = :openid",
+        {"openid": user["openid"]},
+    )
     if row is None:
         raise HTTPException(status_code=404, detail="用户不存在，请先登录")
 
     from shared.db.connection import now_iso
-    with conn:
-        conn.execute(
-            "UPDATE wechat_users SET nickname = ?, updated_at = ? WHERE openid = ?",
-            (nickname, now_iso(), user["openid"]),
+    with transaction_scope(db.conn):
+        execute_sql(
+            db.conn,
+            "UPDATE wechat_users SET nickname = :nickname, updated_at = :updated_at "
+            "WHERE openid = :openid",
+            {"nickname": nickname, "updated_at": now_iso(), "openid": user["openid"]},
         )
-    row = conn.execute(
-        "SELECT * FROM wechat_users WHERE openid = ?", (user["openid"],),
-    ).fetchone()
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM wechat_users WHERE openid = :openid",
+        {"openid": user["openid"]},
+    )
     return {
         "success": True,
         "user": {
@@ -1661,7 +1714,11 @@ def update_wechat_profile(
 
 
 @router.post("/wechat/bind")
-def wechat_bind(payload: dict, user: dict = Depends(require_user), db: Database = Depends(get_db)):
+def wechat_bind(
+    payload: dict,
+    user: dict = Depends(require_user),
+    db: CoreDatabaseSession = Depends(get_core_db),
+):
     """绑定游戏账号。
 
     入参（可传一个或两个）：
@@ -1675,34 +1732,42 @@ def wechat_bind(payload: dict, user: dict = Depends(require_user), db: Database 
     if not account_name and not player_tag:
         raise HTTPException(status_code=400, detail="至少需要 account_name 或 player_tag")
 
-    conn = db.conn
-
     # 查用户是否存在
-    row = conn.execute("SELECT * FROM wechat_users WHERE openid = ?", (openid,)).fetchone()
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM wechat_users WHERE openid = :openid",
+        {"openid": openid},
+    )
     if not row:
         raise HTTPException(status_code=404, detail="用户不存在，请先登录")
 
     from shared.db.connection import now_iso
     now = now_iso()
 
-    # 构建 UPDATE 语句（只更新传入的字段）
+    # 只更新本次传入的字段。
     sets = []
-    params = []
+    params = {"updated_at": now, "openid": openid}
     if account_name is not None:
-        sets.append("account_name = ?")
-        params.append(account_name)
+        sets.append("account_name = :account_name")
+        params["account_name"] = account_name
     if player_tag is not None:
-        sets.append("player_tag = ?")
-        params.append(player_tag)
-    sets.append("updated_at = ?")
-    params.append(now)
-    params.append(openid)
+        sets.append("player_tag = :player_tag")
+        params["player_tag"] = player_tag
+    sets.append("updated_at = :updated_at")
 
-    conn.execute(f"UPDATE wechat_users SET {', '.join(sets)} WHERE openid = ?", params)
-    conn.commit()
+    with transaction_scope(db.conn):
+        execute_sql(
+            db.conn,
+            f"UPDATE wechat_users SET {', '.join(sets)} WHERE openid = :openid",
+            params,
+        )
 
     # 返回更新后的用户信息
-    row = conn.execute("SELECT * FROM wechat_users WHERE openid = ?", (openid,)).fetchone()
+    row = _fetchone_dict(
+        db.conn,
+        "SELECT * FROM wechat_users WHERE openid = :openid",
+        {"openid": openid},
+    )
     return {
         "success": True,
         "user": {

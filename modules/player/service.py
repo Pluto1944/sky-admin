@@ -140,7 +140,10 @@ class PlayerService:
 
     def list_members_by_clan(self, clan_tags) -> list[dict]:
         """查当前归属于给定部落集合的真实账号（退部对账的候选来源）。"""
-        return self.repo.list_by_clan_tags(clan_tags)
+        # A Core read autobegins a transaction. Close this snapshot before callers
+        # perform per-player network lookups (for example, leave reconciliation).
+        with self.transaction(write=False):
+            return self.repo.list_by_clan_tags(clan_tags)
 
     def mark_left_alliance(
         self, player_tag: str, new_clan_tag: str | None = None,

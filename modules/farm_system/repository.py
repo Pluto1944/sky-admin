@@ -2,36 +2,42 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Any
 
 from shared.db.connection import Database, now_iso
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .security import normalize_username
 from .tags import coc_tag_key
 
 
 class FarmAccountRepository:
-    def __init__(self, db: Database):
+    """Independent farm-account persistence over either supported SQL connection."""
+
+    def __init__(self, db: Database | CoreDatabaseSession):
         self.db = db
         self.conn = db.conn
 
-    def get_by_id(self, account_id: int) -> sqlite3.Row | None:
-        return self.conn.execute(
-            "SELECT * FROM farm_auth_accounts WHERE id = ?",
-            (int(account_id),),
-        ).fetchone()
+    def get_by_id(self, account_id: int) -> dict | None:
+        return row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_auth_accounts WHERE id = :account_id",
+            {"account_id": int(account_id)},
+        ).fetchone())
 
-    def get_by_username(self, username: str) -> sqlite3.Row | None:
-        return self.conn.execute(
-            "SELECT * FROM farm_auth_accounts WHERE username = ?",
-            (normalize_username(username),),
-        ).fetchone()
+    def get_by_username(self, username: str) -> dict | None:
+        return row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_auth_accounts WHERE username = :username",
+            {"username": normalize_username(username)},
+        ).fetchone())
 
-    def list_accounts(self) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT * FROM farm_auth_accounts ORDER BY id"
-        ).fetchall()
+    def list_accounts(self) -> list[dict]:
+        return [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
+            "SELECT * FROM farm_auth_accounts ORDER BY id",
+        ).fetchall()]
 
     def create_account(
         self,
@@ -41,7 +47,7 @@ class FarmAccountRepository:
         password_hash: str,
         role: str = "member",
         actor_account_id: int | None = None,
-    ) -> sqlite3.Row:
+    ) -> dict:
         normalized = normalize_username(username)
         display = str(display_name or "").strip()
         if not display or len(display) > 80:
@@ -49,15 +55,22 @@ class FarmAccountRepository:
         if role not in {"creator", "admin", "member"}:
             raise ValueError("无效的互刷账号角色")
         now = now_iso()
-        with self.db.transaction(write=True):
-            cursor = self.conn.execute(
+        with transaction_scope(self.conn):
+            inserted = row_to_dict(execute_sql(
+                self.conn,
                 """INSERT INTO farm_auth_accounts
                    (username, display_name, password_hash, role, status,
                     token_version, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'active', 1, ?, ?)""",
-                (normalized, display, password_hash, role, now, now),
-            )
-            account_id = int(cursor.lastrowid)
+                   VALUES (:username, :display_name, :password_hash, :role,
+                           'active', 1, :created_at, :updated_at)
+                   RETURNING id""",
+                {
+                    "username": normalized, "display_name": display,
+                    "password_hash": password_hash, "role": role,
+                    "created_at": now, "updated_at": now,
+                },
+            ).fetchone())
+            account_id = int(inserted["id"])
             self._audit(
                 actor_account_id=actor_account_id,
                 action="account.created",
@@ -71,12 +84,15 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号创建后无法读取")
         return row
 
-    def mark_login(self, account_id: int) -> sqlite3.Row:
+    def mark_login(self, account_id: int) -> dict:
         now = now_iso()
-        with self.db.transaction(write=True):
-            self.conn.execute(
-                "UPDATE farm_auth_accounts SET last_login_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, int(account_id)),
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
+                """UPDATE farm_auth_accounts
+                   SET last_login_at = :now, updated_at = :now
+                   WHERE id = :account_id""",
+                {"now": now, "account_id": int(account_id)},
             )
         row = self.get_by_id(account_id)
         if row is None:
@@ -89,18 +105,23 @@ class FarmAccountRepository:
         password_hash: str,
         *,
         actor_account_id: int | None = None,
-    ) -> sqlite3.Row:
+    ) -> dict:
         row = self.get_by_id(account_id)
         if row is None:
             raise LookupError("互刷账号不存在")
         now = now_iso()
         next_version = int(row["token_version"]) + 1
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET password_hash = ?, token_version = ?, updated_at = ?
-                   WHERE id = ?""",
-                (password_hash, next_version, now, int(account_id)),
+                   SET password_hash = :password_hash, token_version = :token_version,
+                       updated_at = :updated_at
+                   WHERE id = :account_id""",
+                {
+                    "password_hash": password_hash, "token_version": next_version,
+                    "updated_at": now, "account_id": int(account_id),
+                },
             )
             self._audit(
                 actor_account_id=actor_account_id or int(account_id),
@@ -122,19 +143,24 @@ class FarmAccountRepository:
         password_hash: str,
         *,
         actor_account_id: int | None = None,
-    ) -> sqlite3.Row:
+    ) -> dict:
         """管理员重置密码并使该账号的全部旧令牌失效。"""
         row = self.get_by_id(account_id)
         if row is None:
             raise LookupError("互刷账号不存在")
         now = now_iso()
         next_version = int(row["token_version"]) + 1
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET password_hash = ?, token_version = ?, updated_at = ?
-                   WHERE id = ?""",
-                (password_hash, next_version, now, int(account_id)),
+                   SET password_hash = :password_hash, token_version = :token_version,
+                       updated_at = :updated_at
+                   WHERE id = :account_id""",
+                {
+                    "password_hash": password_hash, "token_version": next_version,
+                    "updated_at": now, "account_id": int(account_id),
+                },
             )
             self._audit(
                 actor_account_id=actor_account_id,
@@ -156,7 +182,7 @@ class FarmAccountRepository:
         status: str,
         *,
         actor_account_id: int | None = None,
-    ) -> sqlite3.Row:
+    ) -> dict:
         """启用或停用账号；状态变化总是使旧令牌失效。"""
         if status not in {"active", "disabled"}:
             raise ValueError("无效的互刷账号状态")
@@ -167,12 +193,17 @@ class FarmAccountRepository:
             return row
         now = now_iso()
         next_version = int(row["token_version"]) + 1
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET status = ?, token_version = ?, updated_at = ?
-                   WHERE id = ?""",
-                (status, next_version, now, int(account_id)),
+                   SET status = :status, token_version = :token_version,
+                       updated_at = :updated_at
+                   WHERE id = :account_id""",
+                {
+                    "status": status, "token_version": next_version,
+                    "updated_at": now, "account_id": int(account_id),
+                },
             )
             self._audit(
                 actor_account_id=actor_account_id,
@@ -196,7 +227,7 @@ class FarmAccountRepository:
         role: str | None = None,
         status: str | None = None,
         actor_account_id: int | None = None,
-    ) -> sqlite3.Row:
+    ) -> dict:
         row = self.get_by_id(account_id)
         if row is None:
             raise LookupError("互刷账号不存在")
@@ -218,12 +249,18 @@ class FarmAccountRepository:
         ):
             return row
         now = now_iso()
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET display_name = ?, role = ?, status = ?, token_version = ?, updated_at = ?
-                   WHERE id = ?""",
-                (next_display, next_role, next_status, next_version, now, int(account_id)),
+                   SET display_name = :display_name, role = :role, status = :status,
+                       token_version = :token_version, updated_at = :updated_at
+                   WHERE id = :account_id""",
+                {
+                    "display_name": next_display, "role": next_role,
+                    "status": next_status, "token_version": next_version,
+                    "updated_at": now, "account_id": int(account_id),
+                },
             )
             self._audit(
                 actor_account_id=actor_account_id,
@@ -245,7 +282,7 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号更新后无法读取")
         return updated
 
-    def transfer_creator(self, from_account_id: int, to_account_id: int) -> tuple[sqlite3.Row, sqlite3.Row]:
+    def transfer_creator(self, from_account_id: int, to_account_id: int) -> tuple[dict, dict]:
         """原子转移唯一超级管理员；受控运维脚本专用。"""
         source = self.get_by_id(from_account_id)
         target = self.get_by_id(to_account_id)
@@ -258,18 +295,22 @@ class FarmAccountRepository:
         if target["status"] != "active":
             raise ValueError("新超级管理员账号必须处于启用状态")
         now = now_iso()
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET role = 'admin', token_version = token_version + 1, updated_at = ?
-                   WHERE id = ?""",
-                (now, int(source["id"])),
+                   SET role = 'admin', token_version = token_version + 1,
+                       updated_at = :updated_at
+                   WHERE id = :account_id""",
+                {"updated_at": now, "account_id": int(source["id"])},
             )
-            self.conn.execute(
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET role = 'creator', token_version = token_version + 1, updated_at = ?
-                   WHERE id = ?""",
-                (now, int(target["id"])),
+                   SET role = 'creator', token_version = token_version + 1,
+                       updated_at = :updated_at
+                   WHERE id = :account_id""",
+                {"updated_at": now, "account_id": int(target["id"])},
             )
             self._audit(
                 actor_account_id=int(source["id"]),
@@ -286,28 +327,34 @@ class FarmAccountRepository:
             raise RuntimeError("超级管理员转移后无法读取账号")
         return old_creator, new_creator
 
-    def initialize_creator(self, account_id: int) -> sqlite3.Row:
+    def initialize_creator(self, account_id: int) -> dict:
         """Promote one active account when no active creator exists."""
         target = self.get_by_id(account_id)
         if target is None:
             raise LookupError("超级管理员账号不存在")
         if target["status"] != "active":
             raise ValueError("超级管理员账号必须处于启用状态")
-        current = self.conn.execute(
+        current = row_to_dict(execute_sql(
+            self.conn,
             """SELECT id FROM farm_auth_accounts
-               WHERE role='creator' AND status='active' LIMIT 1"""
-        ).fetchone()
+               WHERE role='creator' AND status='active' LIMIT 1""",
+        ).fetchone())
         if current is not None:
             if int(current["id"]) == int(target["id"]):
                 return target
             raise ValueError("已经存在有效超级管理员，请使用超级管理员转移命令")
         now = now_iso()
         next_version = int(target["token_version"]) + 1
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_auth_accounts
-                   SET role='creator', token_version=?, updated_at=? WHERE id=?""",
-                (next_version, now, int(target["id"])),
+                   SET role='creator', token_version=:token_version,
+                       updated_at=:updated_at WHERE id=:account_id""",
+                {
+                    "token_version": next_version, "updated_at": now,
+                    "account_id": int(target["id"]),
+                },
             )
             self._audit(
                 actor_account_id=int(target["id"]),
@@ -334,52 +381,68 @@ class FarmAccountRepository:
         after: dict[str, Any] | None = None,
         created_at: str | None = None,
     ) -> None:
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """INSERT INTO farm_audit_logs
                (actor_account_id, action, entity_type, entity_id,
                 before_json, after_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                actor_account_id,
-                action,
-                entity_type,
-                entity_id,
-                json.dumps(before, ensure_ascii=False, sort_keys=True) if before is not None else None,
-                json.dumps(after, ensure_ascii=False, sort_keys=True) if after is not None else None,
-                created_at or now_iso(),
-            ),
+               VALUES (:actor_account_id, :action, :entity_type, :entity_id,
+                       :before_json, :after_json, :created_at)""",
+            {
+                "actor_account_id": actor_account_id,
+                "action": action,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "before_json": (
+                    json.dumps(before, ensure_ascii=False, sort_keys=True)
+                    if before is not None else None
+                ),
+                "after_json": (
+                    json.dumps(after, ensure_ascii=False, sort_keys=True)
+                    if after is not None else None
+                ),
+                "created_at": created_at or now_iso(),
+            },
         )
 
 
 class FarmClanRepository:
-    def __init__(self, db: Database):
+    def __init__(self, db: Database | CoreDatabaseSession):
         self.db = db
         self.conn = db.conn
 
-    def get_by_id(self, clan_id: int) -> sqlite3.Row | None:
-        return self.conn.execute(
-            "SELECT * FROM farm_clans WHERE id = ?", (int(clan_id),)
-        ).fetchone()
+    def get_by_id(self, clan_id: int) -> dict | None:
+        return row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_clans WHERE id = :clan_id",
+            {"clan_id": int(clan_id)},
+        ).fetchone())
 
-    def get_by_tag(self, clan_tag: str) -> sqlite3.Row | None:
+    def get_by_tag(self, clan_tag: str) -> dict | None:
         key = coc_tag_key(clan_tag)
         if key is None:
             return None
-        return self.conn.execute(
-            "SELECT * FROM farm_clans WHERE clan_tag_key = ?", (key,)
-        ).fetchone()
+        return row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_clans WHERE clan_tag_key = :clan_tag_key",
+            {"clan_tag_key": key},
+        ).fetchone())
 
-    def list_clans(self, account_id: int | None = None) -> list[sqlite3.Row]:
+    def list_clans(self, account_id: int | None = None) -> list[dict]:
         if account_id is None:
-            return self.conn.execute(
+            result = execute_sql(
+                self.conn,
                 """SELECT * FROM farm_clans
-                   ORDER BY COALESCE(enabled_at, created_at) DESC, id DESC"""
-            ).fetchall()
-        return self.conn.execute(
-            """SELECT * FROM farm_clans WHERE account_id = ?
-               ORDER BY COALESCE(enabled_at, created_at) DESC, id DESC""",
-            (int(account_id),),
-        ).fetchall()
+                   ORDER BY COALESCE(enabled_at, created_at) DESC, id DESC""",
+            )
+        else:
+            result = execute_sql(
+                self.conn,
+                """SELECT * FROM farm_clans WHERE account_id = :account_id
+                   ORDER BY COALESCE(enabled_at, created_at) DESC, id DESC""",
+                {"account_id": int(account_id)},
+            )
+        return [row_to_dict(row) or {} for row in result.fetchall()]
 
     def create_clan(
         self,
@@ -388,21 +451,28 @@ class FarmClanRepository:
         clan_name: str,
         account_id: int,
         actor_account_id: int,
-    ) -> sqlite3.Row:
+    ) -> dict:
         key = coc_tag_key(clan_tag)
         name = str(clan_name or "").strip()
         if not key or not name:
             raise ValueError("部落标签和名称不能为空")
         now = now_iso()
-        with self.db.transaction(write=True):
-            cursor = self.conn.execute(
+        with transaction_scope(self.conn):
+            inserted = row_to_dict(execute_sql(
+                self.conn,
                 """INSERT INTO farm_clans
                    (clan_tag, clan_tag_key, clan_name, account_id, status, score,
                     enabled_at, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'active', 0, ?, ?, ?)""",
-                (key, key, name, int(account_id), now, now, now),
-            )
-            clan_id = int(cursor.lastrowid)
+                   VALUES (:clan_tag, :clan_tag_key, :clan_name, :account_id,
+                           'active', 0, :enabled_at, :created_at, :updated_at)
+                   RETURNING id""",
+                {
+                    "clan_tag": key, "clan_tag_key": key, "clan_name": name,
+                    "account_id": int(account_id), "enabled_at": now,
+                    "created_at": now, "updated_at": now,
+                },
+            ).fetchone())
+            clan_id = int(inserted["id"])
             self._audit(
                 actor_account_id, "clan.created", clan_id, None,
                 {"clan_tag": key, "clan_name": name, "account_id": int(account_id),
@@ -420,7 +490,7 @@ class FarmClanRepository:
         clan_name: str | None = None,
         status: str | None = None,
         actor_account_id: int,
-    ) -> sqlite3.Row:
+    ) -> dict:
         row = self.get_by_tag(clan_tag)
         if row is None:
             raise LookupError("互刷部落不存在")
@@ -438,12 +508,18 @@ class FarmClanRepository:
             if row["status"] != "active" and next_status == "active"
             else row["enabled_at"]
         )
-        with self.db.transaction(write=True):
-            self.conn.execute(
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
                 """UPDATE farm_clans
-                   SET clan_name = ?, status = ?, enabled_at = ?, updated_at = ?
-                   WHERE id = ?""",
-                (next_name, next_status, next_enabled_at, now, int(row["id"])),
+                   SET clan_name = :clan_name, status = :status,
+                       enabled_at = :enabled_at, updated_at = :updated_at
+                   WHERE id = :clan_id""",
+                {
+                    "clan_name": next_name, "status": next_status,
+                    "enabled_at": next_enabled_at, "updated_at": now,
+                    "clan_id": int(row["id"]),
+                },
             )
             self._audit(
                 actor_account_id, "clan.updated", int(row["id"]),
@@ -460,17 +536,22 @@ class FarmClanRepository:
         *,
         account_id: int,
         actor_account_id: int,
-    ) -> sqlite3.Row:
+    ) -> dict:
         row = self.get_by_tag(clan_tag)
         if row is None:
             raise LookupError("互刷部落不存在")
         if int(row["account_id"]) == int(account_id):
             return row
         now = now_iso()
-        with self.db.transaction(write=True):
-            self.conn.execute(
-                "UPDATE farm_clans SET account_id = ?, updated_at = ? WHERE id = ?",
-                (int(account_id), now, int(row["id"])),
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
+                """UPDATE farm_clans SET account_id = :account_id,
+                   updated_at = :updated_at WHERE id = :clan_id""",
+                {
+                    "account_id": int(account_id), "updated_at": now,
+                    "clan_id": int(row["id"]),
+                },
             )
             self._audit(
                 actor_account_id, "clan.transferred", int(row["id"]),
@@ -488,15 +569,24 @@ class FarmClanRepository:
         after: dict[str, Any] | None,
         created_at: str,
     ) -> None:
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """INSERT INTO farm_audit_logs
                (actor_account_id, action, entity_type, entity_id,
                 before_json, after_json, created_at)
-               VALUES (?, ?, 'farm_clan', ?, ?, ?, ?)""",
-            (
-                int(actor_account_id), action, str(clan_id),
-                json.dumps(before, ensure_ascii=False, sort_keys=True) if before is not None else None,
-                json.dumps(after, ensure_ascii=False, sort_keys=True) if after is not None else None,
-                created_at,
-            ),
+               VALUES (:actor_account_id, :action, 'farm_clan', :clan_id,
+                       :before_json, :after_json, :created_at)""",
+            {
+                "actor_account_id": int(actor_account_id), "action": action,
+                "clan_id": str(clan_id),
+                "before_json": (
+                    json.dumps(before, ensure_ascii=False, sort_keys=True)
+                    if before is not None else None
+                ),
+                "after_json": (
+                    json.dumps(after, ensure_ascii=False, sort_keys=True)
+                    if after is not None else None
+                ),
+                "created_at": created_at,
+            },
         )

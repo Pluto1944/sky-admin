@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
+
 from modules.coc_sync.official.mapper import normalize_tag
 from modules.sync_queue.config import active_live_resource_types
 from modules.sync_queue.planner import SyncPlanner
@@ -25,6 +27,7 @@ from modules.sync_queue.refresh_policy import (
     paid_current_war_interval_seconds,
 )
 from modules.sync_queue.repository import SyncQueueError, SyncQueueRepository
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .operations import free_registration_policy
 from .plans import plan_requires_expiry, plan_uses_on_demand_refresh
@@ -47,6 +50,14 @@ class FreeAllianceError(RuntimeError):
     def __init__(self, message: str, *, status_code: int = 400):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _one(conn, statement: str, parameters: Mapping[str, object] | None = None) -> dict | None:
+    return row_to_dict(execute_sql(conn, statement, parameters).fetchone())
+
+
+def _all(conn, statement: str, parameters: Mapping[str, object] | None = None) -> list[dict]:
+    return [row_to_dict(row) for row in execute_sql(conn, statement, parameters).fetchall()]
 
 
 def _now(value: datetime | None = None) -> datetime:
@@ -78,28 +89,28 @@ def _allowlist() -> set[str]:
     }
 
 
-def free_alliance_capability(conn: sqlite3.Connection, openid: str) -> dict:
+def free_alliance_capability(conn, openid: str) -> dict:
     """Return gray/public free registration capability without exposing allowlists."""
-    user = conn.execute(
-        "SELECT id FROM wechat_users WHERE openid = ?", (openid,),
-    ).fetchone()
+    user = _one(conn, "SELECT id FROM wechat_users WHERE openid = :openid", {"openid": openid})
     existing = None
     active_existing = None
     if user is not None:
-        existing = conn.execute(
+        existing = _one(
+            conn,
             """SELECT id, name, status FROM alliances
-               WHERE created_by_user_id = ? AND plan_code = 'free'
+               WHERE created_by_user_id = :user_id AND plan_code = 'free'
                  AND creation_source = 'user'
                ORDER BY id DESC LIMIT 1""",
-            (user["id"],),
-        ).fetchone()
-        active_existing = conn.execute(
+            {"user_id": user["id"]},
+        )
+        active_existing = _one(
+            conn,
             """SELECT id FROM alliances
-               WHERE created_by_user_id = ? AND plan_code = 'free' AND status = 'active'
+               WHERE created_by_user_id = :user_id AND plan_code = 'free' AND status = 'active'
                  AND creation_source = 'user'
                ORDER BY id DESC LIMIT 1""",
-            (user["id"],),
-        ).fetchone()
+            {"user_id": user["id"]},
+        )
     enabled = _enabled()
     policy = free_registration_policy(conn)
     internal_allowed = openid in _allowlist()
@@ -149,7 +160,7 @@ def _category(value: str) -> str:
 
 
 def _audit(
-    conn: sqlite3.Connection,
+    conn,
     *,
     alliance_id: int,
     actor_user_id: int | None,
@@ -159,36 +170,44 @@ def _audit(
     details: Mapping[str, object] | None,
     timestamp: str,
 ) -> None:
-    conn.execute(
+    execute_sql(
+        conn,
         """INSERT INTO alliance_audit_events
            (event_key, alliance_id, actor_user_id, action, entity_type,
             entity_id, details_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            f"m5-{action}-{uuid.uuid4().hex}", alliance_id, actor_user_id,
-            action, entity_type, str(entity_id) if entity_id is not None else None,
-            json.dumps(dict(details or {}), ensure_ascii=False, sort_keys=True), timestamp,
-        ),
+           VALUES (:event_key, :alliance_id, :actor_user_id, :action, :entity_type,
+                   :entity_id, :details_json, :created_at)""",
+        {
+            "event_key": f"m5-{action}-{uuid.uuid4().hex}",
+            "alliance_id": alliance_id,
+            "actor_user_id": actor_user_id,
+            "action": action,
+            "entity_type": entity_type,
+            "entity_id": str(entity_id) if entity_id is not None else None,
+            "details_json": json.dumps(dict(details or {}), ensure_ascii=False, sort_keys=True),
+            "created_at": timestamp,
+        },
     )
 
 
 def _free_member(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
     leader_required: bool = False,
-) -> sqlite3.Row:
-    row = conn.execute(
+) -> dict:
+    row = _one(
+        conn,
         """SELECT users.id AS user_id, alliances.id, alliances.name,
                   alliances.status, alliances.plan_code, members.role
            FROM wechat_users AS users
            JOIN alliance_members AS members
              ON members.user_id = users.id AND members.status = 'active'
            JOIN alliances ON alliances.id = members.alliance_id
-           WHERE users.openid = ? AND alliances.id = ?""",
-        (openid, int(alliance_id)),
-    ).fetchone()
+           WHERE users.openid = :openid AND alliances.id = :alliance_id""",
+        {"openid": openid, "alliance_id": int(alliance_id)},
+    )
     if row is None:
         raise FreeAllianceError("联盟不存在或当前用户无权访问", status_code=404)
     if row["plan_code"] != "free":
@@ -201,20 +220,21 @@ def _free_member(
 
 
 def _on_demand_member(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
-) -> sqlite3.Row:
-    row = conn.execute(
+) -> dict:
+    row = _one(
+        conn,
         """SELECT users.id AS user_id, alliances.id, alliances.name,
                   alliances.status, alliances.plan_code, members.role
            FROM wechat_users AS users
            JOIN alliance_members AS members
              ON members.user_id = users.id AND members.status = 'active'
            JOIN alliances ON alliances.id = members.alliance_id
-           WHERE users.openid = ? AND alliances.id = ?""",
-        (openid, int(alliance_id)),
-    ).fetchone()
+           WHERE users.openid = :openid AND alliances.id = :alliance_id""",
+        {"openid": openid, "alliance_id": int(alliance_id)},
+    )
     if row is None:
         raise FreeAllianceError("联盟不存在或当前用户无权访问", status_code=404)
     if not plan_uses_on_demand_refresh(row["plan_code"]):
@@ -222,11 +242,12 @@ def _on_demand_member(
     if row["status"] != "active":
         raise FreeAllianceError("联盟已停用", status_code=409)
     if plan_requires_expiry(row["plan_code"]):
-        grant = conn.execute(
+        grant = _one(
+            conn,
             """SELECT status, expires_at FROM alliance_plan_grants
-               WHERE alliance_id=? ORDER BY id DESC LIMIT 1""",
-            (int(alliance_id),),
-        ).fetchone()
+               WHERE alliance_id=:alliance_id ORDER BY id DESC LIMIT 1""",
+            {"alliance_id": int(alliance_id)},
+        )
         expiry = _parse_time(grant["expires_at"]) if grant else None
         if grant is not None and (
             grant["status"] != "active"
@@ -236,12 +257,12 @@ def _on_demand_member(
     return row
 
 
-def _owner(conn: sqlite3.Connection, openid: str, alliance_id: int) -> sqlite3.Row:
+def _owner(conn, openid: str, alliance_id: int) -> dict:
     return _free_member(conn, openid, alliance_id, leader_required=True)
 
 
 def create_free_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     *,
     name: str | None = None,
@@ -252,49 +273,73 @@ def create_free_alliance(
         raise FreeAllianceError("免费联盟注册暂未开放或当前名额已满", status_code=403)
     if not capability["can_create"]:
         raise FreeAllianceError("每个用户只能创建一个有效的免费联盟", status_code=409)
-    user = conn.execute(
-        "SELECT id FROM wechat_users WHERE openid = ?", (openid,),
-    ).fetchone()
+    user = _one(conn, "SELECT id FROM wechat_users WHERE openid = :openid", {"openid": openid})
     if user is None:
         raise FreeAllianceError("微信账号不存在，请重新登录", status_code=401)
-    plan = conn.execute(
+    plan = _one(
+        conn,
         "SELECT 1 FROM alliance_plans WHERE plan_code='free' AND status='active'",
-    ).fetchone()
+    )
     if plan is None:
         raise FreeAllianceError("免费套餐尚未初始化", status_code=503)
     timestamp = _iso(now)
     display_name = _clean_name(name)
-    with conn:
+    with transaction_scope(conn, write=True):
         try:
-            cursor = conn.execute(
+            inserted = _one(
+                conn,
                 """INSERT INTO alliances
                    (alliance_key, name, status, plan_code, creation_source,
                     created_by_user_id, created_at, updated_at)
-                   VALUES (?, ?, 'active', 'free', 'user', ?, ?, ?)""",
-                (f"free-{uuid.uuid4().hex}", display_name, user["id"], timestamp, timestamp),
+                   VALUES (:alliance_key, :name, 'active', 'free', 'user',
+                           :user_id, :created_at, :updated_at)
+                   RETURNING id""",
+                {
+                    "alliance_key": f"free-{uuid.uuid4().hex}",
+                    "name": display_name,
+                    "user_id": user["id"],
+                    "created_at": timestamp,
+                    "updated_at": timestamp,
+                },
             )
-        except sqlite3.IntegrityError as exc:
-            if "alliances.created_by_user_id" in str(exc):
+        except (sqlite3.IntegrityError, SQLAlchemyIntegrityError) as exc:
+            constraint_name = getattr(
+                getattr(getattr(exc, "orig", None), "diag", None),
+                "constraint_name", None,
+            )
+            if (
+                "alliances.created_by_user_id" in str(exc)
+                or constraint_name == "idx_alliances_one_active_user_free"
+            ):
                 raise FreeAllianceError(
                     "每个用户只能创建一个有效的免费联盟", status_code=409,
                 ) from exc
             raise
-        alliance_id = int(cursor.lastrowid)
-        conn.execute(
+        alliance_id = int(inserted["id"])
+        execute_sql(
+            conn,
             """INSERT INTO alliance_members
                (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
-               VALUES (?, ?, 'leader', 'active', ?, ?, ?)""",
-            (alliance_id, user["id"], timestamp, timestamp, timestamp),
+               VALUES (:alliance_id, :user_id, 'leader', 'active',
+                       :joined_at, :created_at, :updated_at)""",
+            {
+                "alliance_id": alliance_id, "user_id": user["id"],
+                "joined_at": timestamp, "created_at": timestamp, "updated_at": timestamp,
+            },
         )
-        conn.execute(
-            "UPDATE alliance_visits SET is_default=0 WHERE user_id=?",
-            (user["id"],),
+        execute_sql(
+            conn, "UPDATE alliance_visits SET is_default=0 WHERE user_id=:user_id",
+            {"user_id": user["id"]},
         )
-        conn.execute(
+        execute_sql(
+            conn,
             """INSERT INTO alliance_visits
                (alliance_id, user_id, is_default, first_visited_at, last_visited_at)
-               VALUES (?, ?, 1, ?, ?)""",
-            (alliance_id, user["id"], timestamp, timestamp),
+               VALUES (:alliance_id, :user_id, 1, :first_visited_at, :last_visited_at)""",
+            {
+                "alliance_id": alliance_id, "user_id": user["id"],
+                "first_visited_at": timestamp, "last_visited_at": timestamp,
+            },
         )
         _audit(
             conn, alliance_id=alliance_id, actor_user_id=int(user["id"]),
@@ -305,7 +350,7 @@ def create_free_alliance(
 
 
 def rename_free_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     name: str,
@@ -315,10 +360,11 @@ def rename_free_alliance(
     owner = _owner(conn, openid, alliance_id)
     display_name = _clean_name(name)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliances SET name=?, updated_at=? WHERE id=?",
-            (display_name, timestamp, alliance_id),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliances SET name=:name, updated_at=:updated_at WHERE id=:id",
+            {"name": display_name, "updated_at": timestamp, "id": alliance_id},
         )
         _audit(
             conn, alliance_id=alliance_id, actor_user_id=int(owner["user_id"]),
@@ -330,7 +376,7 @@ def rename_free_alliance(
 
 
 def subscribe_free_clan(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -343,53 +389,66 @@ def subscribe_free_clan(
     tag = _tag(clan_tag)
     selected_category = _category(category)
     timestamp = _iso(now)
-    existing = conn.execute(
+    existing = _one(
+        conn,
         """SELECT * FROM alliance_clans
-           WHERE alliance_id=? AND status='active' ORDER BY id LIMIT 1""",
-        (alliance_id,),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND status='active' ORDER BY id LIMIT 1""",
+        {"alliance_id": alliance_id},
+    )
     if existing is not None and normalize_tag(existing["clan_tag"]) != tag:
         raise FreeAllianceError(
             "免费联盟暂不支持直接更换部落，请停用当前联盟后重新创建",
             status_code=409,
         )
-    profile = conn.execute(
-        "SELECT clan_name FROM clan_profile_cache WHERE clan_tag=?",
-        (tag,),
-    ).fetchone()
+    profile = _one(
+        conn, "SELECT clan_name FROM clan_profile_cache WHERE clan_tag=:clan_tag",
+        {"clan_tag": tag},
+    )
     display_name = (clan_name or "").strip() or (
         profile["clan_name"] if profile and profile["clan_name"] else tag
     )
     if len(display_name) > 40:
         raise FreeAllianceError("部落名称不能超过 40 个字符", status_code=422)
 
-    with conn:
+    with transaction_scope(conn, write=True):
         if existing is None:
-            previous = conn.execute(
+            previous = _one(
+                conn,
                 """SELECT clan_tag FROM alliance_clans
-                   WHERE alliance_id=? ORDER BY id DESC LIMIT 1""",
-                (alliance_id,),
-            ).fetchone()
+                   WHERE alliance_id=:alliance_id ORDER BY id DESC LIMIT 1""",
+                {"alliance_id": alliance_id},
+            )
             if previous is not None and normalize_tag(previous["clan_tag"]) != tag:
                 raise FreeAllianceError("免费联盟更换部落规则尚未开放", status_code=409)
-            conn.execute(
+            execute_sql(
+                conn,
                 """INSERT INTO alliance_clans
                    (alliance_id, clan_tag, clan_name, category, sort_order, status,
                     verification_status, source, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 0, 'active', 'unverified', 'manual', ?, ?)
+                   VALUES (:alliance_id, :clan_tag, :clan_name, :category, 0,
+                           'active', 'unverified', 'manual', :created_at, :updated_at)
                    ON CONFLICT(alliance_id, clan_tag) DO UPDATE SET
                        clan_name=excluded.clan_name, category=excluded.category,
                        status='active', verification_status='unverified',
                        verified_by_user_id=NULL, verified_at=NULL,
                        updated_at=excluded.updated_at""",
-                (alliance_id, tag, display_name, selected_category, timestamp, timestamp),
+                {
+                    "alliance_id": alliance_id, "clan_tag": tag, "clan_name": display_name,
+                    "category": selected_category, "created_at": timestamp,
+                    "updated_at": timestamp,
+                },
             )
             action = "free_clan_subscribed"
         else:
-            conn.execute(
+            execute_sql(
+                conn,
                 """UPDATE alliance_clans
-                   SET clan_name=?, category=?, updated_at=? WHERE id=?""",
-                (display_name, selected_category, timestamp, existing["id"]),
+                   SET clan_name=:clan_name, category=:category, updated_at=:updated_at
+                   WHERE id=:id""",
+                {
+                    "clan_name": display_name, "category": selected_category,
+                    "updated_at": timestamp, "id": existing["id"],
+                },
             )
             action = "free_clan_updated"
         _audit(
@@ -412,7 +471,7 @@ def subscribe_free_clan(
 
 
 def archive_free_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -420,43 +479,51 @@ def archive_free_alliance(
 ) -> None:
     owner = _owner(conn, openid, alliance_id)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         _audit(
             conn, alliance_id=alliance_id, actor_user_id=int(owner["user_id"]),
             action="free_alliance_archived", entity_type="alliance",
             entity_id=alliance_id, details={"name": owner["name"]}, timestamp=timestamp,
         )
-        conn.execute(
-            "UPDATE alliance_clans SET status='inactive', updated_at=? WHERE alliance_id=? AND status='active'",
-            (timestamp, alliance_id),
+        execute_sql(
+            conn,
+            """UPDATE alliance_clans SET status='inactive', updated_at=:updated_at
+               WHERE alliance_id=:alliance_id AND status='active'""",
+            {"updated_at": timestamp, "alliance_id": alliance_id},
         )
-        conn.execute(
-            "UPDATE alliance_members SET status='left', updated_at=? WHERE alliance_id=? AND status='active'",
-            (timestamp, alliance_id),
+        execute_sql(
+            conn,
+            """UPDATE alliance_members SET status='left', updated_at=:updated_at
+               WHERE alliance_id=:alliance_id AND status='active'""",
+            {"updated_at": timestamp, "alliance_id": alliance_id},
         )
-        conn.execute(
-            "UPDATE alliance_visits SET is_default=0 WHERE alliance_id=?",
-            (alliance_id,),
+        execute_sql(
+            conn, "UPDATE alliance_visits SET is_default=0 WHERE alliance_id=:alliance_id",
+            {"alliance_id": alliance_id},
         )
-        replacement = conn.execute(
+        replacement = _one(
+            conn,
             """SELECT visits.alliance_id
                FROM alliance_visits AS visits
                JOIN alliances ON alliances.id=visits.alliance_id AND alliances.status='active'
                JOIN alliance_members AS members
                  ON members.alliance_id=visits.alliance_id
-                AND members.user_id=? AND members.status='active'
-               WHERE visits.user_id=? AND visits.alliance_id != ?
+                AND members.user_id=:user_id AND members.status='active'
+               WHERE visits.user_id=:user_id AND visits.alliance_id != :alliance_id
                ORDER BY visits.last_visited_at DESC LIMIT 1""",
-            (owner["user_id"], owner["user_id"], alliance_id),
-        ).fetchone()
+            {"user_id": owner["user_id"], "alliance_id": alliance_id},
+        )
         if replacement is not None:
-            conn.execute(
-                "UPDATE alliance_visits SET is_default=1 WHERE user_id=? AND alliance_id=?",
-                (owner["user_id"], replacement["alliance_id"]),
+            execute_sql(
+                conn,
+                """UPDATE alliance_visits SET is_default=1
+                   WHERE user_id=:user_id AND alliance_id=:alliance_id""",
+                {"user_id": owner["user_id"], "alliance_id": replacement["alliance_id"]},
             )
-        conn.execute(
-            "UPDATE alliances SET status='archived', updated_at=? WHERE id=?",
-            (timestamp, alliance_id),
+        execute_sql(
+            conn,
+            "UPDATE alliances SET status='archived', updated_at=:updated_at WHERE id=:id",
+            {"updated_at": timestamp, "id": alliance_id},
         )
 
 
@@ -476,27 +543,29 @@ def _parse_time(value: object) -> datetime | None:
     return _now(parsed)
 
 
-def _cache_time(conn: sqlite3.Connection, resource_type: str, clan_tag: str) -> str | None:
+def _cache_time(conn, resource_type: str, clan_tag: str) -> str | None:
     if resource_type == "clan_profile":
-        row = conn.execute(
-            "SELECT updated_at FROM clan_profile_cache WHERE clan_tag=? AND data_json IS NOT NULL",
-            (clan_tag,),
-        ).fetchone()
+        row = _one(
+            conn,
+            "SELECT updated_at FROM clan_profile_cache WHERE clan_tag=:clan_tag AND data_json IS NOT NULL",
+            {"clan_tag": clan_tag},
+        )
     elif resource_type == "clan_members":
-        row = conn.execute(
-            "SELECT MAX(last_synced_at) AS updated_at FROM accounts WHERE clan_tag=?",
-            (clan_tag,),
-        ).fetchone()
+        row = _one(
+            conn, "SELECT MAX(last_synced_at) AS updated_at FROM accounts WHERE clan_tag=:clan_tag",
+            {"clan_tag": clan_tag},
+        )
     else:
-        row = conn.execute(
-            "SELECT updated_at FROM current_war_cache WHERE clan_tag=? AND data_json IS NOT NULL",
-            (clan_tag,),
-        ).fetchone()
+        row = _one(
+            conn,
+            "SELECT updated_at FROM current_war_cache WHERE clan_tag=:clan_tag AND data_json IS NOT NULL",
+            {"clan_tag": clan_tag},
+        )
     return row["updated_at"] if row and row["updated_at"] else None
 
 
 def _resource_cache_time(
-    conn: sqlite3.Connection,
+    conn,
     resource_type: str,
     resource_key: str,
 ) -> str | None:
@@ -506,21 +575,23 @@ def _resource_cache_time(
     tag = normalize_tag(raw_tag)
     if not separator or not tag:
         return None
-    row = conn.execute(
+    row = _one(
+        conn,
         """SELECT updated_at FROM cwl_live_group_cache
-           WHERE period=? AND clan_tag=? AND data_json IS NOT NULL""",
-        (period, tag),
-    ).fetchone()
+           WHERE period=:period AND clan_tag=:clan_tag AND data_json IS NOT NULL""",
+        {"period": period, "clan_tag": tag},
+    )
     return row["updated_at"] if row and row["updated_at"] else None
 
 
-def _active_live_types(conn: sqlite3.Connection) -> tuple[str, ...]:
+def _active_live_types(conn) -> tuple[str, ...]:
     configured = set(active_live_resource_types())
     configured.update(
         row["resource_type"]
-        for row in conn.execute(
+        for row in _all(
+            conn,
             "SELECT DISTINCT resource_type FROM sync_targets WHERE planning_mode='live'"
-        ).fetchall()
+        )
     )
     return tuple(
         item for item in ("clan_profile", "clan_members", "current_war", "cwl_live")
@@ -529,7 +600,7 @@ def _active_live_types(conn: sqlite3.Connection) -> tuple[str, ...]:
 
 
 def reconcile_sync_targets(
-    conn: sqlite3.Connection,
+    conn,
     *,
     transaction: Callable[..., AbstractContextManager],
     now: datetime | None = None,
@@ -541,7 +612,7 @@ def reconcile_sync_targets(
 
 
 def _initial_cache_fresh(
-    conn: sqlite3.Connection,
+    conn,
     resource_type: str,
     clan_tag: str,
     current: datetime,
@@ -573,12 +644,12 @@ def _page_refresh_resource_key(
     return f"{period}:{clan_tag}" if resource_type == "cwl_live" else clan_tag
 
 
-def _cwl_cooldown(conn: sqlite3.Connection, period: str, clan_tag: str) -> int:
+def _cwl_cooldown(conn, period: str, clan_tag: str) -> int:
     return cwl_page_interval_seconds(conn, period, clan_tag)
 
 
 def _page_refresh_cooldown(
-    conn: sqlite3.Connection,
+    conn,
     resource_type: str,
     clan_tag: str,
     period: str | None,
@@ -592,26 +663,27 @@ def _page_refresh_cooldown(
 
 
 def _validate_page_refresh_scope(
-    conn: sqlite3.Connection,
+    conn,
     alliance_id: int,
     clan_tag: str,
     resource_types: Iterable[str],
     period: str | None,
 ) -> tuple[str, tuple[str, ...], str | None]:
-    alliance = conn.execute(
-        "SELECT plan_code, status FROM alliances WHERE id=?",
-        (int(alliance_id),),
-    ).fetchone()
+    alliance = _one(
+        conn, "SELECT plan_code, status FROM alliances WHERE id=:alliance_id",
+        {"alliance_id": int(alliance_id)},
+    )
     if alliance is None or alliance["status"] != "active":
         raise FreeAllianceError("联盟不存在或已停用", status_code=404)
     if not plan_uses_on_demand_refresh(alliance["plan_code"]):
         raise FreeAllianceError("页面主动刷新仅适用于免费版和普通会员", status_code=409)
     if plan_requires_expiry(alliance["plan_code"]):
-        grant = conn.execute(
+        grant = _one(
+            conn,
             """SELECT status, expires_at FROM alliance_plan_grants
-               WHERE alliance_id=? ORDER BY id DESC LIMIT 1""",
-            (int(alliance_id),),
-        ).fetchone()
+               WHERE alliance_id=:alliance_id ORDER BY id DESC LIMIT 1""",
+            {"alliance_id": int(alliance_id)},
+        )
         expiry = _parse_time(grant["expires_at"]) if grant else None
         if grant is not None and (
             grant["status"] != "active"
@@ -630,31 +702,33 @@ def _validate_page_refresh_scope(
         current_period = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
         if period != current_period:
             raise FreeAllianceError("仅支持刷新当前月份的联赛实况", status_code=409)
-        season = conn.execute(
+        season = _one(
+            conn,
             """SELECT seasons.status FROM alliance_cwl_teams AS teams
                JOIN alliance_cwl_seasons AS seasons ON seasons.id=teams.season_id
-               WHERE seasons.alliance_id=? AND seasons.period=?
-                 AND teams.clan_tag=? AND seasons.status IN ('active','frozen')""",
-            (int(alliance_id), period, tag),
-        ).fetchone()
+               WHERE seasons.alliance_id=:alliance_id AND seasons.period=:period
+                 AND teams.clan_tag=:clan_tag AND seasons.status IN ('active','frozen')""",
+            {"alliance_id": int(alliance_id), "period": period, "clan_tag": tag},
+        )
         if season is None:
             raise FreeAllianceError("部落不在当前联盟的活跃联赛队伍中", status_code=404)
         return tag, selected, period
 
     if period:
         raise FreeAllianceError("该刷新资源不接受 period", status_code=422)
-    subscribed = conn.execute(
+    subscribed = _one(
+        conn,
         """SELECT 1 FROM alliance_clans
-           WHERE alliance_id=? AND clan_tag=? AND status='active'""",
-        (int(alliance_id), tag),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag AND status='active'""",
+        {"alliance_id": int(alliance_id), "clan_tag": tag},
+    )
     if subscribed is None:
         raise FreeAllianceError("部落不在当前联盟订阅范围内", status_code=404)
     return tag, selected, None
 
 
 def request_page_refresh(
-    conn: sqlite3.Connection,
+    conn,
     alliance_id: int,
     clan_tag: str,
     *,
@@ -719,7 +793,7 @@ def request_page_refresh(
         })
 
     timestamp = _iso(current)
-    with conn:
+    with transaction_scope(conn, write=True):
         _audit(
             conn,
             alliance_id=int(alliance_id),
@@ -747,7 +821,7 @@ def request_page_refresh(
 
 
 def page_refresh_status(
-    conn: sqlite3.Connection,
+    conn,
     alliance_id: int,
     clan_tag: str,
     *,
@@ -769,19 +843,22 @@ def page_refresh_status(
         cooldown = _page_refresh_cooldown(
             conn, resource_type, tag, selected_period, current,
         )
-        target = conn.execute(
+        target = _one(
+            conn,
             """SELECT id, planning_mode FROM sync_targets
-               WHERE resource_type=? AND resource_key=? AND status='active'""",
-            (resource_type, resource_key),
-        ).fetchone()
+               WHERE resource_type=:resource_type AND resource_key=:resource_key
+                 AND status='active'""",
+            {"resource_type": resource_type, "resource_key": resource_key},
+        )
         task = None
         if target is not None:
-            task = conn.execute(
+            task = _one(
+                conn,
                 """SELECT id, status, created_at, updated_at, finished_at, last_error
-                   FROM sync_tasks WHERE target_id=? AND mode='live'
+                   FROM sync_tasks WHERE target_id=:target_id AND mode='live'
                    ORDER BY created_at DESC, id DESC LIMIT 1""",
-                (target["id"],),
-            ).fetchone()
+                {"target_id": target["id"]},
+            )
         task_status = task["status"] if task else None
         created = _parse_time(task["created_at"]) if task else None
         next_allowed = created + timedelta(seconds=cooldown) if created else None
@@ -811,7 +888,7 @@ def page_refresh_status(
 
 
 def enqueue_initialization(
-    conn: sqlite3.Connection,
+    conn,
     *,
     transaction: Callable[..., AbstractContextManager],
     alliance_id: int,
@@ -841,16 +918,16 @@ def enqueue_initialization(
     return results
 
 
-def _war_cooldown(conn: sqlite3.Connection, clan_tag: str, current: datetime) -> int:
-    row = conn.execute(
-        "SELECT * FROM current_war_cache WHERE clan_tag=?",
-        (clan_tag,),
-    ).fetchone()
+def _war_cooldown(conn, clan_tag: str, current: datetime) -> int:
+    row = _one(
+        conn, "SELECT * FROM current_war_cache WHERE clan_tag=:clan_tag",
+        {"clan_tag": clan_tag},
+    )
     return paid_current_war_interval_seconds(row, current)
 
 
 def request_manual_refresh(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     clan_tag: str,
@@ -861,11 +938,12 @@ def request_manual_refresh(
 ) -> list[dict]:
     member = _on_demand_member(conn, openid, alliance_id)
     tag = _tag(clan_tag)
-    subscribed = conn.execute(
+    subscribed = _one(
+        conn,
         """SELECT 1 FROM alliance_clans
-           WHERE alliance_id=? AND clan_tag=? AND status='active'""",
-        (alliance_id, tag),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag AND status='active'""",
+        {"alliance_id": alliance_id, "clan_tag": tag},
+    )
     if subscribed is None:
         raise FreeAllianceError("部落不在当前联盟订阅范围内", status_code=404)
     selected = tuple(dict.fromkeys(str(item) for item in resource_types))
@@ -893,7 +971,7 @@ def request_manual_refresh(
             **_queue_response(queued),
         })
     timestamp = _iso(current)
-    with conn:
+    with transaction_scope(conn, write=True):
         _audit(
             conn, alliance_id=alliance_id, actor_user_id=int(member["user_id"]),
             action="manual_refresh_requested", entity_type="alliance_clan",
@@ -911,26 +989,28 @@ def request_manual_refresh(
 
 
 def subscription_status(
-    conn: sqlite3.Connection,
+    conn,
     alliance_id: int,
     clan_tag: str,
 ) -> list[dict]:
     tag = _tag(clan_tag)
     result = []
     for resource_type in INITIAL_RESOURCE_TYPES:
-        target = conn.execute(
+        target = _one(
+            conn,
             """SELECT id, planning_mode, priority, next_due_at
-               FROM sync_targets WHERE resource_type=? AND resource_key=?""",
-            (resource_type, tag),
-        ).fetchone()
+               FROM sync_targets WHERE resource_type=:resource_type AND resource_key=:resource_key""",
+            {"resource_type": resource_type, "resource_key": tag},
+        )
         task = None
         if target is not None:
-            task = conn.execute(
+            task = _one(
+                conn,
                 """SELECT id, status, created_at, updated_at, finished_at, last_error
-                   FROM sync_tasks WHERE target_id=? AND mode='live'
+                   FROM sync_tasks WHERE target_id=:target_id AND mode='live'
                    ORDER BY id DESC LIMIT 1""",
-                (target["id"],),
-            ).fetchone()
+                {"target_id": target["id"]},
+            )
         cache_updated_at = _cache_time(conn, resource_type, tag)
         task_status = task["status"] if task else None
         if task_status in {"pending", "running", "retry_wait"}:

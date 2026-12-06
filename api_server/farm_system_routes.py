@@ -5,6 +5,8 @@ import os
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 
 from modules.farm_system.management import (
     ClanProfileUnavailableError,
@@ -27,9 +29,11 @@ from modules.farm_system.service import (
     InvalidCredentialsError,
 )
 from shared.db.connection import Database, now_iso
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, transaction_scope
 from modules.coc_sync.official.api_client import CocApiClient
 
-from .deps import get_db
+from .deps import get_core_db
 from .farm_system_auth import (
     create_farm_token,
     ensure_farm_account_allowed,
@@ -39,16 +43,23 @@ from .farm_system_auth import (
 
 router = APIRouter(prefix="/api/farm-system", tags=["farm-system"])
 login_failure_limiter = LoginFailureLimiter()
+_DATABASE_INTEGRITY_ERRORS = (sqlite3.IntegrityError, SQLAlchemyIntegrityError)
 
 
-def _record_auth_event(db: Database, outcome: str, account_id: int | None = None) -> None:
+def _record_auth_event(
+    db: Database | CoreDatabaseSession,
+    outcome: str,
+    account_id: int | None = None,
+) -> None:
     try:
-        with db.transaction(write=True):
-            db.conn.execute(
-                "INSERT INTO farm_auth_events (account_id, outcome, created_at) VALUES (?, ?, ?)",
-                (account_id, outcome, now_iso()),
+        with transaction_scope(db.conn):
+            execute_sql(
+                db.conn,
+                """INSERT INTO farm_auth_events (account_id, outcome, created_at)
+                   VALUES (:account_id, :outcome, :created_at)""",
+                {"account_id": account_id, "outcome": outcome, "created_at": now_iso()},
             )
-    except sqlite3.Error:
+    except (sqlite3.Error, SQLAlchemyError):
         # 登录观测不能改变认证结果。
         pass
 
@@ -121,7 +132,7 @@ def _management_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, LookupError):
         return HTTPException(status_code=404, detail=str(exc))
-    if isinstance(exc, sqlite3.IntegrityError):
+    if isinstance(exc, _DATABASE_INTEGRITY_ERRORS):
         detail = "账号名或部落标签已存在"
         if "uq_farm_auth_active_creator" in str(exc):
             detail = "只能存在一个有效超级管理员账号"
@@ -132,7 +143,7 @@ def _management_error(exc: Exception) -> HTTPException:
 
 
 @router.post("/auth/login", dependencies=[Depends(require_farm_system_enabled)])
-def login(payload: dict, db: Database = Depends(get_db)):
+def login(payload: dict, db: CoreDatabaseSession = Depends(get_core_db)):
     username = payload.get("username", "")
     if login_failure_limiter.is_limited(username):
         _record_auth_event(db, "rate_limited")
@@ -168,7 +179,7 @@ def logout(account: dict = Depends(require_farm_account)):
 def change_password(
     payload: dict,
     account: dict = Depends(require_farm_account),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     current_password = payload.get("current_password", "")
     new_password = payload.get("new_password", "")
@@ -190,7 +201,7 @@ def me(account: dict = Depends(require_farm_account)):
 @router.get("/clans", dependencies=[Depends(require_farm_system_enabled)])
 def own_clans(
     account: dict = Depends(require_farm_account),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     rows = FarmManagementService(db).list_own_clans(account)
     return {"clans": [_public_clan(row) for row in rows]}
@@ -199,7 +210,7 @@ def own_clans(
 @router.get("/admin/accounts", dependencies=[Depends(require_farm_system_enabled)])
 def admin_accounts(
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     rows = FarmManagementService(db).list_accounts(account)
     return {"accounts": [_public_account(row) for row in rows]}
@@ -209,11 +220,11 @@ def admin_accounts(
 def admin_create_account(
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         created = FarmManagementService(db).create_account(account, payload)
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"account": _public_account(created)}
 
@@ -223,11 +234,11 @@ def admin_update_account(
     account_id: int,
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         updated = FarmManagementService(db).update_account(account, account_id, payload)
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"account": _public_account(updated)}
 
@@ -235,7 +246,7 @@ def admin_update_account(
 @router.get("/admin/clans", dependencies=[Depends(require_farm_system_enabled)])
 def admin_clans(
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     rows = FarmManagementService(db).list_clans(account)
     return {"clans": [_public_clan(row) for row in rows]}
@@ -248,7 +259,7 @@ def admin_clans(
 def clan_detail(
     clan_tag: str,
     account: dict = Depends(require_farm_account),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = FarmManagementService(db).get_clan_detail(account, clan_tag)
@@ -279,7 +290,7 @@ def clan_detail(
 def request_clan_detail_refresh(
     clan_tag: str,
     account: dict = Depends(require_farm_account),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = FarmClanSyncService(db).request_detail_profiles(
@@ -294,11 +305,11 @@ def request_clan_detail_refresh(
 def admin_create_clan(
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         created = FarmManagementService(db).create_clan(account, payload)
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"clan": _public_clan(created)}
 
@@ -311,13 +322,13 @@ def admin_create_clan(
 def admin_request_clan_sync(
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = FarmClanSyncService(db).request(
             account, payload.get("clan_tag", ""), payload.get("account_id")
         )
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"sync": result}
 
@@ -330,7 +341,7 @@ def admin_clan_sync_status(
     clan_tag: str,
     account_id: int,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = FarmClanSyncService(db).status(account, clan_tag, account_id)
@@ -344,11 +355,11 @@ def admin_update_clan(
     clan_tag: str,
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         updated = FarmManagementService(db).update_clan(account, clan_tag, payload)
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"clan": _public_clan(updated)}
 
@@ -358,13 +369,13 @@ def admin_transfer_clan(
     clan_tag: str,
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         updated = FarmManagementService(db).transfer_clan(
             account, clan_tag, payload.get("account_id")
         )
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"clan": _public_clan(updated)}
 
@@ -372,7 +383,7 @@ def admin_transfer_clan(
 @router.get("/dashboard", dependencies=[Depends(require_farm_system_enabled)])
 def dashboard(
     account: dict = Depends(require_farm_account),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     result = FarmRoundService(db).dashboard(account)
     result["registration_enabled"] = _registration_enabled()
@@ -386,7 +397,7 @@ def dashboard(
 def creator_account_dashboard(
     account_id: int,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     target = FarmAccountRepository(db).get_by_id(account_id)
     if target is None:
@@ -400,12 +411,12 @@ def creator_account_dashboard(
 def admin_create_round(
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         created = FarmRoundService(db).create_round(account, payload)
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
-        if isinstance(exc, sqlite3.IntegrityError):
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
+        if isinstance(exc, _DATABASE_INTEGRITY_ERRORS):
             raise HTTPException(status_code=409, detail="当前已有未结束的互刷场次") from exc
         raise _management_error(exc) from exc
     return {"round": public_round(created)}
@@ -416,11 +427,11 @@ def admin_update_round(
     round_id: int,
     payload: dict,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         updated = FarmRoundService(db).update_round(account, round_id, payload)
-    except (ValueError, LookupError, FarmPermissionError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, FarmPermissionError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise _management_error(exc) from exc
     return {"round": public_round(updated)}
 
@@ -429,7 +440,7 @@ def admin_update_round(
 def admin_round_results(
     round_id: int,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmRoundService(db).results(account, round_id)
@@ -441,7 +452,7 @@ def admin_round_results(
 def admin_monitor_overview(
     round_id: int | None = None,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmMonitoringService(db).overview(account, round_id)
@@ -459,7 +470,7 @@ def admin_monitor_clans(
     page: int = 1,
     page_size: int = 30,
     account: dict = Depends(require_farm_manager),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmMonitoringService(db).list_clans(
@@ -480,7 +491,7 @@ def admin_monitor_clans(
 def creator_refresh_monitor(
     round_id: int | None = None,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmMonitoringService(db).request_refresh(account, round_id)
@@ -499,14 +510,14 @@ def register_farm_clan(
     round_id: int,
     clan_tag: str,
     account: dict = Depends(require_farm_account),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
     coc_client: CocApiClient = Depends(get_farm_coc_client),
 ):
     try:
         return FarmRegistrationService(db, coc_client).register(account, round_id, clan_tag)
     except RegistrationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    except sqlite3.IntegrityError as exc:
+    except _DATABASE_INTEGRITY_ERRORS as exc:
         raise HTTPException(status_code=409, detail="登记结果发生并发冲突，请重试") from exc
 
 
@@ -522,7 +533,7 @@ def creator_register_farm_clan(
     round_id: int,
     clan_tag: str,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
     coc_client: CocApiClient = Depends(get_farm_coc_client),
 ):
     try:
@@ -531,7 +542,7 @@ def creator_register_farm_clan(
         )
     except RegistrationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    except sqlite3.IntegrityError as exc:
+    except _DATABASE_INTEGRITY_ERRORS as exc:
         raise HTTPException(status_code=409, detail="登记结果发生并发冲突，请重试") from exc
 
 
@@ -540,7 +551,7 @@ def creator_revoke_match(
     match_id: int,
     payload: dict,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmCreatorOperations(db).revoke_match(
@@ -558,7 +569,7 @@ def creator_revoke_match(
 def creator_reopen_match(
     match_id: int,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmCreatorOperations(db).reopen_match(account, match_id)
@@ -566,7 +577,7 @@ def creator_reopen_match(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (ValueError, sqlite3.IntegrityError) as exc:
+    except (ValueError, *_DATABASE_INTEGRITY_ERRORS) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -575,7 +586,7 @@ def creator_cancel_round(
     round_id: int,
     payload: dict,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return FarmCreatorOperations(db).cancel_round(
@@ -594,7 +605,7 @@ def creator_reset_password(
     account_id: int,
     payload: dict,
     account: dict = Depends(require_farm_creator),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         updated = FarmAuthService(FarmAccountRepository(db)).reset_password(

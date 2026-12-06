@@ -14,6 +14,20 @@ def test_prepare_defaults_to_read_only_preview(tmp_path):
     assert not path.exists()
 
 
+def test_prepare_refuses_when_database_url_is_configured(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://user:secret@example.invalid/app")
+
+    with pytest.raises(ValueError, match="PostgreSQL 的互刷表由 Alembic 管理"):
+        prepare(
+            tmp_path / "league.db",
+            apply=False,
+            yes=False,
+            backup_dir=tmp_path / "backups",
+        )
+
+    assert not (tmp_path / "league.db").exists()
+
+
 def test_prepare_requires_yes_and_is_repeatable_with_backup(tmp_path):
     path = tmp_path / "league.db"
     sqlite3.connect(path).close()

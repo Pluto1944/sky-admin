@@ -59,12 +59,13 @@ from modules.alliance.operations import (
 from modules.coc_sync.current_war import current_war_summary
 from modules.coc_sync.official.mapper import normalize_tag
 from modules.player.member_stats import member_summary_map
-from shared.db.connection import Database
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 from config import CLAN_CATEGORY_LABELS
 
 from . import routes as legacy_routes
 from .auth import optional_user, require_user
-from .deps import get_db
+from .deps import get_core_db
 
 
 router = APIRouter(prefix="/api")
@@ -126,7 +127,22 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _context(user: dict, alliance_id: int, db: Database) -> AllianceContext:
+def _dict_rows(result) -> list[dict]:
+    """Normalize sqlite3.Row and SQLAlchemy Row results for route code."""
+    return [row_to_dict(row) or {} for row in result.fetchall()]
+
+
+def _dict_row(result) -> dict | None:
+    """Normalize one sqlite3.Row or SQLAlchemy Row result."""
+    return row_to_dict(result.fetchone())
+
+
+def _named_in_clause(prefix: str, values: list[str]) -> tuple[str, dict[str, str]]:
+    binds = {f"{prefix}_{index}": value for index, value in enumerate(values)}
+    return ",".join(f":{key}" for key in binds), binds
+
+
+def _context(user: dict, alliance_id: int, db: CoreDatabaseSession) -> AllianceContext:
     context = resolve_alliance_context(db.conn, user["openid"], alliance_id)
     if context is None:
         # 统一返回 404，避免枚举其他联盟是否存在。
@@ -138,7 +154,7 @@ def alliance_view_context(
     alliance_id: int,
     user: dict | None = Depends(optional_user),
     share_token: str | None = Header(default=None, alias="X-Alliance-Share"),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ) -> AllianceContext:
     """通用只读上下文：成员关系、超级管理、历史访问或有效分享任一成立即可读。"""
     if user is not None:
@@ -151,11 +167,12 @@ def alliance_view_context(
             )
             if context is not None:
                 return context
-        visit = db.conn.execute(
+        visit = execute_sql(
+            db.conn,
             """SELECT 1 FROM alliance_visits AS visits
                JOIN wechat_users AS users ON users.id=visits.user_id
-               WHERE users.openid=? AND visits.alliance_id=?""",
-            (user["openid"], int(alliance_id)),
+               WHERE users.openid=:openid AND visits.alliance_id=:alliance_id""",
+            {"openid": user["openid"], "alliance_id": int(alliance_id)},
         ).fetchone()
         if visit is not None:
             context = resolve_alliance_public_context(
@@ -201,7 +218,7 @@ def _safe_raw(value: str | None) -> dict:
 
 
 def _page_refresh(
-    db: Database,
+    db: CoreDatabaseSession,
     context: AllianceContext,
     clan_tag: str,
     resource_types: list[str],
@@ -224,18 +241,19 @@ def _number(value) -> int:
         return 0
 
 
-def _alliance_clan_overviews(db: Database, context: AllianceContext) -> list[dict]:
+def _alliance_clan_overviews(db: CoreDatabaseSession, context: AllianceContext) -> list[dict]:
     tags = list(context.clan_tags)
     grouped: dict[str, list] = defaultdict(list)
     if tags:
-        placeholders = ",".join("?" for _ in tags)
-        rows = db.conn.execute(
+        placeholders, binds = _named_in_clause("clan_tag", tags)
+        rows = _dict_rows(execute_sql(
+            db.conn,
             f"""SELECT account_name, town_hall_level, trophies, clan_tag,
                        clan_role, coc_raw, last_synced_at
                 FROM accounts
                 WHERE membership_status = 'member' AND clan_tag IN ({placeholders})""",
-            tags,
-        ).fetchall()
+            binds,
+        ))
         for row in rows:
             grouped[normalize_tag(row["clan_tag"])].append(row)
 
@@ -301,28 +319,30 @@ def _alliance_clan_overviews(db: Database, context: AllianceContext) -> list[dic
 
 
 @router.get("/me/alliances")
-def my_alliances(user: dict = Depends(require_user), db: Database = Depends(get_db)):
+def my_alliances(user: dict = Depends(require_user), db: CoreDatabaseSession = Depends(get_core_db)):
     """按“我的联盟 / 浏览过的联盟”列出当前用户的个人列表。"""
     contexts = list_alliance_contexts(db.conn, user["openid"])
-    visit_rows = db.conn.execute(
+    visit_rows = _dict_rows(execute_sql(
+        db.conn,
         """SELECT visits.alliance_id, visits.is_default, visits.is_hidden,
                   visits.hidden_at, visits.last_visited_at
            FROM alliance_visits AS visits
            JOIN wechat_users AS users ON users.id = visits.user_id
-           WHERE users.openid = ?""",
-        (user["openid"],),
-    ).fetchall()
+           WHERE users.openid = :openid""",
+        {"openid": user["openid"]},
+    ))
     visits = {int(row["alliance_id"]): row for row in visit_rows}
     membership_times = {
         int(row["alliance_id"]): row["membership_at"]
-        for row in db.conn.execute(
+        for row in _dict_rows(execute_sql(
+            db.conn,
             """SELECT members.alliance_id,
                       COALESCE(members.joined_at, members.created_at) AS membership_at
                FROM alliance_members AS members
                JOIN wechat_users AS users ON users.id=members.user_id
-               WHERE users.openid=? AND members.status='active'""",
-            (user["openid"],),
-        ).fetchall()
+               WHERE users.openid=:openid AND members.status='active'""",
+            {"openid": user["openid"]},
+        ))
     }
     items = []
     for context in contexts:
@@ -374,7 +394,7 @@ def my_alliances(user: dict = Depends(require_user), db: Database = Depends(get_
 def create_my_free_alliance(
     payload: FreeAllianceCreateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """创建免费联盟；普通用户限一个，超级管理员不受数量限制。"""
     try:
@@ -392,7 +412,7 @@ def rename_my_free_alliance(
     alliance_id: int,
     payload: FreeAllianceRenameInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -411,7 +431,7 @@ def rename_my_free_alliance(
 def free_subscription(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     if context.plan_code != "free":
@@ -433,7 +453,7 @@ def save_free_subscription(
     alliance_id: int,
     payload: FreeClanSubscriptionInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         clan = subscribe_free_clan(
@@ -473,7 +493,7 @@ def refresh_free_subscription(
     alliance_id: int,
     payload: FreeRefreshInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     if not plan_uses_on_demand_refresh(context.plan_code) or not context.clans:
@@ -503,7 +523,7 @@ def delete_my_free_alliance(
     alliance_id: int,
     confirmation_name: str = "",
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         archive_alliance(
@@ -526,12 +546,13 @@ def delete_my_free_alliance(
 def alliance_detail(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
-    member_count = db.conn.execute(
+    member_count = execute_sql(
+        db.conn,
         """SELECT COUNT(*) FROM alliance_members
-           WHERE alliance_id = ? AND status = 'active'""",
-        (alliance_id,),
+           WHERE alliance_id = :alliance_id AND status = 'active'""",
+        {"alliance_id": alliance_id},
     ).fetchone()[0]
     return {**context.as_dict(), "active_user_count": int(member_count)}
 
@@ -540,18 +561,19 @@ def alliance_detail(
 def visit_alliance(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """记录最近选择的联盟；已有访问历史即可切换，不创建成员关系。"""
     context = resolve_alliance_context(db.conn, user["openid"], alliance_id)
     selected_user_id = context.user_id if context is not None else None
     if context is None:
-        row = db.conn.execute(
+        row = _dict_row(execute_sql(
+            db.conn,
             """SELECT users.id AS user_id FROM alliance_visits AS visits
                JOIN wechat_users AS users ON users.id=visits.user_id
-               WHERE users.openid=? AND visits.alliance_id=?""",
-            (user["openid"], int(alliance_id)),
-        ).fetchone()
+               WHERE users.openid=:openid AND visits.alliance_id=:alliance_id""",
+            {"openid": user["openid"], "alliance_id": int(alliance_id)},
+        ))
         if row is None:
             raise HTTPException(status_code=404, detail="联盟不存在或尚未打开过")
         selected_user_id = int(row["user_id"])
@@ -559,22 +581,24 @@ def visit_alliance(
         if context is None:
             raise HTTPException(status_code=404, detail="联盟不存在或已停用")
     now = _utc_now()
-    with db.conn:
-        db.conn.execute(
-            "UPDATE alliance_visits SET is_default = 0 WHERE user_id = ?",
-            (selected_user_id,),
+    with transaction_scope(db.conn):
+        execute_sql(
+            db.conn,
+            "UPDATE alliance_visits SET is_default = 0 WHERE user_id = :user_id",
+            {"user_id": selected_user_id},
         )
-        db.conn.execute(
+        execute_sql(
+            db.conn,
             """INSERT INTO alliance_visits
                (alliance_id, user_id, is_default, is_hidden, hidden_at,
                 first_visited_at, last_visited_at)
-               VALUES (?, ?, 1, 0, NULL, ?, ?)
+               VALUES (:alliance_id, :user_id, 1, 0, NULL, :now, :now)
                ON CONFLICT(alliance_id, user_id) DO UPDATE SET
                    is_default = 1,
                    is_hidden = 0,
                    hidden_at = NULL,
                    last_visited_at = excluded.last_visited_at""",
-            (alliance_id, selected_user_id, now, now),
+            {"alliance_id": alliance_id, "user_id": selected_user_id, "now": now},
         )
     item = context.as_dict(include_clans=False)
     if context.role == "visitor":
@@ -589,15 +613,16 @@ def set_alliance_visibility(
     alliance_id: int,
     payload: AllianceVisibilityInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """隐藏或恢复当前用户切换列表中的联盟，不改变成员关系和权限。"""
     context = _context(user, alliance_id, db)
     now = _utc_now()
     next_context = None
-    with db.conn:
+    with transaction_scope(db.conn):
         if payload.hidden:
-            visible_rows = db.conn.execute(
+            visible_rows = _dict_rows(execute_sql(
+                db.conn,
                 """SELECT members.alliance_id
                    FROM alliance_members AS members
                    JOIN alliances ON alliances.id=members.alliance_id
@@ -605,58 +630,63 @@ def set_alliance_visibility(
                    LEFT JOIN alliance_visits AS visits
                      ON visits.alliance_id=members.alliance_id
                     AND visits.user_id=members.user_id
-                   WHERE members.user_id=? AND members.status='active'
+                   WHERE members.user_id=:user_id AND members.status='active'
                      AND COALESCE(visits.is_hidden, 0)=0
-                     AND members.alliance_id!=?
+                     AND members.alliance_id!=:alliance_id
                    ORDER BY COALESCE(visits.is_default, 0) DESC,
                             visits.last_visited_at DESC, members.alliance_id""",
-                (context.user_id, alliance_id),
-            ).fetchall()
+                {"user_id": context.user_id, "alliance_id": alliance_id},
+            ))
             if not visible_rows:
                 raise HTTPException(status_code=409, detail="至少保留一个可见联盟")
-            current_visit = db.conn.execute(
+            current_visit = _dict_row(execute_sql(
+                db.conn,
                 """SELECT is_default FROM alliance_visits
-                   WHERE alliance_id=? AND user_id=?""",
-                (alliance_id, context.user_id),
-            ).fetchone()
+                   WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+                {"alliance_id": alliance_id, "user_id": context.user_id},
+            ))
             was_default = bool(current_visit and current_visit["is_default"])
-            db.conn.execute(
+            execute_sql(
+                db.conn,
                 """INSERT INTO alliance_visits
                    (alliance_id, user_id, is_default, is_hidden, hidden_at,
                     first_visited_at, last_visited_at)
-                   VALUES (?, ?, 0, 1, ?, ?, ?)
+                   VALUES (:alliance_id, :user_id, 0, 1, :now, :now, :now)
                    ON CONFLICT(alliance_id, user_id) DO UPDATE SET
                        is_default=0, is_hidden=1, hidden_at=excluded.hidden_at""",
-                (alliance_id, context.user_id, now, now, now),
+                {"alliance_id": alliance_id, "user_id": context.user_id, "now": now},
             )
             if was_default:
                 next_alliance_id = int(visible_rows[0]["alliance_id"])
-                db.conn.execute(
-                    "UPDATE alliance_visits SET is_default=0 WHERE user_id=?",
-                    (context.user_id,),
+                execute_sql(
+                    db.conn,
+                    "UPDATE alliance_visits SET is_default=0 WHERE user_id=:user_id",
+                    {"user_id": context.user_id},
                 )
-                db.conn.execute(
+                execute_sql(
+                    db.conn,
                     """INSERT INTO alliance_visits
                        (alliance_id, user_id, is_default, is_hidden, hidden_at,
                         first_visited_at, last_visited_at)
-                       VALUES (?, ?, 1, 0, NULL, ?, ?)
+                       VALUES (:alliance_id, :user_id, 1, 0, NULL, :now, :now)
                        ON CONFLICT(alliance_id, user_id) DO UPDATE SET
                            is_default=1, is_hidden=0, hidden_at=NULL,
                            last_visited_at=excluded.last_visited_at""",
-                    (next_alliance_id, context.user_id, now, now),
+                    {"alliance_id": next_alliance_id, "user_id": context.user_id, "now": now},
                 )
                 next_context = resolve_alliance_context(
                     db.conn, user["openid"], next_alliance_id,
                 )
         else:
-            db.conn.execute(
+            execute_sql(
+                db.conn,
                 """INSERT INTO alliance_visits
                    (alliance_id, user_id, is_default, is_hidden, hidden_at,
                     first_visited_at, last_visited_at)
-                   VALUES (?, ?, 0, 0, NULL, ?, ?)
+                   VALUES (:alliance_id, :user_id, 0, 0, NULL, :now, :now)
                    ON CONFLICT(alliance_id, user_id) DO UPDATE SET
                        is_hidden=0, hidden_at=NULL""",
-                (alliance_id, context.user_id, now, now),
+                {"alliance_id": alliance_id, "user_id": context.user_id, "now": now},
             )
     return {
         "alliance_id": alliance_id,
@@ -671,7 +701,7 @@ def set_alliance_visibility(
 def alliance_clans(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     clans = _alliance_clan_overviews(db, context)
     for item in clans:
@@ -693,16 +723,18 @@ def request_alliance_page_refresh(
     alliance_id: int,
     payload: PageRefreshInput,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """提交当前可访问页面对应的按需刷新套餐公共资源任务。"""
     if context.clan(payload.clan_tag) is None and "cwl_live" not in payload.resource_types:
         raise HTTPException(status_code=404, detail="部落不在当前联盟订阅范围内")
     actor_user_id = context.user_id or None
     if actor_user_id is None and context.openid:
-        row = db.conn.execute(
-            "SELECT id FROM wechat_users WHERE openid=?", (context.openid,),
-        ).fetchone()
+        row = _dict_row(execute_sql(
+            db.conn,
+            "SELECT id FROM wechat_users WHERE openid=:openid",
+            {"openid": context.openid},
+        ))
         actor_user_id = int(row["id"]) if row else None
     try:
         results = request_page_refresh(
@@ -739,18 +771,19 @@ def alliance_clan_detail(
     alliance_id: int,
     clan_tag: str,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     clan = _subscribed_clan(context, clan_tag)
     item = next(
         value for value in _alliance_clan_overviews(db, context)
         if value["clan_tag"] == clan.clan_tag
     )
-    profile_row = db.conn.execute(
+    profile_row = _dict_row(execute_sql(
+        db.conn,
         """SELECT status, data_json, updated_at
-           FROM clan_profile_cache WHERE clan_tag = ?""",
-        (clan.clan_tag,),
-    ).fetchone()
+           FROM clan_profile_cache WHERE clan_tag = :clan_tag""",
+        {"clan_tag": clan.clan_tag},
+    ))
     profile = None
     if profile_row and profile_row["data_json"]:
         loaded = _safe_raw(profile_row["data_json"])
@@ -768,7 +801,7 @@ def alliance_clan_detail(
 def alliance_farm_config(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前联盟中标记为 ``farm`` 的部落及其本地互刷缓存。"""
     configured_clans = [
@@ -806,7 +839,7 @@ def alliance_members(
     sort_key: str = "town_hall_level",
     sort_order: str = "desc",
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回联盟订阅部落中的游戏成员，按逐部落权限白名单输出字段。"""
     if page < 1 or page_size < 1 or page_size > 100:
@@ -842,8 +875,9 @@ def alliance_members(
             "refresh": {"allowed": False, "resources": []},
         }
 
-    placeholders = ",".join("?" for _ in selected_tags)
-    rows = db.conn.execute(
+    placeholders, binds = _named_in_clause("clan_tag", selected_tags)
+    rows = _dict_rows(execute_sql(
+        db.conn,
         f"""SELECT player_tag, account_name, town_hall_level, clan_tag, clan_role,
                    trophies, league_name, coc_raw, season_attack_wins,
                    last_activity_at, last_activity_reason, activity_observed_since,
@@ -851,8 +885,8 @@ def alliance_members(
             FROM accounts
             WHERE clan_tag IN ({placeholders})
             ORDER BY clan_tag, town_hall_level DESC, account_name, player_tag""",
-        selected_tags,
-    ).fetchall()
+        binds,
+    ))
     summary = member_summary_map(
         db.conn,
         [row["player_tag"] for row in rows],
@@ -940,7 +974,7 @@ def alliance_members(
 def alliance_current_wars(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     cached = legacy_routes._cached_current_wars(db)
     items = []
@@ -984,7 +1018,7 @@ def alliance_current_war_detail(
     alliance_id: int,
     clan_tag: str,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     clan = _subscribed_clan(context, clan_tag)
     configured = {"tag": clan.clan_tag, "name": clan.clan_name, "category": clan.category}
@@ -1017,7 +1051,7 @@ def alliance_war_history(
     alliance_id: int,
     clan_tag: Optional[str] = None,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前联盟订阅部落的已结束普通战档案，不触发外部同步。"""
     if clan_tag:
@@ -1035,7 +1069,7 @@ def alliance_war_history_detail(
     clan_tag: str,
     war_key: str,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前联盟订阅部落的一场已结束普通战详情。"""
     clan = _subscribed_clan(context, clan_tag)
@@ -1057,7 +1091,7 @@ def alliance_war_stats(
     alliance_id: int,
     clan_tag: Optional[str] = None,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """按当前联盟的战营标签返回普通战固定窗口统计。"""
     combat_clans = [clan for clan in context.clans if clan.category == "combat"]
@@ -1097,7 +1131,7 @@ def alliance_league_stats(
     alliance_id: int,
     period: Optional[str] = None,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前已认证战营成员在联盟实战联赛队伍中的滚动统计。"""
     if context.role not in {"admin", "leader"} or not any(
@@ -1123,24 +1157,31 @@ def alliance_league_stats(
     })
     accounts = {}
     if member_clan_tags:
-        clan_placeholders = ",".join("?" for _ in member_clan_tags)
+        clan_placeholders, clan_binds = _named_in_clause("clan_tag", member_clan_tags)
         accounts = {
-            row["player_tag"]: dict(row)
-            for row in db.conn.execute(
+            row["player_tag"]: row
+            for row in _dict_rows(execute_sql(
+                db.conn,
                 f"""SELECT player_tag, account_name, town_hall_level
                     FROM accounts
                     WHERE COALESCE(membership_status, 'member') = 'member'
                       AND clan_tag IN ({clan_placeholders})
                       AND player_tag IS NOT NULL""",
-                member_clan_tags,
-            ).fetchall()
+                clan_binds,
+            ))
         }
     tags = sorted(accounts)
     rows = []
     if tags:
-        month_placeholders = ",".join("?" for _ in all_months)
-        clan_placeholders = ",".join("?" for _ in member_clan_tags)
-        rows = db.conn.execute(
+        month_placeholders, month_binds = _named_in_clause("period", all_months)
+        clan_placeholders, clan_binds = _named_in_clause("clan_tag", member_clan_tags)
+        binds = {
+            "alliance_id": context.alliance_id,
+            **month_binds,
+            **clan_binds,
+        }
+        rows = _dict_rows(execute_sql(
+            db.conn,
             f"""SELECT results.player_tag, results.account_name, results.period,
                        results.attacks, results.offense_3stars,
                        results.defense_3stars, results.defense_total,
@@ -1149,7 +1190,7 @@ def alliance_league_stats(
                 JOIN accounts AS current_members
                   ON current_members.player_tag = results.player_tag
                 JOIN alliance_cwl_seasons AS seasons
-                  ON seasons.alliance_id = ? AND seasons.period = results.period
+                  ON seasons.alliance_id = :alliance_id AND seasons.period = results.period
                 JOIN alliance_cwl_teams AS teams
                   ON teams.season_id = seasons.id
                  AND teams.clan_tag = results.clan_tag
@@ -1157,8 +1198,8 @@ def alliance_league_stats(
                 WHERE results.period IN ({month_placeholders})
                   AND COALESCE(current_members.membership_status, 'member') = 'member'
                   AND current_members.clan_tag IN ({clan_placeholders})""",
-            (context.alliance_id, *all_months, *member_clan_tags),
-        ).fetchall()
+            binds,
+        ))
     metrics: dict[str, dict[str, dict[str, int]]] = defaultdict(
         lambda: {
             key: {"offense_3stars": 0, "attacks": 0, "defense_3stars": 0, "defense_total": 0}
@@ -1226,7 +1267,7 @@ def _cwl_config_error(exc: CwlConfigError) -> HTTPException:
 
 def _configured_cwl_teams(
     context: AllianceContext,
-    db: Database,
+    db: CoreDatabaseSession,
     period: str,
 ) -> tuple[dict | None, list[dict]]:
     """读取已确认的联盟月度队伍，并适配既有 CWL 展示构建器。"""
@@ -1260,7 +1301,7 @@ def _configured_cwl_teams(
 def _platform_cwl_context(
     user: dict,
     alliance_id: int,
-    db: Database,
+    db: CoreDatabaseSession,
 ) -> AllianceContext:
     """构建仅供超级管理入口使用的 CWL 管理上下文。"""
     try:
@@ -1284,7 +1325,7 @@ def _platform_cwl_context(
     )
 
 
-def _decorate_cwl_season_teams(db: Database, season: dict) -> dict:
+def _decorate_cwl_season_teams(db: CoreDatabaseSession, season: dict) -> dict:
     """补齐配置页需要的 COC 首领与月度联赛管理展示字段。"""
     teams = season.get("teams") or []
     if not teams:
@@ -1298,20 +1339,22 @@ def _decorate_cwl_season_teams(db: Database, season: dict) -> dict:
     }
     leaders: dict[str, str] = {}
     if tags:
-        placeholders = ",".join("?" for _ in tags)
-        for row in db.conn.execute(
+        placeholders, binds = _named_in_clause("clan_tag", tags)
+        for row in _dict_rows(execute_sql(
+            db.conn,
             f"""SELECT clan_tag, account_name FROM accounts
                 WHERE membership_status='member' AND clan_role='leader'
                   AND clan_tag IN ({placeholders})""",
-            tags,
-        ).fetchall():
+            binds,
+        )):
             tag = normalize_tag(row["clan_tag"])
             if tag and row["account_name"]:
                 leaders[tag] = str(row["account_name"]).strip()
-        for row in db.conn.execute(
+        for row in _dict_rows(execute_sql(
+            db.conn,
             f"SELECT clan_tag, data_json FROM clan_profile_cache WHERE clan_tag IN ({placeholders})",
-            tags,
-        ).fetchall():
+            binds,
+        )):
             tag = normalize_tag(row["clan_tag"])
             if not tag or leaders.get(tag):
                 continue
@@ -1332,7 +1375,7 @@ def _decorate_cwl_season_teams(db: Database, season: dict) -> dict:
 
 def _alliance_cwl_available_periods(
     context: AllianceContext,
-    db: Database,
+    db: CoreDatabaseSession,
 ) -> list[dict]:
     current = legacy_routes._current_cwl_live_period()
     items = [{"period": current, "label": f"{current[:4]}年{int(current[5:])}月", "current": True}]
@@ -1352,10 +1395,9 @@ def _alliance_cwl_available_periods(
 def alliance_cwl_seasons_list(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     seasons = [_decorate_cwl_season_teams(db, item) for item in list_seasons(db.conn, context)]
-    db.conn.commit()
     return {"alliance_id": alliance_id, "count": len(seasons), "seasons": seasons}
 
 
@@ -1364,7 +1406,7 @@ def alliance_cwl_season_detail(
     alliance_id: int,
     period: str,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         season = season_payload(
@@ -1378,7 +1420,6 @@ def alliance_cwl_season_detail(
     if season is None:
         raise HTTPException(status_code=404, detail="联赛月份配置不存在")
     season = _decorate_cwl_season_teams(db, season)
-    db.conn.commit()
     return {"alliance_id": alliance_id, **season}
 
 
@@ -1387,7 +1428,7 @@ def alliance_cwl_season_create(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1402,7 +1443,7 @@ def alliance_cwl_season_copy_previous(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1418,7 +1459,7 @@ def alliance_cwl_team_add(
     period: str,
     payload: CwlTeamInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1444,7 +1485,7 @@ def alliance_cwl_team_update(
     team_id: int,
     payload: CwlTeamInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1471,7 +1512,7 @@ def alliance_cwl_team_delete(
     period: str,
     team_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1488,7 +1529,7 @@ def alliance_cwl_team_correct_tag(
     team_id: int,
     payload: CwlTagCorrectionInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1512,7 +1553,7 @@ def alliance_cwl_team_amend(
     team_id: int,
     payload: CwlFrozenTeamAmendInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1538,7 +1579,7 @@ def alliance_cwl_season_confirm(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _context(user, alliance_id, db)
     try:
@@ -1553,7 +1594,7 @@ def platform_cwl_season_detail(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1563,7 +1604,6 @@ def platform_cwl_season_detail(
     if season is None:
         raise HTTPException(status_code=404, detail="联赛月份配置不存在")
     season = _decorate_cwl_season_teams(db, season)
-    db.conn.commit()
     return {"alliance_id": alliance_id, "platform_admin": True, **season}
 
 
@@ -1572,7 +1612,7 @@ def platform_cwl_season_create(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1587,7 +1627,7 @@ def platform_cwl_season_copy_previous(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1603,7 +1643,7 @@ def platform_cwl_team_add(
     period: str,
     payload: CwlTeamInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1625,7 +1665,7 @@ def platform_cwl_team_update(
     team_id: int,
     payload: CwlTeamInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1646,7 +1686,7 @@ def platform_cwl_team_delete(
     period: str,
     team_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1663,7 +1703,7 @@ def platform_cwl_team_amend(
     team_id: int,
     payload: CwlFrozenTeamAmendInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1683,7 +1723,7 @@ def platform_cwl_season_confirm(
     alliance_id: int,
     period: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     context = _platform_cwl_context(user, alliance_id, db)
     try:
@@ -1698,7 +1738,7 @@ def alliance_cwl_live(
     alliance_id: int,
     period: Optional[str] = None,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     selected_period = period or legacy_routes._current_cwl_live_period()
     if not legacy_routes._valid_period(selected_period):
@@ -1723,7 +1763,6 @@ def alliance_cwl_live(
             ["cwl_live"],
             period=selected_period,
         )
-    db.conn.commit()
     return result
 
 
@@ -1735,7 +1774,7 @@ def alliance_cwl_live_detail(
     round: Optional[int] = None,
     view: Optional[str] = None,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     selected_period = period or legacy_routes._current_cwl_live_period()
     normalized = normalize_tag(clan_tag)
@@ -1757,7 +1796,6 @@ def alliance_cwl_live_detail(
     result["refresh"] = _page_refresh(
         db, context, normalized, ["cwl_live"], period=selected_period,
     )
-    db.conn.commit()
     return result
 
 
@@ -1765,7 +1803,7 @@ def alliance_cwl_live_detail(
 def alliance_cwl_check_in(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前联盟本月联赛队伍的出刀点名；只读共享 Tag 缓存。"""
     period = legacy_routes._current_cwl_live_period()
@@ -1784,7 +1822,7 @@ def alliance_cwl_check_in(
 def alliance_cwl_assembly(
     alliance_id: int,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前联盟本月联赛队伍的集结检查；只读共享 Tag 缓存。"""
     period = legacy_routes._current_cwl_live_period()
@@ -1804,7 +1842,7 @@ def alliance_cwl_assembly_detail(
     alliance_id: int,
     clan_tag: str,
     context: AllianceContext = Depends(alliance_view_context),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """返回当前联盟本月指定联赛部落的集结详情。"""
     period = legacy_routes._current_cwl_live_period()

@@ -9,9 +9,9 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from modules.farm_system.repository import FarmAccountRepository
-from shared.db.connection import Database
+from shared.db.core import CoreDatabaseSession
 
-from .deps import get_db
+from .deps import get_core_db
 
 
 FARM_JWT_AUDIENCE = "farm-system"
@@ -80,7 +80,7 @@ def decode_farm_token(token: str) -> dict:
 
 def require_farm_account(
     credentials: HTTPAuthorizationCredentials = Depends(farm_security),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ) -> dict:
     payload = decode_farm_token(credentials.credentials)
     try:

@@ -17,8 +17,10 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
+from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
+
 from modules.coc_sync.official.mapper import normalize_tag
-from shared.db.sql import execute_sql, row_to_dict
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .plans import (
     ACTIVE_PLAN_CODES,
@@ -36,6 +38,14 @@ class AllianceOperationError(RuntimeError):
     def __init__(self, message: str, *, status_code: int = 400):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _one(conn, statement: str, parameters: Mapping[str, object] | None = None) -> dict | None:
+    return row_to_dict(execute_sql(conn, statement, parameters).fetchone())
+
+
+def _all(conn, statement: str, parameters: Mapping[str, object] | None = None) -> list[dict]:
+    return [row_to_dict(row) for row in execute_sql(conn, statement, parameters).fetchall()]
 
 
 def _now(value: datetime | None = None) -> datetime:
@@ -61,6 +71,17 @@ def _parse_time(value: object) -> datetime | None:
     return result.astimezone(timezone.utc)
 
 
+def _effective_grant_status(status: object, expires_at: object, *, now: datetime | None = None) -> str | None:
+    """Return the displayed grant state without relying on a database date dialect."""
+    if status is None:
+        return None
+    current = _now(now)
+    expiry = _parse_time(expires_at)
+    if status == "active" and expiry is not None and expiry <= current:
+        return "grace" if expiry > current - timedelta(days=7) else "expired"
+    return str(status)
+
+
 def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -72,32 +93,31 @@ def _clan_tag(value: str) -> str:
     return tag
 
 
-def _user(conn: sqlite3.Connection, openid: str) -> sqlite3.Row:
-    row = conn.execute(
-        "SELECT * FROM wechat_users WHERE openid=?", (openid,),
-    ).fetchone()
+def _user(conn, openid: str) -> dict:
+    row = _one(conn, "SELECT * FROM wechat_users WHERE openid=:openid", {"openid": openid})
     if row is None:
         raise AllianceOperationError("微信账号不存在，请重新登录", status_code=401)
     return row
 
 
 def _member(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
     roles: set[str] | None = None,
-) -> sqlite3.Row:
-    row = conn.execute(
+) -> dict:
+    row = _one(
+        conn,
         """SELECT users.id AS user_id, members.id AS member_id, members.role,
                   members.status AS member_status, alliances.name,
                   alliances.status AS alliance_status, alliances.plan_code
            FROM wechat_users AS users
            JOIN alliance_members AS members ON members.user_id=users.id
            JOIN alliances ON alliances.id=members.alliance_id
-           WHERE users.openid=? AND alliances.id=?""",
-        (openid, int(alliance_id)),
-    ).fetchone()
+           WHERE users.openid=:openid AND alliances.id=:alliance_id""",
+        {"openid": openid, "alliance_id": int(alliance_id)},
+    )
     if row is None or row["member_status"] != "active" or row["alliance_status"] != "active":
         raise AllianceOperationError("联盟不存在或当前用户无权访问", status_code=404)
     if roles and row["role"] not in roles:
@@ -160,20 +180,21 @@ def _platform_audit(
     )
 
 
-def platform_admin_capability(conn: sqlite3.Connection, openid: str) -> dict:
-    row = conn.execute(
+def platform_admin_capability(conn, openid: str) -> dict:
+    row = _one(
+        conn,
         """SELECT users.id,
                   CASE WHEN admins.status='active' THEN 1 ELSE 0 END AS db_admin
            FROM wechat_users AS users
            LEFT JOIN platform_admins AS admins ON admins.user_id=users.id
-           WHERE users.openid=?""",
-        (openid,),
-    ).fetchone()
+           WHERE users.openid=:openid""",
+        {"openid": openid},
+    )
     allowed = bool(row and row["db_admin"])
     return {"allowed": allowed}
 
 
-def require_platform_admin(conn: sqlite3.Connection, openid: str) -> sqlite3.Row:
+def require_platform_admin(conn, openid: str) -> dict:
     user = _user(conn, openid)
     if not platform_admin_capability(conn, openid)["allowed"]:
         raise AllianceOperationError("仅平台管理员可以执行此操作", status_code=403)
@@ -181,7 +202,7 @@ def require_platform_admin(conn: sqlite3.Connection, openid: str) -> sqlite3.Row
 
 
 def create_platform_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     name: str,
     *,
@@ -194,25 +215,38 @@ def create_platform_alliance(
         raise AllianceOperationError("联盟名称不能为空", status_code=422)
     if len(display_name) > 30:
         raise AllianceOperationError("联盟名称不能超过 30 个字符", status_code=422)
-    if conn.execute(
+    if _one(
+        conn,
         "SELECT 1 FROM alliance_plans WHERE plan_code='free' AND status='active'",
-    ).fetchone() is None:
+    ) is None:
         raise AllianceOperationError("免费套餐尚未初始化", status_code=503)
     timestamp = _iso(now)
-    with conn:
-        cursor = conn.execute(
+    with transaction_scope(conn, write=True):
+        inserted = _one(
+            conn,
             """INSERT INTO alliances
                (alliance_key, name, status, plan_code, creation_source,
                 created_by_user_id, created_at, updated_at)
-               VALUES (?, ?, 'active', 'free', 'platform', ?, ?, ?)""",
-            (f"platform-{uuid.uuid4().hex}", display_name, int(actor["id"]), timestamp, timestamp),
+               VALUES (:alliance_key, :name, 'active', 'free', 'platform',
+                       :user_id, :created_at, :updated_at)
+               RETURNING id""",
+            {
+                "alliance_key": f"platform-{uuid.uuid4().hex}", "name": display_name,
+                "user_id": int(actor["id"]), "created_at": timestamp,
+                "updated_at": timestamp,
+            },
         )
-        alliance_id = int(cursor.lastrowid)
-        conn.execute(
+        alliance_id = int(inserted["id"])
+        execute_sql(
+            conn,
             """INSERT INTO alliance_members
                (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
-               VALUES (?, ?, 'leader', 'active', ?, ?, ?)""",
-            (alliance_id, int(actor["id"]), timestamp, timestamp, timestamp),
+               VALUES (:alliance_id, :user_id, 'leader', 'active',
+                       :joined_at, :created_at, :updated_at)""",
+            {
+                "alliance_id": alliance_id, "user_id": int(actor["id"]),
+                "joined_at": timestamp, "created_at": timestamp, "updated_at": timestamp,
+            },
         )
         details = {"name": display_name, "plan_code": "free", "source": "platform"}
         _alliance_audit(
@@ -228,10 +262,12 @@ def create_platform_alliance(
     return {"alliance_id": alliance_id, "name": display_name, "plan_code": "free", "status": "active"}
 
 
-def _setting(conn: sqlite3.Connection, key: str, default: object) -> object:
-    row = conn.execute(
-        "SELECT value_json FROM platform_settings WHERE setting_key=?", (key,),
-    ).fetchone()
+def _setting(conn, key: str, default: object) -> object:
+    row = row_to_dict(execute_sql(
+        conn,
+        "SELECT value_json FROM platform_settings WHERE setting_key=:setting_key",
+        {"setting_key": key},
+    ).fetchone())
     if row is None:
         return default
     try:
@@ -240,16 +276,18 @@ def _setting(conn: sqlite3.Connection, key: str, default: object) -> object:
         return default
 
 
-def free_registration_policy(conn: sqlite3.Connection) -> dict:
+def free_registration_policy(conn) -> dict:
     enabled = bool(_setting(conn, "free_registration_enabled", False))
     try:
         limit = max(0, min(10000, int(_setting(conn, "free_registration_limit", 20))))
     except (TypeError, ValueError):
         limit = 20
-    active = int(conn.execute(
-        """SELECT COUNT(*) FROM alliances
+    active_row = row_to_dict(execute_sql(
+        conn,
+        """SELECT COUNT(*) AS active_count FROM alliances
            WHERE plan_code='free' AND status='active' AND creation_source='user'"""
-    ).fetchone()[0])
+    ).fetchone())
+    active = int(active_row["active_count"])
     return {
         "public_open": enabled,
         "limit": limit,
@@ -260,7 +298,7 @@ def free_registration_policy(conn: sqlite3.Connection) -> dict:
 
 
 def update_platform_settings(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     *,
     free_registration_enabled: bool,
@@ -276,17 +314,21 @@ def update_platform_settings(
         "free_registration_enabled": bool(free_registration_enabled),
         "free_registration_limit": limit,
     }
-    with conn:
+    with transaction_scope(conn, write=True):
         for key, value in values.items():
-            conn.execute(
+            execute_sql(
+                conn,
                 """INSERT INTO platform_settings
                    (setting_key, value_json, updated_by_user_id, updated_at)
-                   VALUES (?, ?, ?, ?)
+                   VALUES (:setting_key, :value_json, :user_id, :updated_at)
                    ON CONFLICT(setting_key) DO UPDATE SET
                        value_json=excluded.value_json,
                        updated_by_user_id=excluded.updated_by_user_id,
                        updated_at=excluded.updated_at""",
-                (key, _json(value), actor["id"], timestamp),
+                {
+                    "setting_key": key, "value_json": _json(value),
+                    "user_id": actor["id"], "updated_at": timestamp,
+                },
             )
         _platform_audit(
             conn, actor_user_id=int(actor["id"]), action="platform_settings_updated",
@@ -295,25 +337,26 @@ def update_platform_settings(
     return free_registration_policy(conn)
 
 
-def verification_entry(conn: sqlite3.Connection, openid: str, alliance_id: int) -> dict:
+def verification_entry(conn, openid: str, alliance_id: int) -> dict:
     context = _member(conn, openid, alliance_id)
-    clans = conn.execute(
+    clans = _all(
+        conn,
         """SELECT clan_tag, clan_name, verification_status, verified_at
-           FROM alliance_clans WHERE alliance_id=? AND status='active'
+           FROM alliance_clans WHERE alliance_id=:alliance_id AND status='active'
            ORDER BY sort_order, id""",
-        (alliance_id,),
-    ).fetchall()
+        {"alliance_id": alliance_id},
+    )
     return {
         "mode": "manual",
         "self_service_available": False,
         "can_manage": context["role"] in {"admin", "leader"},
         "message": "认证暂由后台人工处理，请联系作者微信 pluto1944606",
-        "clans": [dict(row) for row in clans],
+        "clans": clans,
     }
 
 
 def rename_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     name: str,
@@ -327,10 +370,11 @@ def rename_alliance(
     if len(display_name) > 30:
         raise AllianceOperationError("联盟名称不能超过 30 个字符", status_code=422)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliances SET name=?, updated_at=? WHERE id=?",
-            (display_name, timestamp, int(alliance_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliances SET name=:name, updated_at=:updated_at WHERE id=:id",
+            {"name": display_name, "updated_at": timestamp, "id": int(alliance_id)},
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -341,7 +385,7 @@ def rename_alliance(
 
 
 def _managed_clan_actor(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -351,10 +395,10 @@ def _managed_clan_actor(
 ) -> Mapping[str, object]:
     if platform:
         user = require_platform_admin(conn, openid)
-        alliance = conn.execute(
-            "SELECT name, status, plan_code FROM alliances WHERE id=?",
-            (int(alliance_id),),
-        ).fetchone()
+        alliance = _one(
+            conn, "SELECT name, status, plan_code FROM alliances WHERE id=:id",
+            {"id": int(alliance_id)},
+        )
         if alliance is None or alliance["status"] == "archived":
             raise AllianceOperationError("联盟不存在", status_code=404)
         if alliance["status"] != "active":
@@ -371,11 +415,12 @@ def _managed_clan_actor(
     if not plan_allows_user_management(actor["plan_code"]):
         raise AllianceOperationError("当前联盟的部落由系统配置，不能在小程序内修改", status_code=409)
     if plan_requires_expiry(actor["plan_code"]):
-        latest_grant = conn.execute(
+        latest_grant = _one(
+            conn,
             """SELECT status, expires_at FROM alliance_plan_grants
-               WHERE alliance_id=? ORDER BY id DESC LIMIT 1""",
-            (int(alliance_id),),
-        ).fetchone()
+               WHERE alliance_id=:alliance_id ORDER BY id DESC LIMIT 1""",
+            {"alliance_id": int(alliance_id)},
+        )
         grant_expiry = _parse_time(latest_grant["expires_at"]) if latest_grant else None
         if latest_grant is not None and (
             latest_grant["status"] != "active"
@@ -386,7 +431,7 @@ def _managed_clan_actor(
 
 
 def list_managed_clans(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -394,10 +439,10 @@ def list_managed_clans(
 ) -> dict:
     if platform:
         user = require_platform_admin(conn, openid)
-        alliance = conn.execute(
-            "SELECT name, status, plan_code FROM alliances WHERE id=?",
-            (int(alliance_id),),
-        ).fetchone()
+        alliance = _one(
+            conn, "SELECT name, status, plan_code FROM alliances WHERE id=:id",
+            {"id": int(alliance_id)},
+        )
         if alliance is None or alliance["status"] == "archived":
             raise AllianceOperationError("联盟不存在", status_code=404)
         actor = {
@@ -407,30 +452,33 @@ def list_managed_clans(
         }
     else:
         actor = {**dict(_member(conn, openid, alliance_id)), "platform_admin": False}
-    plan = conn.execute(
+    plan = _one(
+        conn,
         """SELECT alliances.plan_code, plans.max_clans FROM alliances
            JOIN alliance_plans AS plans ON plans.plan_code=alliances.plan_code
-           WHERE alliances.id=?""",
-        (int(alliance_id),),
-    ).fetchone()
-    rows = conn.execute(
+           WHERE alliances.id=:alliance_id""",
+        {"alliance_id": int(alliance_id)},
+    )
+    rows = _all(
+        conn,
         """SELECT id, clan_tag, clan_name, category, sort_order, status,
                   verification_status, verified_at
-           FROM alliance_clans WHERE alliance_id=?
+           FROM alliance_clans WHERE alliance_id=:alliance_id
            ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, sort_order, id""",
-        (int(alliance_id),),
-    ).fetchall()
+        {"alliance_id": int(alliance_id)},
+    )
     active_count = sum(1 for row in rows if row["status"] == "active")
     plan_allows_management = bool(
         plan and plan_allows_user_management(plan["plan_code"])
     )
     entitlement_status = "active"
     if plan and plan_requires_expiry(plan["plan_code"]):
-        latest_grant = conn.execute(
+        latest_grant = _one(
+            conn,
             """SELECT status, expires_at FROM alliance_plan_grants
-               WHERE alliance_id=? ORDER BY id DESC LIMIT 1""",
-            (int(alliance_id),),
-        ).fetchone()
+               WHERE alliance_id=:alliance_id ORDER BY id DESC LIMIT 1""",
+            {"alliance_id": int(alliance_id)},
+        )
         grant_expiry = _parse_time(latest_grant["expires_at"]) if latest_grant else None
         if latest_grant is not None and (
             latest_grant["status"] != "active"
@@ -464,12 +512,12 @@ def list_managed_clans(
             can_change_membership and active_count < (int(plan["max_clans"]) if plan else 1)
         )),
         "can_remove": can_change_membership,
-        "clans": [dict(row) for row in rows],
+        "clans": rows,
     }
 
 
 def add_managed_clan(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -487,63 +535,90 @@ def add_managed_clan(
     selected_category = str(category or "").strip()
     if selected_category not in _CATEGORIES:
         raise AllianceOperationError("部落标签仅支持实战、战营、互刷或偷矿", status_code=422)
-    profile = conn.execute(
-        "SELECT clan_name FROM clan_profile_cache WHERE clan_tag=?", (tag,),
-    ).fetchone()
+    profile = _one(
+        conn, "SELECT clan_name FROM clan_profile_cache WHERE clan_tag=:clan_tag",
+        {"clan_tag": tag},
+    )
     display_name = str(clan_name or "").strip() or (
         profile["clan_name"] if profile and profile["clan_name"] else tag
     )
     if len(display_name) > 40:
         raise AllianceOperationError("部落名称不能超过 40 个字符", status_code=422)
     timestamp = _iso(now)
-    existing = conn.execute(
-        "SELECT * FROM alliance_clans WHERE alliance_id=? AND clan_tag=?",
-        (int(alliance_id), tag),
-    ).fetchone()
+    existing = _one(
+        conn, "SELECT * FROM alliance_clans WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag",
+        {"alliance_id": int(alliance_id), "clan_tag": tag},
+    )
     if existing is not None and existing["status"] == "active":
         raise AllianceOperationError("该部落已在当前联盟中", status_code=409)
-    active_count = int(conn.execute(
-        "SELECT COUNT(*) FROM alliance_clans WHERE alliance_id=? AND status='active'",
-        (int(alliance_id),),
-    ).fetchone()[0])
+    active_count_row = _one(
+        conn,
+        """SELECT COUNT(*) AS active_count FROM alliance_clans
+           WHERE alliance_id=:alliance_id AND status='active'""",
+        {"alliance_id": int(alliance_id)},
+    )
+    active_count = int(active_count_row["active_count"])
     if not actor["platform_admin"]:
-        plan_limit = conn.execute(
+        plan_limit = _one(
+            conn,
             """SELECT plans.max_clans FROM alliances
                JOIN alliance_plans AS plans ON plans.plan_code=alliances.plan_code
-               WHERE alliances.id=?""",
-            (int(alliance_id),),
-        ).fetchone()
+               WHERE alliances.id=:alliance_id""",
+            {"alliance_id": int(alliance_id)},
+        )
         if plan_limit is None or active_count >= int(plan_limit["max_clans"]):
             raise AllianceOperationError("已达到当前套餐的部落数量上限", status_code=409)
     try:
-        with conn:
+        with transaction_scope(conn, write=True):
             if actor["platform_admin"]:
-                conn.execute(
+                execute_sql(
+                    conn,
                     """UPDATE alliances
-                       SET clan_limit_override=MAX(COALESCE(clan_limit_override, 0), ?),
-                           updated_at=?
-                       WHERE id=?""",
-                    (active_count + 1, timestamp, int(alliance_id)),
+                       SET clan_limit_override=CASE
+                               WHEN COALESCE(clan_limit_override, 0) < :new_limit
+                                   THEN :new_limit
+                               ELSE clan_limit_override
+                           END,
+                           updated_at=:updated_at
+                       WHERE id=:alliance_id""",
+                    {
+                        "new_limit": active_count + 1, "updated_at": timestamp,
+                        "alliance_id": int(alliance_id),
+                    },
                 )
             if existing is None:
-                order = int(conn.execute(
-                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM alliance_clans WHERE alliance_id=?",
-                    (int(alliance_id),),
-                ).fetchone()[0])
-                conn.execute(
+                order_row = _one(
+                    conn,
+                    """SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order
+                       FROM alliance_clans WHERE alliance_id=:alliance_id""",
+                    {"alliance_id": int(alliance_id)},
+                )
+                order = int(order_row["next_order"])
+                execute_sql(
+                    conn,
                     """INSERT INTO alliance_clans
                        (alliance_id, clan_tag, clan_name, category, sort_order, status,
                         verification_status, source, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, 'active', 'unverified', 'manual', ?, ?)""",
-                    (int(alliance_id), tag, display_name, selected_category, order, timestamp, timestamp),
+                       VALUES (:alliance_id, :clan_tag, :clan_name, :category, :sort_order,
+                               'active', 'unverified', 'manual', :created_at, :updated_at)""",
+                    {
+                        "alliance_id": int(alliance_id), "clan_tag": tag,
+                        "clan_name": display_name, "category": selected_category,
+                        "sort_order": order, "created_at": timestamp, "updated_at": timestamp,
+                    },
                 )
                 action = "managed_clan_added"
             else:
-                conn.execute(
-                    """UPDATE alliance_clans SET clan_name=?, category=?, status='active',
+                execute_sql(
+                    conn,
+                    """UPDATE alliance_clans SET clan_name=:clan_name, category=:category,
+                              status='active',
                               verification_status='unverified', verified_by_user_id=NULL,
-                              verified_at=NULL, updated_at=? WHERE id=?""",
-                    (display_name, selected_category, timestamp, existing["id"]),
+                              verified_at=NULL, updated_at=:updated_at WHERE id=:id""",
+                    {
+                        "clan_name": display_name, "category": selected_category,
+                        "updated_at": timestamp, "id": existing["id"],
+                    },
                 )
                 action = "managed_clan_reactivated"
             _alliance_audit(
@@ -559,8 +634,8 @@ def add_managed_clan(
                     details={"alliance_id": int(alliance_id), "category": selected_category},
                     timestamp=timestamp,
                 )
-    except sqlite3.IntegrityError as exc:
-        if "active clan limit" in str(exc):
+    except (sqlite3.IntegrityError, SQLAlchemyIntegrityError) as exc:
+        if "active clan limit" in str(exc).lower():
             raise AllianceOperationError("已达到当前套餐的部落数量上限", status_code=409) from exc
         raise
     return {
@@ -570,7 +645,7 @@ def add_managed_clan(
 
 
 def update_managed_clan(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     clan_tag: str,
@@ -585,11 +660,12 @@ def update_managed_clan(
     selected_category = str(category or "").strip()
     if selected_category not in _CATEGORIES:
         raise AllianceOperationError("部落标签仅支持实战、战营、互刷或偷矿", status_code=422)
-    row = conn.execute(
+    row = _one(
+        conn,
         """SELECT id, clan_name, category, verification_status FROM alliance_clans
-           WHERE alliance_id=? AND clan_tag=? AND status='active'""",
-        (int(alliance_id), tag),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag AND status='active'""",
+        {"alliance_id": int(alliance_id), "clan_tag": tag},
+    )
     if row is None:
         raise AllianceOperationError("部落不在当前有效订阅中", status_code=404)
     display_name = row["clan_name"]
@@ -598,10 +674,15 @@ def update_managed_clan(
         if len(display_name) > 40:
             raise AllianceOperationError("部落名称不能超过 40 个字符", status_code=422)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliance_clans SET clan_name=?, category=?, updated_at=? WHERE id=?",
-            (display_name, selected_category, timestamp, row["id"]),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            """UPDATE alliance_clans SET clan_name=:clan_name, category=:category,
+               updated_at=:updated_at WHERE id=:id""",
+            {
+                "clan_name": display_name, "category": selected_category,
+                "updated_at": timestamp, "id": row["id"],
+            },
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -630,7 +711,7 @@ def update_managed_clan(
 
 
 def reorder_managed_clans(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     clan_tags: list[str],
@@ -642,21 +723,26 @@ def reorder_managed_clans(
     tags = [_clan_tag(tag) for tag in clan_tags]
     if len(tags) != len(set(tags)):
         raise AllianceOperationError("部落顺序中存在重复标签", status_code=422)
-    rows = conn.execute(
+    rows = _all(
+        conn,
         """SELECT clan_tag FROM alliance_clans
-           WHERE alliance_id=? AND status='active' ORDER BY sort_order, id""",
-        (int(alliance_id),),
-    ).fetchall()
+           WHERE alliance_id=:alliance_id AND status='active' ORDER BY sort_order, id""",
+        {"alliance_id": int(alliance_id)},
+    )
     current_tags = [row["clan_tag"] for row in rows]
     if len(tags) != len(current_tags) or set(tags) != set(current_tags):
         raise AllianceOperationError("部落顺序必须包含当前全部有效部落", status_code=422)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         for order, tag in enumerate(tags):
-            conn.execute(
-                """UPDATE alliance_clans SET sort_order=?, updated_at=?
-                   WHERE alliance_id=? AND clan_tag=? AND status='active'""",
-                (order, timestamp, int(alliance_id), tag),
+            execute_sql(
+                conn,
+                """UPDATE alliance_clans SET sort_order=:sort_order, updated_at=:updated_at
+                   WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag AND status='active'""",
+                {
+                    "sort_order": order, "updated_at": timestamp,
+                    "alliance_id": int(alliance_id), "clan_tag": tag,
+                },
             )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -673,7 +759,7 @@ def reorder_managed_clans(
 
 
 def remove_managed_clan(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     clan_tag: str,
@@ -686,19 +772,22 @@ def remove_managed_clan(
         leader_required=True, now=now,
     )
     tag = _clan_tag(clan_tag)
-    row = conn.execute(
+    row = _one(
+        conn,
         """SELECT id, status, verification_status FROM alliance_clans
-           WHERE alliance_id=? AND clan_tag=?""",
-        (int(alliance_id), tag),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag""",
+        {"alliance_id": int(alliance_id), "clan_tag": tag},
+    )
     if row is None or row["status"] != "active":
         raise AllianceOperationError("部落不在当前有效订阅中", status_code=404)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
             """UPDATE alliance_clans SET status='removed', verification_status='revoked',
-                      verified_by_user_id=NULL, verified_at=NULL, updated_at=? WHERE id=?""",
-            (timestamp, row["id"]),
+                      verified_by_user_id=NULL, verified_at=NULL, updated_at=:updated_at
+               WHERE id=:id""",
+            {"updated_at": timestamp, "id": row["id"]},
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -716,7 +805,7 @@ def remove_managed_clan(
 
 
 def manual_set_clan_verification(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     clan_tag: str,
@@ -730,37 +819,42 @@ def manual_set_clan_verification(
     if selected not in {"verified", "unverified", "disputed", "revoked"}:
         raise AllianceOperationError("不支持的认证状态", status_code=422)
     tag = normalize_tag(clan_tag)
-    row = conn.execute(
+    row = _one(
+        conn,
         """SELECT id, verification_status FROM alliance_clans
-           WHERE alliance_id=? AND clan_tag=? AND status='active'""",
-        (int(alliance_id), tag),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND clan_tag=:clan_tag AND status='active'""",
+        {"alliance_id": int(alliance_id), "clan_tag": tag},
+    )
     if row is None:
         raise AllianceOperationError("部落不在目标联盟订阅范围内", status_code=404)
-    also_verified: list[sqlite3.Row] = []
+    also_verified: list[dict] = []
     if selected == "verified":
-        also_verified = conn.execute(
+        also_verified = _all(
+            conn,
             """SELECT alliances.id AS alliance_id, alliances.name
                FROM alliance_clans AS clans
                JOIN alliances ON alliances.id=clans.alliance_id
-               WHERE clans.clan_tag=? AND clans.verification_status='verified'
+               WHERE clans.clan_tag=:clan_tag AND clans.verification_status='verified'
                  AND clans.status='active' AND alliances.status='active'
-                 AND alliances.id != ?
+                 AND alliances.id != :alliance_id
                ORDER BY alliances.id""",
-            (tag, int(alliance_id)),
-        ).fetchall()
+            {"clan_tag": tag, "alliance_id": int(alliance_id)},
+        )
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
             """UPDATE alliance_clans
-               SET verification_status=?, verified_by_user_id=?, verified_at=?, updated_at=?
-               WHERE id=?""",
-            (
-                selected,
-                actor["id"] if selected == "verified" else None,
-                timestamp if selected == "verified" else None,
-                timestamp, row["id"],
-            ),
+               SET verification_status=:verification_status,
+                   verified_by_user_id=:verified_by_user_id,
+                   verified_at=:verified_at, updated_at=:updated_at
+               WHERE id=:id""",
+            {
+                "verification_status": selected,
+                "verified_by_user_id": actor["id"] if selected == "verified" else None,
+                "verified_at": timestamp if selected == "verified" else None,
+                "updated_at": timestamp, "id": row["id"],
+            },
         )
         details = {
             "before": row["verification_status"], "after": selected,
@@ -791,7 +885,7 @@ def manual_set_clan_verification(
 
 
 def create_share_link(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -812,35 +906,47 @@ def create_share_link(
     current = _now(now)
     timestamp = _iso(current)
     expires_at = _iso(current + timedelta(days=days))
-    active_links = int(conn.execute(
-        """SELECT COUNT(*) FROM alliance_share_links
-           WHERE alliance_id=? AND share_type=? AND status='active' AND expires_at>?""",
-        (int(alliance_id), selected_type, timestamp),
-    ).fetchone()[0])
+    active_link_row = _one(
+        conn,
+        """SELECT COUNT(*) AS active_count FROM alliance_share_links
+           WHERE alliance_id=:alliance_id AND share_type=:share_type
+             AND status='active' AND expires_at>:expires_at""",
+        {"alliance_id": int(alliance_id), "share_type": selected_type, "expires_at": timestamp},
+    )
+    active_links = int(active_link_row["active_count"])
     if selected_type == "invite" and active_links >= 5:
         raise AllianceOperationError("当前联盟最多保留 5 个有效邀请，请先撤销旧邀请", status_code=409)
     if selected_type == "browse":
-        with conn:
-            conn.execute(
-                """UPDATE alliance_share_links SET status='revoked', updated_at=?
-                   WHERE alliance_id=? AND created_by_user_id=?
+        with transaction_scope(conn, write=True):
+            execute_sql(
+                conn,
+                """UPDATE alliance_share_links SET status='revoked', updated_at=:updated_at
+                   WHERE alliance_id=:alliance_id AND created_by_user_id=:user_id
                      AND share_type='browse' AND status='active'""",
-                (timestamp, int(alliance_id), int(actor["user_id"])),
+                {"updated_at": timestamp, "alliance_id": int(alliance_id),
+                 "user_id": int(actor["user_id"])},
             )
     raw_token = secrets.token_urlsafe(24)
     digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    with conn:
-        cursor = conn.execute(
+    with transaction_scope(conn, write=True):
+        inserted = _one(
+            conn,
             """INSERT INTO alliance_share_links
                (token_hash, alliance_id, created_by_user_id, visibility, share_type, status,
                 expires_at, created_at, updated_at)
-               VALUES (?, ?, ?, 'member', ?, 'active', ?, ?, ?)""",
-            (digest, int(alliance_id), actor["user_id"], selected_type, expires_at, timestamp, timestamp),
+               VALUES (:token_hash, :alliance_id, :user_id, 'member', :share_type,
+                       'active', :expires_at, :created_at, :updated_at)
+               RETURNING id""",
+            {
+                "token_hash": digest, "alliance_id": int(alliance_id),
+                "user_id": actor["user_id"], "share_type": selected_type,
+                "expires_at": expires_at, "created_at": timestamp, "updated_at": timestamp,
+            },
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
             action="alliance_share_created", entity_type="alliance_share_link",
-            entity_id=int(cursor.lastrowid), details={"expires_at": expires_at, "share_type": selected_type},
+            entity_id=int(inserted["id"]), details={"expires_at": expires_at, "share_type": selected_type},
             timestamp=timestamp,
         )
     return {
@@ -849,36 +955,42 @@ def create_share_link(
     }
 
 
-def _share_row(conn: sqlite3.Connection, token: str, current: datetime) -> sqlite3.Row:
+def _share_row(conn, token: str, current: datetime) -> dict:
     digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
-    row = conn.execute(
+    row = _one(
+        conn,
         """SELECT links.*, alliances.name AS alliance_name, alliances.status AS alliance_status,
                   alliances.plan_code, plans.display_name AS plan_name
            FROM alliance_share_links AS links
            JOIN alliances ON alliances.id=links.alliance_id
            JOIN alliance_plans AS plans ON plans.plan_code=alliances.plan_code
-           WHERE links.token_hash=?""",
-        (digest,),
-    ).fetchone()
+           WHERE links.token_hash=:token_hash""",
+        {"token_hash": digest},
+    )
     if row is None or row["status"] != "active" or row["alliance_status"] != "active":
         raise AllianceOperationError("分享链接无效或已撤销", status_code=404)
     expiry = _parse_time(row["expires_at"])
     if expiry is None or expiry <= current:
-        with conn:
-            conn.execute(
-                "UPDATE alliance_share_links SET status='expired', updated_at=? WHERE id=?",
-                (_iso(current), row["id"]),
+        with transaction_scope(conn, write=True):
+            execute_sql(
+                conn,
+                """UPDATE alliance_share_links SET status='expired', updated_at=:updated_at
+                   WHERE id=:id""",
+                {"updated_at": _iso(current), "id": row["id"]},
             )
         raise AllianceOperationError("分享链接已过期", status_code=410)
     return row
 
 
-def share_preview(conn: sqlite3.Connection, token: str, *, now: datetime | None = None) -> dict:
+def share_preview(conn, token: str, *, now: datetime | None = None) -> dict:
     row = _share_row(conn, token, _now(now))
-    clan_count = int(conn.execute(
-        "SELECT COUNT(*) FROM alliance_clans WHERE alliance_id=? AND status='active'",
-        (row["alliance_id"],),
-    ).fetchone()[0])
+    clan_count_row = _one(
+        conn,
+        """SELECT COUNT(*) AS clan_count FROM alliance_clans
+           WHERE alliance_id=:alliance_id AND status='active'""",
+        {"alliance_id": row["alliance_id"]},
+    )
+    clan_count = int(clan_count_row["clan_count"])
     return {
         "alliance_id": int(row["alliance_id"]), "name": row["alliance_name"],
         "plan_name": row["plan_name"], "clan_count": clan_count,
@@ -888,7 +1000,7 @@ def share_preview(conn: sqlite3.Connection, token: str, *, now: datetime | None 
 
 
 def share_alliance_id(
-    conn: sqlite3.Connection,
+    conn,
     token: str,
     *,
     now: datetime | None = None,
@@ -897,7 +1009,7 @@ def share_alliance_id(
 
 
 def record_share_visit(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     token: str,
     *,
@@ -909,35 +1021,52 @@ def record_share_visit(
     link = _share_row(conn, token, current)
     user = _user(conn, openid)
     alliance_id = int(link["alliance_id"])
-    with conn:
+    with transaction_scope(conn, write=True):
         if make_default:
-            conn.execute("UPDATE alliance_visits SET is_default=0 WHERE user_id=?", (user["id"],))
-        conn.execute(
+            execute_sql(
+                conn, "UPDATE alliance_visits SET is_default=0 WHERE user_id=:user_id",
+                {"user_id": user["id"]},
+            )
+        execute_sql(
+            conn,
             """INSERT INTO alliance_visits
                (alliance_id, user_id, is_default, is_hidden, hidden_at,
                 first_visited_at, last_visited_at)
-               VALUES (?, ?, ?, 0, NULL, ?, ?)
+               VALUES (:alliance_id, :user_id, :is_default, 0, NULL,
+                       :first_visited_at, :last_visited_at)
                ON CONFLICT(alliance_id, user_id) DO UPDATE SET
                    is_default=excluded.is_default, is_hidden=0, hidden_at=NULL,
                    last_visited_at=excluded.last_visited_at""",
-            (alliance_id, user["id"], 1 if make_default else 0, timestamp, timestamp),
+            {
+                "alliance_id": alliance_id, "user_id": user["id"],
+                "is_default": 1 if make_default else 0,
+                "first_visited_at": timestamp, "last_visited_at": timestamp,
+            },
         )
-        stale = conn.execute(
-            """SELECT visits.alliance_id
-               FROM alliance_visits AS visits
-               LEFT JOIN alliance_members AS members
-                 ON members.alliance_id=visits.alliance_id
-                AND members.user_id=visits.user_id AND members.status='active'
-               WHERE visits.user_id=? AND members.id IS NULL
-               ORDER BY visits.last_visited_at DESC, visits.alliance_id DESC
-               LIMIT -1 OFFSET 50""",
-            (user["id"],),
-        ).fetchall()
+        stale = _all(
+            conn,
+            """SELECT alliance_id FROM (
+                   SELECT visits.alliance_id,
+                          ROW_NUMBER() OVER (
+                              ORDER BY visits.last_visited_at DESC, visits.alliance_id DESC
+                          ) AS visit_rank
+                   FROM alliance_visits AS visits
+                   LEFT JOIN alliance_members AS members
+                     ON members.alliance_id=visits.alliance_id
+                    AND members.user_id=visits.user_id AND members.status='active'
+                   WHERE visits.user_id=:user_id AND members.id IS NULL
+               ) AS ranked_visits
+               WHERE visit_rank > 50""",
+            {"user_id": user["id"]},
+        )
         if stale:
-            conn.executemany(
-                "DELETE FROM alliance_visits WHERE user_id=? AND alliance_id=?",
-                [(user["id"], row["alliance_id"]) for row in stale],
-            )
+            for row in stale:
+                execute_sql(
+                    conn,
+                    """DELETE FROM alliance_visits
+                       WHERE user_id=:user_id AND alliance_id=:alliance_id""",
+                    {"user_id": user["id"], "alliance_id": row["alliance_id"]},
+                )
     return {
         "alliance_id": alliance_id,
         "share_type": link["share_type"],
@@ -946,7 +1075,7 @@ def record_share_visit(
 
 
 def join_from_share(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     token: str,
     *,
@@ -959,56 +1088,75 @@ def join_from_share(
         raise AllianceOperationError("普通分享不能直接加入，请先申请", status_code=409)
     user = _user(conn, openid)
     alliance_id = int(link["alliance_id"])
-    membership = conn.execute(
-        "SELECT id, role, status FROM alliance_members WHERE alliance_id=? AND user_id=?",
-        (alliance_id, user["id"]),
-    ).fetchone()
+    membership = _one(
+        conn,
+        """SELECT id, role, status FROM alliance_members
+           WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+        {"alliance_id": alliance_id, "user_id": user["id"]},
+    )
     if membership is not None and membership["status"] in {"removed", "blocked"}:
         raise AllianceOperationError("你已被该联盟移除，无法通过分享重新加入", status_code=403)
     joined = membership is None or membership["status"] != "active"
     if joined:
-        recent_joins = int(conn.execute(
-            """SELECT COUNT(*) FROM alliance_audit_events
-               WHERE actor_user_id=? AND action='alliance_share_joined' AND created_at>=?""",
-            (user["id"], _iso(current - timedelta(days=1))),
-        ).fetchone()[0])
+        recent_row = _one(
+            conn,
+            """SELECT COUNT(*) AS recent_count FROM alliance_audit_events
+               WHERE actor_user_id=:user_id AND action='alliance_share_joined'
+                 AND created_at>=:since""",
+            {"user_id": user["id"], "since": _iso(current - timedelta(days=1))},
+        )
+        recent_joins = int(recent_row["recent_count"])
         if recent_joins >= 20:
             raise AllianceOperationError("加入联盟过于频繁，请稍后再试", status_code=429)
-    with conn:
+    with transaction_scope(conn, write=True):
         if joined:
-            claimed = conn.execute(
+            claimed = execute_sql(
+                conn,
                 """UPDATE alliance_share_links
-                   SET use_count=use_count+1, last_used_at=?, updated_at=?
-                   WHERE id=? AND status='active' AND use_count < 1000""",
-                (timestamp, timestamp, link["id"]),
+                   SET use_count=use_count+1, last_used_at=:timestamp, updated_at=:timestamp
+                   WHERE id=:id AND status='active' AND use_count < 1000""",
+                {"timestamp": timestamp, "id": link["id"]},
             )
             if claimed.rowcount != 1:
                 raise AllianceOperationError(
                     "该分享已达到使用上限，请联系联盟重新生成", status_code=429,
                 )
         if membership is None:
-            conn.execute(
+            execute_sql(
+                conn,
                 """INSERT INTO alliance_members
                    (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
-                   VALUES (?, ?, 'member', 'active', ?, ?, ?)""",
-                (alliance_id, user["id"], timestamp, timestamp, timestamp),
+                   VALUES (:alliance_id, :user_id, 'member', 'active',
+                           :joined_at, :created_at, :updated_at)""",
+                {
+                    "alliance_id": alliance_id, "user_id": user["id"],
+                    "joined_at": timestamp, "created_at": timestamp, "updated_at": timestamp,
+                },
             )
         elif membership["status"] != "active":
-            conn.execute(
+            execute_sql(
+                conn,
                 """UPDATE alliance_members SET role='member', status='active',
-                          joined_at=?, updated_at=? WHERE id=?""",
-                (timestamp, timestamp, membership["id"]),
+                          joined_at=:timestamp, updated_at=:timestamp WHERE id=:id""",
+                {"timestamp": timestamp, "id": membership["id"]},
             )
-        conn.execute("UPDATE alliance_visits SET is_default=0 WHERE user_id=?", (user["id"],))
-        conn.execute(
+        execute_sql(
+            conn, "UPDATE alliance_visits SET is_default=0 WHERE user_id=:user_id",
+            {"user_id": user["id"]},
+        )
+        execute_sql(
+            conn,
             """INSERT INTO alliance_visits
                (alliance_id, user_id, is_default, is_hidden, hidden_at,
                 first_visited_at, last_visited_at)
-               VALUES (?, ?, 1, 0, NULL, ?, ?)
+               VALUES (:alliance_id, :user_id, 1, 0, NULL, :first_visited_at, :last_visited_at)
                ON CONFLICT(alliance_id, user_id) DO UPDATE SET
                    is_default=1, is_hidden=0, hidden_at=NULL,
                    last_visited_at=excluded.last_visited_at""",
-            (alliance_id, user["id"], timestamp, timestamp),
+            {
+                "alliance_id": alliance_id, "user_id": user["id"],
+                "first_visited_at": timestamp, "last_visited_at": timestamp,
+            },
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(user["id"]),
@@ -1021,77 +1169,88 @@ def join_from_share(
 
 
 def request_alliance_join(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
     now: datetime | None = None,
 ) -> dict:
     user = _user(conn, openid)
-    alliance = conn.execute(
-        "SELECT id FROM alliances WHERE id=? AND status='active'",
-        (int(alliance_id),),
-    ).fetchone()
+    alliance = _one(
+        conn, "SELECT id FROM alliances WHERE id=:alliance_id AND status='active'",
+        {"alliance_id": int(alliance_id)},
+    )
     if alliance is None:
         raise AllianceOperationError("联盟不存在", status_code=404)
-    membership = conn.execute(
-        "SELECT role, status FROM alliance_members WHERE alliance_id=? AND user_id=?",
-        (int(alliance_id), int(user["id"])),
-    ).fetchone()
+    membership = _one(
+        conn,
+        """SELECT role, status FROM alliance_members
+           WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+        {"alliance_id": int(alliance_id), "user_id": int(user["id"])},
+    )
     if membership is not None and membership["status"] == "active":
         raise AllianceOperationError("你已经是该联盟成员", status_code=409)
     if membership is not None and membership["status"] == "blocked":
         raise AllianceOperationError("你已被该联盟封禁，无法申请", status_code=403)
-    visit = conn.execute(
-        "SELECT 1 FROM alliance_visits WHERE alliance_id=? AND user_id=?",
-        (int(alliance_id), int(user["id"])),
-    ).fetchone()
+    visit = _one(
+        conn,
+        "SELECT 1 FROM alliance_visits WHERE alliance_id=:alliance_id AND user_id=:user_id",
+        {"alliance_id": int(alliance_id), "user_id": int(user["id"])},
+    )
     if visit is None:
         raise AllianceOperationError("请先通过有效分享打开该联盟", status_code=403)
     current = _now(now)
     timestamp = _iso(current)
-    existing = conn.execute(
+    existing = _one(
+        conn,
         """SELECT id, status, updated_at FROM alliance_join_requests
-           WHERE alliance_id=? AND user_id=? ORDER BY id DESC LIMIT 1""",
-        (int(alliance_id), int(user["id"])),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND user_id=:user_id
+           ORDER BY id DESC LIMIT 1""",
+        {"alliance_id": int(alliance_id), "user_id": int(user["id"])},
+    )
     if existing is not None and existing["status"] == "pending":
         return {"id": int(existing["id"]), "alliance_id": int(alliance_id), "status": "pending"}
     if existing is not None and existing["status"] == "rejected":
         rejected_at = _parse_time(existing["updated_at"])
         if rejected_at and rejected_at > current - timedelta(hours=24):
             raise AllianceOperationError("申请被拒绝后 24 小时内不能重复提交", status_code=429)
-    with conn:
-        cursor = conn.execute(
+    with transaction_scope(conn, write=True):
+        inserted = _one(
+            conn,
             """INSERT INTO alliance_join_requests
                (alliance_id, user_id, status, created_at, updated_at)
-               VALUES (?, ?, 'pending', ?, ?)""",
-            (int(alliance_id), int(user["id"]), timestamp, timestamp),
+               VALUES (:alliance_id, :user_id, 'pending', :created_at, :updated_at)
+               RETURNING id""",
+            {
+                "alliance_id": int(alliance_id), "user_id": int(user["id"]),
+                "created_at": timestamp, "updated_at": timestamp,
+            },
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(user["id"]),
             action="alliance_join_requested", entity_type="alliance_join_request",
-            entity_id=int(cursor.lastrowid), timestamp=timestamp,
+            entity_id=int(inserted["id"]), timestamp=timestamp,
         )
-    return {"id": int(cursor.lastrowid), "alliance_id": int(alliance_id), "status": "pending"}
+    return {"id": int(inserted["id"]), "alliance_id": int(alliance_id), "status": "pending"}
 
 
 def list_join_requests(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
 ) -> dict:
     actor = _member(conn, openid, alliance_id, roles={"admin", "leader"})
-    rows = conn.execute(
+    rows = _all(
+        conn,
         """SELECT requests.id, requests.status, requests.created_at, requests.updated_at,
                   users.nickname, users.account_name, users.player_tag
            FROM alliance_join_requests AS requests
            JOIN wechat_users AS users ON users.id=requests.user_id
-           WHERE requests.alliance_id=?
+           WHERE requests.alliance_id=:alliance_id
            ORDER BY CASE requests.status WHEN 'pending' THEN 0 ELSE 1 END,
                     requests.created_at DESC LIMIT 100""",
-        (int(alliance_id),),
-    ).fetchall()
+        {"alliance_id": int(alliance_id)},
+    )
     return {
         "alliance_id": int(alliance_id), "actor_role": actor["role"],
         "requests": [
@@ -1107,7 +1266,7 @@ def list_join_requests(
 
 
 def review_join_request(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     request_id: int,
@@ -1119,41 +1278,56 @@ def review_join_request(
     selected = str(action or "").strip()
     if selected not in {"approve", "reject"}:
         raise AllianceOperationError("只能批准或拒绝申请", status_code=422)
-    row = conn.execute(
+    row = _one(
+        conn,
         """SELECT * FROM alliance_join_requests
-           WHERE id=? AND alliance_id=? AND status='pending'""",
-        (int(request_id), int(alliance_id)),
-    ).fetchone()
+           WHERE id=:request_id AND alliance_id=:alliance_id AND status='pending'""",
+        {"request_id": int(request_id), "alliance_id": int(alliance_id)},
+    )
     if row is None:
         raise AllianceOperationError("待处理申请不存在", status_code=404)
-    membership = conn.execute(
-        "SELECT id, status FROM alliance_members WHERE alliance_id=? AND user_id=?",
-        (int(alliance_id), int(row["user_id"])),
-    ).fetchone()
+    membership = _one(
+        conn,
+        """SELECT id, status FROM alliance_members
+           WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+        {"alliance_id": int(alliance_id), "user_id": int(row["user_id"])},
+    )
     if membership is not None and membership["status"] == "blocked":
         raise AllianceOperationError("已封禁用户不能通过申请恢复", status_code=409)
     timestamp = _iso(now)
     status = "approved" if selected == "approve" else "rejected"
-    with conn:
-        conn.execute(
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
             """UPDATE alliance_join_requests
-               SET status=?, reviewed_by_user_id=?, reviewed_at=?, updated_at=?
-               WHERE id=?""",
-            (status, int(actor["user_id"]), timestamp, timestamp, int(request_id)),
+               SET status=:status, reviewed_by_user_id=:reviewer_id,
+                   reviewed_at=:reviewed_at, updated_at=:updated_at
+               WHERE id=:request_id""",
+            {
+                "status": status, "reviewer_id": int(actor["user_id"]),
+                "reviewed_at": timestamp, "updated_at": timestamp,
+                "request_id": int(request_id),
+            },
         )
         if selected == "approve":
             if membership is None:
-                conn.execute(
+                execute_sql(
+                    conn,
                     """INSERT INTO alliance_members
                        (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
-                       VALUES (?, ?, 'member', 'active', ?, ?, ?)""",
-                    (int(alliance_id), int(row["user_id"]), timestamp, timestamp, timestamp),
+                       VALUES (:alliance_id, :user_id, 'member', 'active',
+                               :joined_at, :created_at, :updated_at)""",
+                    {
+                        "alliance_id": int(alliance_id), "user_id": int(row["user_id"]),
+                        "joined_at": timestamp, "created_at": timestamp, "updated_at": timestamp,
+                    },
                 )
             else:
-                conn.execute(
+                execute_sql(
+                    conn,
                     """UPDATE alliance_members SET role='member', status='active',
-                              joined_at=?, updated_at=? WHERE id=?""",
-                    (timestamp, timestamp, int(membership["id"])),
+                              joined_at=:timestamp, updated_at=:timestamp WHERE id=:id""",
+                    {"timestamp": timestamp, "id": int(membership["id"])},
                 )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -1165,30 +1339,32 @@ def review_join_request(
 
 
 def delete_browsing_history(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
 ) -> dict:
     user = _user(conn, openid)
-    active = conn.execute(
+    active = _one(
+        conn,
         """SELECT 1 FROM alliance_members
-           WHERE alliance_id=? AND user_id=? AND status='active'""",
-        (int(alliance_id), int(user["id"])),
-    ).fetchone()
+           WHERE alliance_id=:alliance_id AND user_id=:user_id AND status='active'""",
+        {"alliance_id": int(alliance_id), "user_id": int(user["id"])},
+    )
     if active is not None:
         raise AllianceOperationError("已加入联盟请使用退出功能", status_code=409)
-    with conn:
-        cursor = conn.execute(
-            "DELETE FROM alliance_visits WHERE alliance_id=? AND user_id=?",
-            (int(alliance_id), int(user["id"])),
+    with transaction_scope(conn, write=True):
+        result = execute_sql(
+            conn,
+            "DELETE FROM alliance_visits WHERE alliance_id=:alliance_id AND user_id=:user_id",
+            {"alliance_id": int(alliance_id), "user_id": int(user["id"])},
         )
-    if not cursor.rowcount:
+    if not result.rowcount:
         raise AllianceOperationError("浏览记录不存在", status_code=404)
     return {"alliance_id": int(alliance_id), "removed": True}
 
 
 def revoke_share_link(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     link_id: int,
@@ -1196,19 +1372,22 @@ def revoke_share_link(
     now: datetime | None = None,
 ) -> None:
     actor = _member(conn, openid, alliance_id)
-    row = conn.execute(
-        "SELECT * FROM alliance_share_links WHERE id=? AND alliance_id=?",
-        (int(link_id), int(alliance_id)),
-    ).fetchone()
+    row = _one(
+        conn,
+        "SELECT * FROM alliance_share_links WHERE id=:id AND alliance_id=:alliance_id",
+        {"id": int(link_id), "alliance_id": int(alliance_id)},
+    )
     if row is None:
         raise AllianceOperationError("分享链接不存在", status_code=404)
     if actor["role"] == "member" and int(row["created_by_user_id"]) != int(actor["user_id"]):
         raise AllianceOperationError("只能撤销自己创建的分享", status_code=403)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliance_share_links SET status='revoked', updated_at=? WHERE id=?",
-            (timestamp, int(link_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            """UPDATE alliance_share_links SET status='revoked', updated_at=:updated_at
+               WHERE id=:id""",
+            {"updated_at": timestamp, "id": int(link_id)},
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -1218,19 +1397,20 @@ def revoke_share_link(
 
 
 def list_share_links(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
 ) -> list[dict]:
     actor = _member(conn, openid, alliance_id)
     current = _now()
-    rows = conn.execute(
+    rows = _all(
+        conn,
         """SELECT id, created_by_user_id, share_type, status, expires_at, use_count,
                   last_used_at, created_at
-           FROM alliance_share_links WHERE alliance_id=?
+           FROM alliance_share_links WHERE alliance_id=:alliance_id
            ORDER BY id DESC LIMIT 50""",
-        (int(alliance_id),),
-    ).fetchall()
+        {"alliance_id": int(alliance_id)},
+    )
     result = []
     for row in rows:
         expiry = _parse_time(row["expires_at"])
@@ -1251,22 +1431,23 @@ def list_share_links(
 
 
 def list_alliance_members(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
 ) -> dict:
     actor = _member(conn, openid, alliance_id, roles={"admin", "leader"})
-    rows = conn.execute(
+    rows = _all(
+        conn,
         """SELECT members.id, members.role, members.status, members.joined_at,
                   users.nickname, users.account_name, users.player_tag
            FROM alliance_members AS members
            JOIN wechat_users AS users ON users.id=members.user_id
-           WHERE members.alliance_id=?
+           WHERE members.alliance_id=:alliance_id
            ORDER BY CASE members.status WHEN 'active' THEN 0 ELSE 1 END,
                     CASE members.role WHEN 'leader' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
                     members.id""",
-        (int(alliance_id),),
-    ).fetchall()
+        {"alliance_id": int(alliance_id)},
+    )
     return {
         "alliance_id": int(alliance_id), "actor_role": actor["role"],
         "members": [
@@ -1282,24 +1463,25 @@ def list_alliance_members(
 
 
 def _platform_member_target(
-    conn: sqlite3.Connection,
+    conn,
     alliance_id: int,
     member_id: int,
-) -> sqlite3.Row:
-    row = conn.execute(
+) -> dict:
+    row = _one(
+        conn,
         """SELECT members.*, users.openid
            FROM alliance_members AS members
            JOIN wechat_users AS users ON users.id=members.user_id
-           WHERE members.id=? AND members.alliance_id=?""",
-        (int(member_id), int(alliance_id)),
-    ).fetchone()
+           WHERE members.id=:member_id AND members.alliance_id=:alliance_id""",
+        {"member_id": int(member_id), "alliance_id": int(alliance_id)},
+    )
     if row is None:
         raise AllianceOperationError("联盟成员不存在", status_code=404)
     return row
 
 
 def platform_add_alliance_member(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     target_openid: str,
@@ -1312,51 +1494,65 @@ def platform_add_alliance_member(
     if selected not in {"member", "admin", "leader"}:
         raise AllianceOperationError("不支持的联盟角色", status_code=422)
     normalized_openid = str(target_openid or "").strip()
-    target_user = conn.execute(
-        "SELECT id FROM wechat_users WHERE openid=?", (normalized_openid,),
-    ).fetchone()
+    target_user = _one(
+        conn, "SELECT id FROM wechat_users WHERE openid=:openid", {"openid": normalized_openid},
+    )
     if target_user is None:
         raise AllianceOperationError("未找到该用户，请让对方先登录小程序", status_code=404)
-    alliance = conn.execute(
-        "SELECT id, status FROM alliances WHERE id=?", (int(alliance_id),),
-    ).fetchone()
+    alliance = _one(
+        conn, "SELECT id, status FROM alliances WHERE id=:alliance_id",
+        {"alliance_id": int(alliance_id)},
+    )
     if alliance is None or alliance["status"] == "archived":
         raise AllianceOperationError("联盟不存在", status_code=404)
-    existing = conn.execute(
-        "SELECT id, role, status FROM alliance_members WHERE alliance_id=? AND user_id=?",
-        (int(alliance_id), int(target_user["id"])),
-    ).fetchone()
+    existing = _one(
+        conn,
+        """SELECT id, role, status FROM alliance_members
+           WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+        {"alliance_id": int(alliance_id), "user_id": int(target_user["id"])},
+    )
     if (
         existing is not None and existing["status"] == "active"
         and existing["role"] == "leader" and selected != "leader"
     ):
         raise AllianceOperationError("请先把首领移交给其他成员", status_code=409)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         if selected == "leader":
-            conn.execute(
-                """UPDATE alliance_members SET role='admin', updated_at=?
-                   WHERE alliance_id=? AND role='leader' AND status='active'""",
-                (timestamp, int(alliance_id)),
+            execute_sql(
+                conn,
+                """UPDATE alliance_members SET role='admin', updated_at=:updated_at
+                   WHERE alliance_id=:alliance_id AND role='leader' AND status='active'""",
+                {"updated_at": timestamp, "alliance_id": int(alliance_id)},
             )
         if existing is None:
-            cursor = conn.execute(
+            inserted = _one(
+                conn,
                 """INSERT INTO alliance_members
                    (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
-                   VALUES (?, ?, ?, 'active', ?, ?, ?)""",
-                (int(alliance_id), int(target_user["id"]), selected,
-                 timestamp, timestamp, timestamp),
+                   VALUES (:alliance_id, :user_id, :role, 'active',
+                           :joined_at, :created_at, :updated_at)
+                   RETURNING id""",
+                {
+                    "alliance_id": int(alliance_id), "user_id": int(target_user["id"]),
+                    "role": selected, "joined_at": timestamp, "created_at": timestamp,
+                    "updated_at": timestamp,
+                },
             )
-            member_id = int(cursor.lastrowid)
+            member_id = int(inserted["id"])
             before = None
         else:
             member_id = int(existing["id"])
             before = {"role": existing["role"], "status": existing["status"]}
-            conn.execute(
+            execute_sql(
+                conn,
                 """UPDATE alliance_members
-                   SET role=?, status='active', joined_at=COALESCE(joined_at, ?), updated_at=?
-                   WHERE id=?""",
-                (selected, timestamp, timestamp, member_id),
+                   SET role=:role, status='active', joined_at=COALESCE(joined_at, :joined_at),
+                       updated_at=:updated_at WHERE id=:id""",
+                {
+                    "role": selected, "joined_at": timestamp,
+                    "updated_at": timestamp, "id": member_id,
+                },
             )
         details = {"member_id": member_id, "before": before, "role": selected}
         _alliance_audit(
@@ -1373,7 +1569,7 @@ def platform_add_alliance_member(
 
 
 def platform_set_alliance_member_role(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     member_id: int,
@@ -1391,16 +1587,22 @@ def platform_set_alliance_member_role(
     if target["role"] == "leader" and selected != "leader":
         raise AllianceOperationError("请先把首领移交给其他成员", status_code=409)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         if selected == "leader":
-            conn.execute(
-                """UPDATE alliance_members SET role='admin', updated_at=?
-                   WHERE alliance_id=? AND role='leader' AND status='active' AND id!=?""",
-                (timestamp, int(alliance_id), int(member_id)),
+            execute_sql(
+                conn,
+                """UPDATE alliance_members SET role='admin', updated_at=:updated_at
+                   WHERE alliance_id=:alliance_id AND role='leader' AND status='active'
+                     AND id!=:member_id""",
+                {
+                    "updated_at": timestamp, "alliance_id": int(alliance_id),
+                    "member_id": int(member_id),
+                },
             )
-        conn.execute(
-            "UPDATE alliance_members SET role=?, updated_at=? WHERE id=?",
-            (selected, timestamp, int(member_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliance_members SET role=:role, updated_at=:updated_at WHERE id=:id",
+            {"role": selected, "updated_at": timestamp, "id": int(member_id)},
         )
         action = "platform_leader_assigned" if selected == "leader" else "platform_member_role_updated"
         details = {"before": target["role"], "after": selected}
@@ -1418,7 +1620,7 @@ def platform_set_alliance_member_role(
 
 
 def platform_remove_alliance_member(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     member_id: int,
@@ -1432,10 +1634,11 @@ def platform_remove_alliance_member(
     if target["role"] == "leader":
         raise AllianceOperationError("请先把首领移交给其他成员", status_code=409)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliance_members SET status='removed', updated_at=? WHERE id=?",
-            (timestamp, int(member_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliance_members SET status='removed', updated_at=:updated_at WHERE id=:id",
+            {"updated_at": timestamp, "id": int(member_id)},
         )
         details = {"before_role": target["role"], "status": "removed"}
         _alliance_audit(
@@ -1452,7 +1655,7 @@ def platform_remove_alliance_member(
 
 
 def add_alliance_member_by_openid(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     target_openid: str,
@@ -1469,48 +1672,63 @@ def add_alliance_member_by_openid(
     normalized_openid = str(target_openid or "").strip()
     if not normalized_openid:
         raise AllianceOperationError("请输入 OpenID", status_code=422)
-    target = conn.execute(
-        "SELECT id FROM wechat_users WHERE openid=?", (normalized_openid,),
-    ).fetchone()
+    target = _one(conn, "SELECT id FROM wechat_users WHERE openid=:openid", {"openid": normalized_openid})
     if target is None:
         raise AllianceOperationError("未找到该用户，请让对方先登录小程序", status_code=404)
-    existing = conn.execute(
-        "SELECT id, role, status FROM alliance_members WHERE alliance_id=? AND user_id=?",
-        (int(alliance_id), int(target["id"])),
-    ).fetchone()
+    existing = _one(
+        conn,
+        """SELECT id, role, status FROM alliance_members
+           WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+        {"alliance_id": int(alliance_id), "user_id": int(target["id"])},
+    )
     if existing is not None and existing["status"] == "blocked":
         raise AllianceOperationError("该用户已被联盟封禁，请先由后台处理", status_code=409)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         if existing is None:
-            cursor = conn.execute(
+            inserted = _one(
+                conn,
                 """INSERT INTO alliance_members
                    (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
-                   VALUES (?, ?, ?, 'active', ?, ?, ?)""",
-                (
-                    int(alliance_id), int(target["id"]), selected_role,
-                    timestamp, timestamp, timestamp,
-                ),
+                   VALUES (:alliance_id, :user_id, :role, 'active',
+                           :joined_at, :created_at, :updated_at)
+                   RETURNING id""",
+                {
+                    "alliance_id": int(alliance_id), "user_id": int(target["id"]),
+                    "role": selected_role, "joined_at": timestamp,
+                    "created_at": timestamp, "updated_at": timestamp,
+                },
             )
-            member_id = int(cursor.lastrowid)
+            member_id = int(inserted["id"])
         else:
             member_id = int(existing["id"])
-            conn.execute(
+            execute_sql(
+                conn,
                 """UPDATE alliance_members
-                   SET role=?, status='active', joined_at=COALESCE(joined_at, ?), updated_at=?
-                   WHERE id=?""",
-                (selected_role, timestamp, timestamp, member_id),
+                   SET role=:role, status='active', joined_at=COALESCE(joined_at, :joined_at),
+                       updated_at=:updated_at WHERE id=:id""",
+                {
+                    "role": selected_role, "joined_at": timestamp,
+                    "updated_at": timestamp, "id": member_id,
+                },
             )
-        conn.execute(
-            "DELETE FROM alliance_join_requests WHERE alliance_id=? AND user_id=? AND status='pending'",
-            (int(alliance_id), int(target["id"])),
+        execute_sql(
+            conn,
+            """DELETE FROM alliance_join_requests
+               WHERE alliance_id=:alliance_id AND user_id=:user_id AND status='pending'""",
+            {"alliance_id": int(alliance_id), "user_id": int(target["id"])},
         )
-        conn.execute(
+        execute_sql(
+            conn,
             """INSERT INTO alliance_visits
                (user_id, alliance_id, is_default, first_visited_at, last_visited_at)
-               VALUES (?, ?, 0, ?, ?)
-               ON CONFLICT(user_id, alliance_id) DO UPDATE SET last_visited_at=excluded.last_visited_at""",
-            (int(target["id"]), int(alliance_id), timestamp, timestamp),
+               VALUES (:user_id, :alliance_id, 0, :first_visited_at, :last_visited_at)
+               ON CONFLICT(user_id, alliance_id) DO UPDATE SET
+                   last_visited_at=excluded.last_visited_at""",
+            {
+                "user_id": int(target["id"]), "alliance_id": int(alliance_id),
+                "first_visited_at": timestamp, "last_visited_at": timestamp,
+            },
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -1521,7 +1739,7 @@ def add_alliance_member_by_openid(
 
 
 def set_alliance_member_role(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     member_id: int,
@@ -1533,30 +1751,38 @@ def set_alliance_member_role(
     selected = str(role or "").strip()
     if selected not in {"member", "admin", "leader"}:
         raise AllianceOperationError("不支持的联盟角色", status_code=422)
-    target = conn.execute(
+    target = _one(
+        conn,
         """SELECT members.*, users.id AS target_user_id
            FROM alliance_members AS members
            JOIN wechat_users AS users ON users.id=members.user_id
-           WHERE members.id=? AND members.alliance_id=? AND members.status='active'""",
-        (int(member_id), int(alliance_id)),
-    ).fetchone()
+           WHERE members.id=:member_id AND members.alliance_id=:alliance_id
+             AND members.status='active'""",
+        {"member_id": int(member_id), "alliance_id": int(alliance_id)},
+    )
     if target is None:
         raise AllianceOperationError("联盟成员不存在", status_code=404)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         if selected == "leader":
             if int(target["user_id"]) == int(actor["user_id"]):
                 return {"member_id": int(member_id), "role": "leader"}
-            conn.execute(
-                """UPDATE alliance_members SET role='admin', updated_at=?
-                   WHERE alliance_id=? AND user_id=? AND role='leader' AND status='active'""",
-                (timestamp, int(alliance_id), int(actor["user_id"])),
+            execute_sql(
+                conn,
+                """UPDATE alliance_members SET role='admin', updated_at=:updated_at
+                   WHERE alliance_id=:alliance_id AND user_id=:user_id
+                     AND role='leader' AND status='active'""",
+                {
+                    "updated_at": timestamp, "alliance_id": int(alliance_id),
+                    "user_id": int(actor["user_id"]),
+                },
             )
         elif int(target["user_id"]) == int(actor["user_id"]):
             raise AllianceOperationError("首领不能直接降低自己的权限，请先移交首领", status_code=409)
-        conn.execute(
-            "UPDATE alliance_members SET role=?, updated_at=? WHERE id=?",
-            (selected, timestamp, int(member_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliance_members SET role=:role, updated_at=:updated_at WHERE id=:id",
+            {"role": selected, "updated_at": timestamp, "id": int(member_id)},
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -1568,7 +1794,7 @@ def set_alliance_member_role(
 
 
 def remove_alliance_member(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     member_id: int,
@@ -1577,10 +1803,12 @@ def remove_alliance_member(
     now: datetime | None = None,
 ) -> dict:
     actor = _member(conn, openid, alliance_id, roles={"admin", "leader"})
-    target = conn.execute(
-        "SELECT * FROM alliance_members WHERE id=? AND alliance_id=? AND status='active'",
-        (int(member_id), int(alliance_id)),
-    ).fetchone()
+    target = _one(
+        conn,
+        """SELECT * FROM alliance_members
+           WHERE id=:member_id AND alliance_id=:alliance_id AND status='active'""",
+        {"member_id": int(member_id), "alliance_id": int(alliance_id)},
+    )
     if target is None:
         raise AllianceOperationError("联盟成员不存在", status_code=404)
     if target["role"] == "leader" or int(target["user_id"]) == int(actor["user_id"]):
@@ -1589,14 +1817,16 @@ def remove_alliance_member(
         raise AllianceOperationError("管理员只能移除普通成员", status_code=403)
     timestamp = _iso(now)
     selected = "blocked" if block else "removed"
-    with conn:
-        conn.execute(
-            "UPDATE alliance_members SET status=?, updated_at=? WHERE id=?",
-            (selected, timestamp, int(member_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliance_members SET status=:status, updated_at=:updated_at WHERE id=:id",
+            {"status": selected, "updated_at": timestamp, "id": int(member_id)},
         )
-        conn.execute(
-            "DELETE FROM alliance_visits WHERE alliance_id=? AND user_id=?",
-            (int(alliance_id), int(target["user_id"])),
+        execute_sql(
+            conn,
+            "DELETE FROM alliance_visits WHERE alliance_id=:alliance_id AND user_id=:user_id",
+            {"alliance_id": int(alliance_id), "user_id": int(target["user_id"])},
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -1608,7 +1838,7 @@ def remove_alliance_member(
 
 
 def leave_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -1618,14 +1848,16 @@ def leave_alliance(
     if actor["role"] == "leader":
         raise AllianceOperationError("联盟首领请先移交首领后再退出", status_code=409)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliance_members SET status='left', updated_at=? WHERE id=?",
-            (timestamp, int(actor["member_id"])),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliance_members SET status='left', updated_at=:updated_at WHERE id=:id",
+            {"updated_at": timestamp, "id": int(actor["member_id"])},
         )
-        conn.execute(
-            "DELETE FROM alliance_visits WHERE alliance_id=? AND user_id=?",
-            (int(alliance_id), int(actor["user_id"])),
+        execute_sql(
+            conn,
+            "DELETE FROM alliance_visits WHERE alliance_id=:alliance_id AND user_id=:user_id",
+            {"alliance_id": int(alliance_id), "user_id": int(actor["user_id"])},
         )
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
@@ -1637,7 +1869,7 @@ def leave_alliance(
 
 
 def archive_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     confirmation_name: str,
@@ -1650,30 +1882,38 @@ def archive_alliance(
     if str(confirmation_name or "").strip() != actor["name"]:
         raise AllianceOperationError("请输入完整联盟名称确认删除", status_code=422)
     timestamp = _iso(now)
-    with conn:
+    with transaction_scope(conn, write=True):
         _alliance_audit(
             conn, alliance_id=alliance_id, actor_user_id=int(actor["user_id"]),
             action="alliance_archived", entity_type="alliance",
             entity_id=int(alliance_id), details={"name": actor["name"]}, timestamp=timestamp,
         )
-        conn.execute(
-            "UPDATE alliance_clans SET status='inactive', updated_at=? WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            """UPDATE alliance_clans SET status='inactive', updated_at=:updated_at
+               WHERE alliance_id=:alliance_id AND status='active'""",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
-            "UPDATE alliance_members SET status='left', updated_at=? WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            """UPDATE alliance_members SET status='left', updated_at=:updated_at
+               WHERE alliance_id=:alliance_id AND status='active'""",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute("DELETE FROM alliance_visits WHERE alliance_id=?", (int(alliance_id),))
-        conn.execute(
-            "UPDATE alliances SET status='archived', updated_at=? WHERE id=?",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn, "DELETE FROM alliance_visits WHERE alliance_id=:alliance_id",
+            {"alliance_id": int(alliance_id)},
+        )
+        execute_sql(
+            conn,
+            "UPDATE alliances SET status='archived', updated_at=:updated_at WHERE id=:id",
+            {"updated_at": timestamp, "id": int(alliance_id)},
         )
     return {"alliance_id": int(alliance_id), "status": "archived"}
 
 
 def grant_alliance_plan(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     *,
@@ -1685,16 +1925,20 @@ def grant_alliance_plan(
     actor = require_platform_admin(conn, openid)
     if plan_code not in ACTIVE_PLAN_CODES:
         raise AllianceOperationError("不支持的套餐", status_code=422)
-    plan = conn.execute(
-        "SELECT max_clans FROM alliance_plans WHERE plan_code=? AND status='active'",
-        (plan_code,),
-    ).fetchone()
+    plan = _one(
+        conn,
+        "SELECT max_clans FROM alliance_plans WHERE plan_code=:plan_code AND status='active'",
+        {"plan_code": plan_code},
+    )
     if plan is None:
         raise AllianceOperationError("套餐不存在或已停用", status_code=404)
-    active_clans = int(conn.execute(
-        "SELECT COUNT(*) FROM alliance_clans WHERE alliance_id=? AND status='active'",
-        (int(alliance_id),),
-    ).fetchone()[0])
+    active_clan_count = _one(
+        conn,
+        "SELECT COUNT(*) AS active_count FROM alliance_clans "
+        "WHERE alliance_id=:alliance_id AND status='active'",
+        {"alliance_id": int(alliance_id)},
+    )
+    active_clans = int(active_clan_count["active_count"])
     if active_clans > int(plan["max_clans"]):
         raise AllianceOperationError("目标套餐容量小于当前有效部落数量", status_code=409)
     current = _now(now)
@@ -1706,30 +1950,37 @@ def grant_alliance_plan(
         raise AllianceOperationError("仅会员权益支持设置到期时间", status_code=422)
     if expiry is not None and expiry <= current:
         raise AllianceOperationError("套餐到期时间必须晚于当前时间", status_code=422)
-    with conn:
-        alliance = conn.execute(
-            "SELECT plan_code FROM alliances WHERE id=?", (int(alliance_id),),
-        ).fetchone()
+    with transaction_scope(conn, write=True):
+        alliance = _one(
+            conn, "SELECT plan_code FROM alliances WHERE id=:alliance_id",
+            {"alliance_id": int(alliance_id)},
+        )
         if alliance is None:
             raise AllianceOperationError("联盟不存在", status_code=404)
-        conn.execute(
-            """UPDATE alliance_plan_grants SET status='revoked', updated_at=?
-               WHERE alliance_id=? AND status='active'""",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            """UPDATE alliance_plan_grants SET status='revoked', updated_at=:updated_at
+               WHERE alliance_id=:alliance_id AND status='active'""",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
+        execute_sql(
+            conn,
             """INSERT INTO alliance_plan_grants
                (alliance_id, plan_code, status, starts_at, expires_at,
                 granted_by_user_id, note, created_at, updated_at)
-               VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)""",
-            (
-                int(alliance_id), plan_code, timestamp, _iso(expiry) if expiry else None,
-                actor["id"], note[:500], timestamp, timestamp,
-            ),
+               VALUES (:alliance_id, :plan_code, 'active', :starts_at, :expires_at,
+                       :granted_by_user_id, :note, :created_at, :updated_at)""",
+            {
+                "alliance_id": int(alliance_id), "plan_code": plan_code,
+                "starts_at": timestamp, "expires_at": _iso(expiry) if expiry else None,
+                "granted_by_user_id": actor["id"], "note": note[:500],
+                "created_at": timestamp, "updated_at": timestamp,
+            },
         )
-        conn.execute(
-            "UPDATE alliances SET plan_code=?, updated_at=? WHERE id=?",
-            (plan_code, timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliances SET plan_code=:plan_code, updated_at=:updated_at WHERE id=:id",
+            {"plan_code": plan_code, "updated_at": timestamp, "id": int(alliance_id)},
         )
         details = {
             "before": alliance["plan_code"], "after": plan_code,
@@ -1756,7 +2007,7 @@ def reconcile_expired_plan_grants(
 ) -> dict:
     current = _now(now)
     timestamp = _iso(current)
-    downgrade_before = _iso(current - timedelta(days=7))
+    downgrade_before = current - timedelta(days=7)
     expired = 0
     deactivated = 0
     with transaction(write=True):
@@ -1766,10 +2017,13 @@ def reconcile_expired_plan_grants(
                FROM alliance_plan_grants AS grants
                WHERE grants.status='active' AND grants.plan_code IN {TIME_LIMITED_PLAN_SQL}
                  AND grants.expires_at IS NOT NULL
-                 AND grants.expires_at <= :downgrade_before
                ORDER BY grants.id""",
-            {"downgrade_before": downgrade_before},
         ).fetchall()]
+        rows = [
+            row for row in rows
+            if (expiry := _parse_time(row["expires_at"])) is not None
+            and expiry <= downgrade_before
+        ]
         free_plan = row_to_dict(execute_sql(
             conn,
             "SELECT max_clans FROM alliance_plans WHERE plan_code='free' AND status='active'",
@@ -1832,7 +2086,7 @@ def reconcile_expired_plan_grants(
 
 
 def set_alliance_status(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     status: str,
@@ -1844,18 +2098,17 @@ def set_alliance_status(
     selected = str(status or "").strip()
     if selected not in {"active", "suspended"}:
         raise AllianceOperationError("不支持的联盟状态", status_code=422)
-    row = conn.execute(
-        "SELECT status FROM alliances WHERE id=?", (int(alliance_id),),
-    ).fetchone()
+    row = _one(conn, "SELECT status FROM alliances WHERE id=:id", {"id": int(alliance_id)})
     if row is None:
         raise AllianceOperationError("联盟不存在", status_code=404)
     if row["status"] == "archived":
         raise AllianceOperationError("已删除联盟不能恢复", status_code=409)
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliances SET status=?, updated_at=? WHERE id=?",
-            (selected, timestamp, int(alliance_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliances SET status=:status, updated_at=:updated_at WHERE id=:id",
+            {"status": selected, "updated_at": timestamp, "id": int(alliance_id)},
         )
         details = {"before": row["status"], "after": selected, "note": note[:500]}
         _platform_audit(
@@ -1867,7 +2120,7 @@ def set_alliance_status(
 
 
 def archive_suspended_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     confirmation_name: str,
@@ -1876,9 +2129,9 @@ def archive_suspended_alliance(
 ) -> dict:
     """由超级管理员软删除已停用联盟，保留历史事实和审计。"""
     actor = require_platform_admin(conn, openid)
-    row = conn.execute(
-        "SELECT name, status FROM alliances WHERE id=?", (int(alliance_id),),
-    ).fetchone()
+    row = _one(
+        conn, "SELECT name, status FROM alliances WHERE id=:id", {"id": int(alliance_id)},
+    )
     if row is None:
         raise AllianceOperationError("联盟不存在", status_code=404)
     if row["status"] != "suspended":
@@ -1887,41 +2140,51 @@ def archive_suspended_alliance(
         raise AllianceOperationError("请输入完整联盟名称确认删除", status_code=422)
 
     timestamp = _iso(now)
-    with conn:
-        conn.execute(
-            "UPDATE alliance_clans SET status='inactive', updated_at=? "
-            "WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliance_clans SET status='inactive', updated_at=:updated_at "
+            "WHERE alliance_id=:alliance_id AND status='active'",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
-            "UPDATE alliance_members SET status='left', updated_at=? "
-            "WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliance_members SET status='left', updated_at=:updated_at "
+            "WHERE alliance_id=:alliance_id AND status='active'",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
-            "UPDATE alliance_share_links SET status='revoked', updated_at=? "
-            "WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliance_share_links SET status='revoked', updated_at=:updated_at "
+            "WHERE alliance_id=:alliance_id AND status='active'",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
-            "UPDATE alliance_join_requests SET status='cancelled', updated_at=? "
-            "WHERE alliance_id=? AND status='pending'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliance_join_requests SET status='cancelled', updated_at=:updated_at "
+            "WHERE alliance_id=:alliance_id AND status='pending'",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
-            "UPDATE alliance_plan_grants SET status='revoked', updated_at=? "
-            "WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            "UPDATE alliance_plan_grants SET status='revoked', updated_at=:updated_at "
+            "WHERE alliance_id=:alliance_id AND status='active'",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute(
-            "UPDATE sync_interests SET status='inactive', updated_at=? "
-            "WHERE alliance_id=? AND status='active'",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn,
+            "UPDATE sync_interests SET status='inactive', updated_at=:updated_at "
+            "WHERE alliance_id=:alliance_id AND status='active'",
+            {"updated_at": timestamp, "alliance_id": int(alliance_id)},
         )
-        conn.execute("DELETE FROM alliance_visits WHERE alliance_id=?", (int(alliance_id),))
-        conn.execute(
-            "UPDATE alliances SET status='archived', updated_at=? WHERE id=?",
-            (timestamp, int(alliance_id)),
+        execute_sql(
+            conn, "DELETE FROM alliance_visits WHERE alliance_id=:alliance_id",
+            {"alliance_id": int(alliance_id)},
+        )
+        execute_sql(
+            conn,
+            "UPDATE alliances SET status='archived', updated_at=:updated_at WHERE id=:id",
+            {"updated_at": timestamp, "id": int(alliance_id)},
         )
         details = {"before": "suspended", "after": "archived", "name": row["name"]}
         _alliance_audit(
@@ -1937,10 +2200,12 @@ def archive_suspended_alliance(
     return {"alliance_id": int(alliance_id), "status": "archived"}
 
 
-def platform_dashboard(conn: sqlite3.Connection, openid: str, *, search: str = "") -> dict:
+def platform_dashboard(conn, openid: str, *, search: str = "") -> dict:
     require_platform_admin(conn, openid)
-    keyword = f"%{search.strip()}%"
-    rows = conn.execute(
+    search_text = search.strip()
+    keyword = f"%{search_text}%"
+    rows = _all(
+        conn,
         """SELECT alliances.id, alliances.alliance_key, alliances.name, alliances.status,
                   alliances.plan_code, alliances.created_at,
                   COUNT(DISTINCT CASE WHEN members.status='active' THEN members.id END) AS member_count,
@@ -1948,16 +2213,7 @@ def platform_dashboard(conn: sqlite3.Connection, openid: str, *, search: str = "
                   COUNT(DISTINCT CASE
                       WHEN clans.status='active' AND clans.verification_status='verified'
                       THEN clans.id END) AS verified_count,
-                  CASE
-                    WHEN grants.status='active' AND grants.expires_at IS NOT NULL
-                         AND datetime(grants.expires_at) <= datetime('now')
-                         AND datetime(grants.expires_at) > datetime('now', '-7 days')
-                    THEN 'grace'
-                    WHEN grants.status='active' AND grants.expires_at IS NOT NULL
-                         AND datetime(grants.expires_at) <= datetime('now', '-7 days')
-                    THEN 'expired'
-                    ELSE grants.status
-                  END AS grant_status,
+                  grants.status AS grant_status,
                   grants.expires_at
            FROM alliances
            LEFT JOIN alliance_members AS members ON members.alliance_id=alliances.id
@@ -1965,96 +2221,118 @@ def platform_dashboard(conn: sqlite3.Connection, openid: str, *, search: str = "
            LEFT JOIN alliance_plan_grants AS grants
              ON grants.id=(SELECT MAX(g.id) FROM alliance_plan_grants AS g WHERE g.alliance_id=alliances.id)
            WHERE alliances.status != 'archived'
-             AND (?='' OR alliances.name LIKE ? OR alliances.alliance_key LIKE ?)
-           GROUP BY alliances.id
+             AND (:search='' OR LOWER(alliances.name) LIKE LOWER(:keyword)
+                  OR LOWER(alliances.alliance_key) LIKE LOWER(:keyword))
+           GROUP BY alliances.id, grants.status, grants.expires_at
            ORDER BY CASE alliances.status WHEN 'active' THEN 0 ELSE 1 END, alliances.id DESC
            LIMIT 200""",
-        (search.strip(), keyword, keyword),
-    ).fetchall()
+        {"search": search_text, "keyword": keyword},
+    )
+    current = _now()
+    for row in rows:
+        row["grant_status"] = _effective_grant_status(
+            row["grant_status"], row["expires_at"], now=current,
+        )
     queue = {
         f"{row['mode']}:{row['status']}": int(row["count"])
-        for row in conn.execute(
-            "SELECT mode, status, COUNT(*) AS count FROM sync_tasks GROUP BY mode, status"
-        ).fetchall()
+        for row in _all(
+            conn, "SELECT mode, status, COUNT(*) AS count FROM sync_tasks GROUP BY mode, status",
+        )
     }
-    multi_alliance_verifications = [dict(row) for row in conn.execute(
+    verification_rows = _all(
+        conn,
         """SELECT clans.clan_tag, COUNT(DISTINCT clans.alliance_id) AS alliance_count,
-                  GROUP_CONCAT(DISTINCT alliances.name) AS alliance_names
+                  clans.alliance_id, alliances.name AS alliance_name
            FROM alliance_clans AS clans
            JOIN alliances ON alliances.id=clans.alliance_id AND alliances.status='active'
            WHERE clans.status='active' AND clans.verification_status='verified'
-           GROUP BY clans.clan_tag HAVING COUNT(DISTINCT clans.alliance_id) > 1
-           ORDER BY clans.clan_tag"""
-    ).fetchall()]
+           GROUP BY clans.clan_tag, clans.alliance_id, alliances.name
+           ORDER BY clans.clan_tag, alliances.name""",
+    )
+    verification_groups: dict[str, dict[str, Any]] = {}
+    for row in verification_rows:
+        group = verification_groups.setdefault(row["clan_tag"], {
+            "clan_tag": row["clan_tag"], "alliance_ids": set(), "alliance_names": [],
+        })
+        group["alliance_ids"].add(row["alliance_id"])
+        group["alliance_names"].append(row["alliance_name"])
+    multi_alliance_verifications = [
+        {
+            "clan_tag": tag,
+            "alliance_count": len(group["alliance_ids"]),
+            "alliance_names": ",".join(group["alliance_names"]),
+        }
+        for tag, group in verification_groups.items()
+        if len(group["alliance_ids"]) > 1
+    ]
     return {
         "settings": free_registration_policy(conn),
-        "alliances": [dict(row) for row in rows],
+        "alliances": rows,
         "queue": queue,
         # 旧字段保留给已发布的小程序；新版使用符合当前业务语义的新字段。
         "verification_conflicts": multi_alliance_verifications,
         "multi_alliance_verifications": multi_alliance_verifications,
-        "audit": [dict(row) for row in conn.execute(
+        "audit": _all(
+            conn,
             """SELECT action, entity_type, entity_id, created_at
-               FROM platform_audit_events ORDER BY id DESC LIMIT 50"""
-        ).fetchall()],
+               FROM platform_audit_events ORDER BY id DESC LIMIT 50""",
+        ),
     }
 
 
 def platform_alliance_detail(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
 ) -> dict:
     require_platform_admin(conn, openid)
-    alliance = conn.execute(
+    alliance = _one(
+        conn,
         """SELECT alliances.id, alliances.alliance_key, alliances.name,
                   alliances.status, alliances.plan_code, alliances.created_at,
-                  CASE
-                    WHEN grants.status='active' AND grants.expires_at IS NOT NULL
-                         AND datetime(grants.expires_at) <= datetime('now')
-                         AND datetime(grants.expires_at) > datetime('now', '-7 days')
-                    THEN 'grace'
-                    WHEN grants.status='active' AND grants.expires_at IS NOT NULL
-                         AND datetime(grants.expires_at) <= datetime('now', '-7 days')
-                    THEN 'expired'
-                    ELSE grants.status
-                  END AS grant_status,
+                  grants.status AS grant_status,
                   grants.starts_at,
                   grants.expires_at, grants.note AS grant_note
            FROM alliances
            LEFT JOIN alliance_plan_grants AS grants
              ON grants.id=(SELECT MAX(g.id) FROM alliance_plan_grants AS g
                            WHERE g.alliance_id=alliances.id)
-           WHERE alliances.id=?""",
-        (int(alliance_id),),
-    ).fetchone()
+           WHERE alliances.id=:alliance_id""",
+        {"alliance_id": int(alliance_id)},
+    )
     if alliance is None:
         raise AllianceOperationError("联盟不存在", status_code=404)
-    clans = [dict(row) for row in conn.execute(
+    alliance["grant_status"] = _effective_grant_status(
+        alliance["grant_status"], alliance["expires_at"],
+    )
+    clans = _all(
+        conn,
         """SELECT id, clan_tag, clan_name, category, status,
                   verification_status, verified_at
-           FROM alliance_clans WHERE alliance_id=? ORDER BY sort_order, id""",
-        (int(alliance_id),),
-    ).fetchall()]
-    members = [dict(row) for row in conn.execute(
+           FROM alliance_clans WHERE alliance_id=:alliance_id ORDER BY sort_order, id""",
+        {"alliance_id": int(alliance_id)},
+    )
+    members = _all(
+        conn,
         """SELECT members.id, members.role, members.status, members.joined_at,
                   users.openid, users.nickname, users.account_name, users.player_tag
            FROM alliance_members AS members
            JOIN wechat_users AS users ON users.id=members.user_id
-           WHERE members.alliance_id=?
+           WHERE members.alliance_id=:alliance_id
            ORDER BY members.id""",
-        (int(alliance_id),),
-    ).fetchall()]
-    audits = [dict(row) for row in conn.execute(
+        {"alliance_id": int(alliance_id)},
+    )
+    audits = _all(
+        conn,
         """SELECT action, entity_type, entity_id, details_json, created_at
-           FROM alliance_audit_events WHERE alliance_id=? ORDER BY id DESC LIMIT 100""",
-        (int(alliance_id),),
-    ).fetchall()]
-    return {"alliance": dict(alliance), "clans": clans, "members": members, "audit": audits}
+           FROM alliance_audit_events WHERE alliance_id=:alliance_id ORDER BY id DESC LIMIT 100""",
+        {"alliance_id": int(alliance_id)},
+    )
+    return {"alliance": alliance, "clans": clans, "members": members, "audit": audits}
 
 
 def platform_rename_alliance(
-    conn: sqlite3.Connection,
+    conn,
     openid: str,
     alliance_id: int,
     name: str,
@@ -2068,19 +2346,20 @@ def platform_rename_alliance(
         raise AllianceOperationError("联盟名称不能为空", status_code=422)
     if len(display_name) > 30:
         raise AllianceOperationError("联盟名称不能超过 30 个字符", status_code=422)
-    row = conn.execute(
-        "SELECT name, status FROM alliances WHERE id=?", (int(alliance_id),),
-    ).fetchone()
+    row = _one(
+        conn, "SELECT name, status FROM alliances WHERE id=:id", {"id": int(alliance_id)},
+    )
     if row is None:
         raise AllianceOperationError("联盟不存在", status_code=404)
     if row["status"] == "archived":
         raise AllianceOperationError("已删除联盟不能修改", status_code=409)
     timestamp = _iso(now)
     details = {"before": row["name"], "after": display_name}
-    with conn:
-        conn.execute(
-            "UPDATE alliances SET name=?, updated_at=? WHERE id=?",
-            (display_name, timestamp, int(alliance_id)),
+    with transaction_scope(conn, write=True):
+        execute_sql(
+            conn,
+            "UPDATE alliances SET name=:name, updated_at=:updated_at WHERE id=:id",
+            {"name": display_name, "updated_at": timestamp, "id": int(alliance_id)},
         )
         _alliance_audit(
             conn, alliance_id=int(alliance_id), actor_user_id=int(actor["id"]),

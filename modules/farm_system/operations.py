@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import json
-from contextlib import AbstractContextManager
-from typing import Callable
 
 from shared.db.connection import Database, now_iso
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .registration import _SETTLEMENT_LOCK
 
@@ -27,17 +27,16 @@ def _reason(value: str) -> str:
 
 
 class FarmCreatorOperations:
-    def __init__(self, db: Database, *, before_match_revoke=None):
+    def __init__(self, db: Database | CoreDatabaseSession, *, before_match_revoke=None):
         self.conn = db.conn
-        self.transaction: Callable[..., AbstractContextManager] = db.transaction
         self.before_match_revoke = before_match_revoke
 
     def revoke_match(self, actor: dict, match_id: int, reason: str) -> dict:
         _assert_creator(actor)
         clean_reason = _reason(reason)
         with _SETTLEMENT_LOCK:
-            with self.transaction(write=True):
-                match = self._match(match_id)
+            with transaction_scope(self.conn):
+                match = self._match(match_id, for_update=True)
                 if match["status"] == "revoked":
                     return self._public_match(match, reused=True)
                 now = now_iso()
@@ -53,29 +52,35 @@ class FarmCreatorOperations:
         _assert_creator(actor)
         clean_reason = _reason(reason)
         with _SETTLEMENT_LOCK:
-            with self.transaction(write=True):
-                round_row = self.conn.execute(
-                    "SELECT * FROM farm_rounds WHERE id = ?", (int(round_id),)
-                ).fetchone()
+            with transaction_scope(self.conn):
+                round_row = self._round(round_id, for_update=True)
                 if round_row is None:
                     raise LookupError("互刷场次不存在")
                 if round_row["status"] == "cancelled":
                     return {"round_id": int(round_id), "status": "cancelled", "reused": True}
                 now = now_iso()
-                matches = self.conn.execute(
+                matches = [row_to_dict(row) or {} for row in execute_sql(
+                    self.conn,
                     """SELECT * FROM farm_matches
-                       WHERE round_id = ? AND status = 'settled' ORDER BY id""",
-                    (int(round_id),),
-                ).fetchall()
+                       WHERE round_id = :round_id AND status = 'settled' ORDER BY id"""
+                    + self._for_update_clause(),
+                    {"round_id": int(round_id)},
+                ).fetchall()]
                 for index, match in enumerate(matches):
                     if self.before_match_revoke:
                         self.before_match_revoke(index, match)
                     self._revoke_match_sql(match, actor, clean_reason, now)
-                self.conn.execute(
+                execute_sql(
+                    self.conn,
                     """UPDATE farm_rounds
-                       SET status = 'cancelled', cancelled_at = ?, cancelled_by = ?,
-                           cancel_reason = ?, updated_at = ? WHERE id = ?""",
-                    (now, int(actor["id"]), clean_reason, now, int(round_id)),
+                       SET status = 'cancelled', cancelled_at = :cancelled_at,
+                           cancelled_by = :cancelled_by, cancel_reason = :cancel_reason,
+                           updated_at = :updated_at WHERE id = :round_id""",
+                    {
+                        "cancelled_at": now, "cancelled_by": int(actor["id"]),
+                        "cancel_reason": clean_reason, "updated_at": now,
+                        "round_id": int(round_id),
+                    },
                 )
                 self._audit(
                     actor, "round.cancelled", "farm_round", str(round_id),
@@ -89,30 +94,31 @@ class FarmCreatorOperations:
         """Explicitly make both sides of a revoked match registerable again."""
         _assert_creator(actor)
         with _SETTLEMENT_LOCK:
-            with self.transaction(write=True):
-                match = self._match(match_id)
+            with transaction_scope(self.conn):
+                candidate = self._match(match_id)
+                round_row = self._round(int(candidate["round_id"]), for_update=True)
+                match = self._match(match_id, for_update=True)
                 if match["status"] != "revoked":
                     raise ValueError("只有已撤销的匹配可以重新开放")
-                round_row = self.conn.execute(
-                    "SELECT * FROM farm_rounds WHERE id = ?", (int(match["round_id"]),)
-                ).fetchone()
                 if round_row is None:
                     raise LookupError("互刷场次不存在")
                 if round_row["status"] == "cancelled":
                     raise ValueError("已撤销整场不能重新开放单个匹配")
-                affected = self.conn.execute(
+                affected = [row_to_dict(row) or {} for row in execute_sql(
+                    self.conn,
                     """SELECT clan_id FROM farm_round_clans
-                       WHERE round_id = ? AND match_id = ?
+                       WHERE round_id = :round_id AND match_id = :match_id
                          AND registration_status = 'revoked'
                        ORDER BY clan_id""",
-                    (int(match["round_id"]), int(match_id)),
-                ).fetchall()
+                    {"round_id": int(match["round_id"]), "match_id": int(match_id)},
+                ).fetchall()]
                 if not affected:
-                    reopened = self.conn.execute(
+                    reopened = execute_sql(
+                        self.conn,
                         """SELECT 1 FROM farm_audit_logs
                            WHERE action='match.reopened' AND entity_type='farm_match'
-                             AND entity_id=? LIMIT 1""",
-                        (str(match_id),),
+                             AND entity_id=:entity_id LIMIT 1""",
+                        {"entity_id": str(match_id)},
                     ).fetchone()
                     if reopened:
                         return {
@@ -126,30 +132,40 @@ class FarmCreatorOperations:
                     raise ValueError("已撤销匹配没有可重新开放的部落")
                 now = now_iso()
                 clan_ids = [int(row["clan_id"]) for row in affected]
-                self.conn.execute(
+                execute_sql(
+                    self.conn,
                     """UPDATE farm_round_clans
                        SET registration_status='not_registered', match_id=NULL,
                            opponent_tag=NULL, opponent_name=NULL, result=NULL,
                            score_after=NULL, registered_at=NULL, registered_by=NULL,
-                           last_error='已由超级管理员重新开放', updated_at=?
-                       WHERE round_id=? AND match_id=?
+                           last_error='已由超级管理员重新开放', updated_at=:updated_at
+                       WHERE round_id=:round_id AND match_id=:match_id
                          AND registration_status='revoked'""",
-                    (now, int(match["round_id"]), int(match_id)),
+                    {
+                        "updated_at": now, "round_id": int(match["round_id"]),
+                        "match_id": int(match_id),
+                    },
                 )
-                total, settled = self.conn.execute(
+                counts = execute_sql(
+                    self.conn,
                     """SELECT COUNT(*), SUM(CASE WHEN registration_status IN
                            ('internal_matched', 'match_failed') THEN 1 ELSE 0 END)
-                       FROM farm_round_clans WHERE round_id=?""",
-                    (int(match["round_id"]),),
+                       FROM farm_round_clans WHERE round_id=:round_id""",
+                    {"round_id": int(match["round_id"])},
                 ).fetchone()
+                total, settled = counts[0], counts[1]
                 next_status = (
                     "completed" if total and int(settled or 0) == int(total)
                     else "partially_registered" if int(settled or 0) > 0
                     else "open"
                 )
-                self.conn.execute(
-                    "UPDATE farm_rounds SET status=?, updated_at=? WHERE id=?",
-                    (next_status, now, int(match["round_id"])),
+                execute_sql(
+                    self.conn,
+                    "UPDATE farm_rounds SET status=:status, updated_at=:updated_at WHERE id=:round_id",
+                    {
+                        "status": next_status, "updated_at": now,
+                        "round_id": int(match["round_id"]),
+                    },
                 )
                 self._audit(
                     actor, "match.reopened", "farm_match", str(match_id),
@@ -167,63 +183,101 @@ class FarmCreatorOperations:
         }
 
     def _revoke_match_sql(self, match, actor, reason: str, now: str) -> None:
-        base_entries = self.conn.execute(
+        base_entries = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT * FROM farm_score_ledger
-               WHERE match_id = ? AND entry_type IN ('win', 'loss') ORDER BY id""",
-            (int(match["id"]),),
-        ).fetchall()
+               WHERE match_id = :match_id AND entry_type IN ('win', 'loss')
+               ORDER BY clan_id, id"""
+            + self._for_update_clause(),
+            {"match_id": int(match["id"])},
+        ).fetchall()]
         for entry in base_entries:
-            existing = self.conn.execute(
+            existing = execute_sql(
+                self.conn,
                 """SELECT id FROM farm_score_ledger
-                   WHERE entry_type = 'reversal' AND reverses_entry_id = ?""",
-                (int(entry["id"]),),
+                   WHERE entry_type = 'reversal' AND reverses_entry_id = :entry_id""",
+                {"entry_id": int(entry["id"])},
             ).fetchone()
             if existing is not None:
                 continue
-            clan = self.conn.execute(
-                "SELECT score FROM farm_clans WHERE id = ?", (int(entry["clan_id"]),)
-            ).fetchone()
+            clan = row_to_dict(execute_sql(
+                self.conn,
+                "SELECT score FROM farm_clans WHERE id = :clan_id" + self._for_update_clause(),
+                {"clan_id": int(entry["clan_id"])},
+            ).fetchone())
             if clan is None:
                 raise LookupError("积分部落不存在")
             before = int(clan["score"])
             delta = -int(entry["delta"])
             after = before + delta
-            self.conn.execute(
+            execute_sql(
+                self.conn,
                 """INSERT INTO farm_score_ledger
                    (clan_id, round_id, match_id, entry_type, delta,
                     balance_before, balance_after, reason, created_by, created_at,
                     reverses_entry_id)
-                   VALUES (?, ?, ?, 'reversal', ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    int(entry["clan_id"]), int(entry["round_id"]), int(entry["match_id"]),
-                    delta, before, after, reason, int(actor["id"]), now, int(entry["id"]),
-                ),
+                   VALUES (:clan_id, :round_id, :match_id, 'reversal', :delta,
+                           :balance_before, :balance_after, :reason, :created_by,
+                           :created_at, :reverses_entry_id)""",
+                {
+                    "clan_id": int(entry["clan_id"]), "round_id": int(entry["round_id"]),
+                    "match_id": int(entry["match_id"]), "delta": delta,
+                    "balance_before": before, "balance_after": after, "reason": reason,
+                    "created_by": int(actor["id"]), "created_at": now,
+                    "reverses_entry_id": int(entry["id"]),
+                },
             )
-            self.conn.execute(
-                "UPDATE farm_clans SET score = ?, updated_at = ? WHERE id = ?",
-                (after, now, int(entry["clan_id"])),
+            execute_sql(
+                self.conn,
+                "UPDATE farm_clans SET score = :score, updated_at = :updated_at WHERE id = :clan_id",
+                {"score": after, "updated_at": now, "clan_id": int(entry["clan_id"])},
             )
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """UPDATE farm_round_clans
                SET registration_status = 'revoked', score_after = score_before,
-                   last_error = ?, updated_at = ?
-               WHERE round_id = ? AND match_id = ?""",
-            (f"已撤销：{reason}", now, int(match["round_id"]), int(match["id"])),
+                   last_error = :last_error, updated_at = :updated_at
+               WHERE round_id = :round_id AND match_id = :match_id""",
+            {
+                "last_error": f"已撤销：{reason}", "updated_at": now,
+                "round_id": int(match["round_id"]), "match_id": int(match["id"]),
+            },
         )
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """UPDATE farm_matches
-               SET status = 'revoked', revoked_at = ?, revoked_by = ?, revoke_reason = ?
-               WHERE id = ?""",
-            (now, int(actor["id"]), reason, int(match["id"])),
+               SET status = 'revoked', revoked_at = :revoked_at,
+                   revoked_by = :revoked_by, revoke_reason = :revoke_reason
+               WHERE id = :match_id""",
+            {
+                "revoked_at": now, "revoked_by": int(actor["id"]),
+                "revoke_reason": reason, "match_id": int(match["id"]),
+            },
         )
 
-    def _match(self, match_id: int):
-        row = self.conn.execute(
-            "SELECT * FROM farm_matches WHERE id = ?", (int(match_id),)
-        ).fetchone()
+    def _match(self, match_id: int, *, for_update: bool = False) -> dict:
+        row = row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_matches WHERE id = :match_id"
+            + (self._for_update_clause() if for_update else ""),
+            {"match_id": int(match_id)},
+        ).fetchone())
         if row is None:
             raise LookupError("互刷匹配不存在")
         return row
+
+    def _round(self, round_id: int, *, for_update: bool = False) -> dict | None:
+        return row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_rounds WHERE id = :round_id"
+            + (self._for_update_clause() if for_update else ""),
+            {"round_id": int(round_id)},
+        ).fetchone())
+
+    def _for_update_clause(self) -> str:
+        if getattr(getattr(self.conn, "dialect", None), "name", None) == "postgresql":
+            return " FOR UPDATE"
+        return ""
 
     @staticmethod
     def _public_match(row, *, reused: bool) -> dict:
@@ -237,14 +291,18 @@ class FarmCreatorOperations:
         }
 
     def _audit(self, actor, action, entity_type, entity_id, before, after, now) -> None:
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """INSERT INTO farm_audit_logs
                (actor_account_id, action, entity_type, entity_id,
                 before_json, after_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                int(actor["id"]), action, entity_type, entity_id,
-                json.dumps(before, ensure_ascii=False, sort_keys=True),
-                json.dumps(after, ensure_ascii=False, sort_keys=True), now,
-            ),
+               VALUES (:actor_id, :action, :entity_type, :entity_id,
+                       :before_json, :after_json, :created_at)""",
+            {
+                "actor_id": int(actor["id"]), "action": action,
+                "entity_type": entity_type, "entity_id": entity_id,
+                "before_json": json.dumps(before, ensure_ascii=False, sort_keys=True),
+                "after_json": json.dumps(after, ensure_ascii=False, sort_keys=True),
+                "created_at": now,
+            },
         )

@@ -49,10 +49,11 @@ from modules.alliance.free_alliance import (
     subscription_status,
 )
 from modules.alliance.plans import plan_uses_on_demand_refresh
-from shared.db.connection import Database
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict
 
 from .auth import require_user
-from .deps import get_db
+from .deps import get_core_db
 
 
 router = APIRouter(prefix="/api")
@@ -134,7 +135,7 @@ def _error(exc: AllianceOperationError) -> HTTPException:
 
 
 @router.post("/alliance-shares/preview")
-def preview_alliance_share(payload: ShareTokenInput, db: Database = Depends(get_db)):
+def preview_alliance_share(payload: ShareTokenInput, db: CoreDatabaseSession = Depends(get_core_db)):
     """Public metadata only; resolving a token never creates membership or sync work."""
     try:
         return share_preview(db.conn, payload.token)
@@ -146,7 +147,7 @@ def preview_alliance_share(payload: ShareTokenInput, db: Database = Depends(get_
 def open_alliance_share(
     payload: ShareTokenInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     """已登录用户打开分享只记录浏览，不自动入盟。"""
     try:
@@ -159,7 +160,7 @@ def open_alliance_share(
 def join_alliance_share(
     payload: ShareTokenInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return join_from_share(db.conn, user["openid"], payload.token)
@@ -171,7 +172,7 @@ def join_alliance_share(
 def alliance_verification_entry(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return verification_entry(db.conn, user["openid"], alliance_id)
@@ -183,7 +184,7 @@ def alliance_verification_entry(
 def alliance_managed_clans(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = list_managed_clans(db.conn, user["openid"], alliance_id)
@@ -207,16 +208,18 @@ def create_alliance_managed_clan(
     alliance_id: int,
     payload: ManagedClanInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         clan = add_managed_clan(
             db.conn, user["openid"], alliance_id, clan_tag=payload.clan_tag,
             category=payload.category, clan_name=payload.clan_name,
         )
-        actor = db.conn.execute(
-            "SELECT id FROM wechat_users WHERE openid=?", (user["openid"],),
-        ).fetchone()
+        actor = row_to_dict(execute_sql(
+            db.conn,
+            "SELECT id FROM wechat_users WHERE openid=:openid",
+            {"openid": user["openid"]},
+        ).fetchone())
         initialization = enqueue_initialization(
             db.conn, transaction=db.transaction,
             alliance_id=alliance_id, clan_tag=clan["clan_tag"],
@@ -232,7 +235,7 @@ def reorder_alliance_managed_clans(
     alliance_id: int,
     payload: ManagedClanOrderInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return reorder_managed_clans(
@@ -248,7 +251,7 @@ def update_alliance_managed_clan(
     clan_tag: str,
     payload: ManagedClanUpdateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         clan = update_managed_clan(
@@ -266,7 +269,7 @@ def delete_alliance_managed_clan(
     alliance_id: int,
     clan_tag: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = remove_managed_clan(db.conn, user["openid"], alliance_id, clan_tag)
@@ -285,7 +288,7 @@ def refresh_alliance_managed_clan(
     clan_tag: str,
     payload: ManagedClanRefreshInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         management = list_managed_clans(db.conn, user["openid"], alliance_id)
@@ -312,7 +315,7 @@ def refresh_alliance_managed_clan(
 def alliance_shares(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return {"links": list_share_links(db.conn, user["openid"], alliance_id)}
@@ -325,7 +328,7 @@ def create_alliance_share(
     alliance_id: int,
     payload: ShareCreateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return create_share_link(
@@ -341,7 +344,7 @@ def delete_alliance_share(
     alliance_id: int,
     link_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         revoke_share_link(db.conn, user["openid"], alliance_id, link_id)
@@ -354,7 +357,7 @@ def delete_alliance_share(
 def alliance_user_members(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return list_alliance_members(db.conn, user["openid"], alliance_id)
@@ -367,7 +370,7 @@ def create_alliance_user_member(
     alliance_id: int,
     payload: MemberCreateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return add_alliance_member_by_openid(
@@ -381,7 +384,7 @@ def create_alliance_user_member(
 def create_alliance_join_request(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return request_alliance_join(db.conn, user["openid"], alliance_id)
@@ -393,7 +396,7 @@ def create_alliance_join_request(
 def alliance_join_requests(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return list_join_requests(db.conn, user["openid"], alliance_id)
@@ -407,7 +410,7 @@ def update_alliance_join_request(
     request_id: int,
     payload: JoinRequestReviewInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return review_join_request(
@@ -421,7 +424,7 @@ def update_alliance_join_request(
 def delete_alliance_history(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return delete_browsing_history(db.conn, user["openid"], alliance_id)
@@ -433,7 +436,7 @@ def delete_alliance_history(
 def leave_current_alliance(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return leave_alliance(db.conn, user["openid"], alliance_id)
@@ -447,7 +450,7 @@ def update_alliance_user_member(
     member_id: int,
     payload: MemberRoleInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return set_alliance_member_role(
@@ -463,7 +466,7 @@ def delete_alliance_user_member(
     member_id: int,
     block: bool = Query(default=False),
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return remove_alliance_member(
@@ -476,7 +479,7 @@ def delete_alliance_user_member(
 @router.get("/platform/capability")
 def platform_capability(
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     return platform_admin_capability(db.conn, user["openid"])
 
@@ -485,7 +488,7 @@ def platform_capability(
 def platform_alliances(
     search: str = "",
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return platform_dashboard(db.conn, user["openid"], search=search)
@@ -497,7 +500,7 @@ def platform_alliances(
 def platform_create_alliance_entry(
     payload: PlatformAllianceCreateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return create_platform_alliance(
@@ -511,7 +514,7 @@ def platform_create_alliance_entry(
 def platform_alliance(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return platform_alliance_detail(db.conn, user["openid"], alliance_id)
@@ -524,7 +527,7 @@ def platform_update_alliance(
     alliance_id: int,
     payload: PlatformAllianceUpdateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return platform_rename_alliance(
@@ -539,7 +542,7 @@ def platform_add_member(
     alliance_id: int,
     payload: MemberCreateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return platform_add_alliance_member(
@@ -555,7 +558,7 @@ def platform_update_member_role(
     member_id: int,
     payload: MemberRoleInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return platform_set_alliance_member_role(
@@ -570,7 +573,7 @@ def platform_delete_member(
     alliance_id: int,
     member_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return platform_remove_alliance_member(
@@ -584,7 +587,7 @@ def platform_delete_member(
 def platform_alliance_managed_clans(
     alliance_id: int,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return list_managed_clans(
@@ -599,16 +602,18 @@ def platform_create_alliance_managed_clan(
     alliance_id: int,
     payload: ManagedClanInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         clan = add_managed_clan(
             db.conn, user["openid"], alliance_id, clan_tag=payload.clan_tag,
             category=payload.category, clan_name=payload.clan_name, platform=True,
         )
-        actor = db.conn.execute(
-            "SELECT id FROM wechat_users WHERE openid=?", (user["openid"],),
-        ).fetchone()
+        actor = row_to_dict(execute_sql(
+            db.conn,
+            "SELECT id FROM wechat_users WHERE openid=:openid",
+            {"openid": user["openid"]},
+        ).fetchone())
         initialization = enqueue_initialization(
             db.conn, transaction=db.transaction,
             alliance_id=alliance_id, clan_tag=clan["clan_tag"],
@@ -624,7 +629,7 @@ def platform_reorder_alliance_managed_clans(
     alliance_id: int,
     payload: ManagedClanOrderInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return reorder_managed_clans(
@@ -640,7 +645,7 @@ def platform_update_alliance_managed_clan(
     clan_tag: str,
     payload: ManagedClanUpdateInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         clan = update_managed_clan(
@@ -658,7 +663,7 @@ def platform_delete_alliance_managed_clan(
     alliance_id: int,
     clan_tag: str,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = remove_managed_clan(
@@ -674,7 +679,7 @@ def platform_delete_alliance_managed_clan(
 def platform_free_registration(
     payload: PlatformSettingsInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return update_platform_settings(
@@ -691,7 +696,7 @@ def platform_verification(
     alliance_id: int,
     payload: VerificationInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return manual_set_clan_verification(
@@ -707,7 +712,7 @@ def platform_plan(
     alliance_id: int,
     payload: PlanGrantInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return grant_alliance_plan(
@@ -724,7 +729,7 @@ def platform_status(
     alliance_id: int,
     payload: AllianceStatusInput,
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         return set_alliance_status(
@@ -739,7 +744,7 @@ def platform_delete_alliance(
     alliance_id: int,
     confirmation_name: str = "",
     user: dict = Depends(require_user),
-    db: Database = Depends(get_db),
+    db: CoreDatabaseSession = Depends(get_core_db),
 ):
     try:
         result = archive_suspended_alliance(

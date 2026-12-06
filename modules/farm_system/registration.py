@@ -6,13 +6,14 @@ import os
 import random
 import threading
 import time
-from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from typing import Callable
 
 from modules.coc_sync.current_war import normalize_current_war
 from modules.coc_sync.official.api_client import CocApiError
 from shared.db.connection import Database, now_iso
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, executemany_sql, row_to_dict, transaction_scope
 
 from .rounds import FINAL_REGISTRATION_STATUSES, NON_REGISTERABLE_STATUSES
 from .scoring import decide_match
@@ -57,7 +58,7 @@ def _time_tolerance_seconds() -> int:
 class FarmRegistrationService:
     def __init__(
         self,
-        db: Database,
+        db: Database | CoreDatabaseSession,
         coc_client,
         *,
         choose_tie_winner: Callable[[tuple[int, int]], int] | None = None,
@@ -65,7 +66,6 @@ class FarmRegistrationService:
     ):
         self.db = db
         self.conn = db.conn
-        self.transaction: Callable[..., AbstractContextManager] = db.transaction
         self.coc_client = coc_client
         self.choose_tie_winner = choose_tie_winner or random.choice
         self.before_second_ledger = before_second_ledger
@@ -80,10 +80,11 @@ class FarmRegistrationService:
             raise RegistrationError(
                 "creator_required", "仅互刷系统超级管理员可以代账号登记", status_code=403
             )
-        target = self.conn.execute(
-            "SELECT id, status FROM farm_auth_accounts WHERE id = ?",
-            (int(account_id),),
-        ).fetchone()
+        target = row_to_dict(execute_sql(
+            self.conn,
+            "SELECT id, status FROM farm_auth_accounts WHERE id = :account_id",
+            {"account_id": int(account_id)},
+        ).fetchone())
         if target is None:
             raise RegistrationError(
                 "account_not_found", "互刷账号不存在", status_code=404
@@ -221,40 +222,55 @@ class FarmRegistrationService:
         clan_a, clan_b = ordered
         pair_key = f"{coc_tag_key(clan_a['clan_tag_snapshot'])}|{coc_tag_key(clan_b['clan_tag_snapshot'])}"
         with _SETTLEMENT_LOCK:
-            with self.transaction(write=True):
-                fresh_source = self._round_clan_by_id(int(round_row["id"]), int(source["clan_id"]))
+            with transaction_scope(self.conn):
+                fresh_round, fresh_rows = self._lock_settlement_rows(
+                    int(round_row["id"]), (int(source["clan_id"]), int(target["clan_id"]))
+                )
+                fresh_source = fresh_rows[int(source["clan_id"])]
                 if fresh_source["registration_status"] in NON_REGISTERABLE_STATUSES:
                     return self._result_payload(
                         int(round_row["id"]), int(source["clan_id"]), reused=True
                     )
-                fresh_target = self._round_clan_by_id(int(round_row["id"]), int(target["clan_id"]))
+                self._assert_round_registerable(fresh_round)
+                fresh_target = fresh_rows[int(target["clan_id"])]
                 if fresh_target["registration_status"] in NON_REGISTERABLE_STATUSES:
                     raise RegistrationError(
                         "opponent_already_final", "对手已经存在不一致的最终登记结果", status_code=409
                     )
-                self._assert_snapshot_balance(clan_a)
-                self._assert_snapshot_balance(clan_b)
+                clan_a = fresh_rows[int(clan_a["clan_id"])]
+                clan_b = fresh_rows[int(clan_b["clan_id"])]
+                self._assert_snapshot_balances((clan_a, clan_b))
                 decision = decide_match(
                     int(clan_a["clan_id"]), int(clan_a["score_before"]),
                     int(clan_b["clan_id"]), int(clan_b["score_before"]),
                     choose_tie_winner=self.choose_tie_winner,
                 )
                 now = now_iso()
-                cursor = self.conn.execute(
+                inserted = row_to_dict(execute_sql(
+                    self.conn,
                     """INSERT INTO farm_matches
                        (round_id, match_type, pair_key, clan_a_id, clan_b_id,
                         winner_clan_id, loser_clan_id, score_a_before, score_b_before,
                         tie_break_used, tie_break_value, status, settled_at, settled_by)
-                       VALUES (?, 'internal', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?, ?)""",
-                    (
-                        int(round_row["id"]), pair_key, int(clan_a["clan_id"]),
-                        int(clan_b["clan_id"]), decision.winner_clan_id,
-                        decision.loser_clan_id, int(clan_a["score_before"]),
-                        int(clan_b["score_before"]), int(decision.tie_break_used),
-                        decision.tie_break_value, now, int(actor["id"]),
-                    ),
-                )
-                match_id = int(cursor.lastrowid)
+                       VALUES (:round_id, 'internal', :pair_key, :clan_a_id, :clan_b_id,
+                               :winner_clan_id, :loser_clan_id, :score_a_before,
+                               :score_b_before, :tie_break_used, :tie_break_value,
+                               'settled', :settled_at, :settled_by)
+                       RETURNING id""",
+                    {
+                        "round_id": int(fresh_round["id"]), "pair_key": pair_key,
+                        "clan_a_id": int(clan_a["clan_id"]),
+                        "clan_b_id": int(clan_b["clan_id"]),
+                        "winner_clan_id": decision.winner_clan_id,
+                        "loser_clan_id": decision.loser_clan_id,
+                        "score_a_before": int(clan_a["score_before"]),
+                        "score_b_before": int(clan_b["score_before"]),
+                        "tie_break_used": int(decision.tie_break_used),
+                        "tie_break_value": decision.tie_break_value,
+                        "settled_at": now, "settled_by": int(actor["id"]),
+                    },
+                ).fetchone())
+                match_id = int(inserted["id"])
                 for index, clan in enumerate((clan_a, clan_b)):
                     clan_id = int(clan["clan_id"])
                     before = int(clan["score_before"])
@@ -263,54 +279,71 @@ class FarmRegistrationService:
                     entry_type = "win" if won else "loss"
                     if index == 1 and self.before_second_ledger:
                         self.before_second_ledger()
-                    self.conn.execute(
+                    execute_sql(
+                        self.conn,
                         """INSERT INTO farm_score_ledger
                            (clan_id, round_id, match_id, entry_type, delta,
                             balance_before, balance_after, reason, created_by, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 'internal_match', ?, ?)""",
-                        (
-                            clan_id, int(round_row["id"]), match_id, entry_type, delta,
-                            before, before + delta, int(actor["id"]), now,
-                        ),
+                           VALUES (:clan_id, :round_id, :match_id, :entry_type, :delta,
+                                   :balance_before, :balance_after, 'internal_match',
+                                   :created_by, :created_at)""",
+                        {
+                            "clan_id": clan_id, "round_id": int(fresh_round["id"]),
+                            "match_id": match_id, "entry_type": entry_type, "delta": delta,
+                            "balance_before": before, "balance_after": before + delta,
+                            "created_by": int(actor["id"]), "created_at": now,
+                        },
                     )
-                    self.conn.execute(
-                        "UPDATE farm_clans SET score = ?, updated_at = ? WHERE id = ?",
-                        (before + delta, now, clan_id),
+                    execute_sql(
+                        self.conn,
+                        "UPDATE farm_clans SET score = :score, updated_at = :updated_at WHERE id = :clan_id",
+                        {"score": before + delta, "updated_at": now, "clan_id": clan_id},
                     )
                     opponent = clan_b if clan_id == int(clan_a["clan_id"]) else clan_a
-                    self.conn.execute(
+                    execute_sql(
+                        self.conn,
                         """UPDATE farm_round_clans
-                           SET registration_status = 'internal_matched', match_id = ?,
-                               opponent_tag = ?, opponent_name = ?, result = ?, score_after = ?,
-                               registered_at = ?, registered_by = ?, last_attempt_at = ?,
-                               last_error = NULL, updated_at = ?
-                           WHERE round_id = ? AND clan_id = ?""",
-                        (
-                            match_id, opponent["clan_tag_snapshot"], opponent["clan_name_snapshot"],
-                            "win" if won else "loss", before + delta, now, int(actor["id"]),
-                            now, now, int(round_row["id"]), clan_id,
-                        ),
+                           SET registration_status = 'internal_matched', match_id = :match_id,
+                               opponent_tag = :opponent_tag, opponent_name = :opponent_name,
+                               result = :result, score_after = :score_after,
+                               registered_at = :registered_at, registered_by = :registered_by,
+                               last_attempt_at = :last_attempt_at, last_error = NULL,
+                               updated_at = :updated_at
+                           WHERE round_id = :round_id AND clan_id = :clan_id""",
+                        {
+                            "match_id": match_id, "opponent_tag": opponent["clan_tag_snapshot"],
+                            "opponent_name": opponent["clan_name_snapshot"],
+                            "result": "win" if won else "loss", "score_after": before + delta,
+                            "registered_at": now, "registered_by": int(actor["id"]),
+                            "last_attempt_at": now, "updated_at": now,
+                            "round_id": int(fresh_round["id"]), "clan_id": clan_id,
+                        },
                     )
                 monitor_status = summary.get("status")
                 if monitor_status in {"preparation", "in_war", "war_ended"}:
-                    self.conn.execute(
+                    execute_sql(
+                        self.conn,
                         """UPDATE farm_round_monitors
-                           SET war_status=?, opponent_tag=?, opponent_name=?,
-                               official_time=?, source='registration_inferred',
-                               checked_at=?, next_check_at=NULL, error=NULL,
-                               check_count=check_count + 1, updated_at=?
-                           WHERE round_id=? AND clan_id=?""",
-                        (
-                            monitor_status, source["clan_tag_snapshot"],
-                            source["clan_name_snapshot"], official_time, now, now,
-                            int(round_row["id"]), int(target["clan_id"]),
-                        ),
+                           SET war_status=:war_status, opponent_tag=:opponent_tag,
+                               opponent_name=:opponent_name, official_time=:official_time,
+                               source='registration_inferred', checked_at=:checked_at,
+                               next_check_at=NULL, error=NULL,
+                               check_count=check_count + 1, updated_at=:updated_at
+                           WHERE round_id=:round_id AND clan_id=:clan_id""",
+                        {
+                            "war_status": monitor_status,
+                            "opponent_tag": source["clan_tag_snapshot"],
+                            "opponent_name": source["clan_name_snapshot"],
+                            "official_time": official_time, "checked_at": now,
+                            "updated_at": now, "round_id": int(fresh_round["id"]),
+                            "clan_id": int(target["clan_id"]),
+                        },
                     )
                 self._record_attempt_sql(
                     actor, source, "internal_matched", duration_ms, summary,
                     official_time_kind=official_time_kind, official_time=official_time,
                 )
-                self._finalize_round(int(round_row["id"]), now)
+                self._finalize_round(int(fresh_round["id"]), now)
                 self._audit_match(actor, match_id, pair_key, decision, now)
         return self._result_payload(int(round_row["id"]), int(source["clan_id"]), reused=False)
 
@@ -320,43 +353,59 @@ class FarmRegistrationService:
     ) -> dict:
         pair_key = f"external:{coc_tag_key(source['clan_tag_snapshot'])}"
         with _SETTLEMENT_LOCK:
-            with self.transaction(write=True):
-                fresh = self._round_clan_by_id(int(round_row["id"]), int(source["clan_id"]))
+            with transaction_scope(self.conn):
+                fresh_round, fresh_rows = self._lock_settlement_rows(
+                    int(round_row["id"]), (int(source["clan_id"]),)
+                )
+                fresh = fresh_rows[int(source["clan_id"])]
                 if fresh["registration_status"] in NON_REGISTERABLE_STATUSES:
                     return self._result_payload(
-                        int(round_row["id"]), int(source["clan_id"]), reused=True
+                        int(fresh_round["id"]), int(source["clan_id"]), reused=True
                     )
-                self._assert_snapshot_balance(fresh)
+                self._assert_round_registerable(fresh_round)
+                self._assert_snapshot_balances((fresh,))
                 now = now_iso()
-                cursor = self.conn.execute(
+                inserted = row_to_dict(execute_sql(
+                    self.conn,
                     """INSERT INTO farm_matches
                        (round_id, match_type, pair_key, clan_a_id, opponent_tag, opponent_name,
                         score_a_before, status, settled_at, settled_by)
-                       VALUES (?, 'failed_external', ?, ?, ?, ?, ?, 'settled', ?, ?)""",
-                    (
-                        int(round_row["id"]), pair_key, int(source["clan_id"]),
-                        opponent_tag, opponent_name, int(source["score_before"]), now,
-                        int(actor["id"]),
-                    ),
-                )
-                match_id = int(cursor.lastrowid)
-                self.conn.execute(
+                       VALUES (:round_id, 'failed_external', :pair_key, :clan_id,
+                               :opponent_tag, :opponent_name, :score_before, 'settled',
+                               :settled_at, :settled_by)
+                       RETURNING id""",
+                    {
+                        "round_id": int(fresh_round["id"]), "pair_key": pair_key,
+                        "clan_id": int(fresh["clan_id"]), "opponent_tag": opponent_tag,
+                        "opponent_name": opponent_name,
+                        "score_before": int(fresh["score_before"]),
+                        "settled_at": now, "settled_by": int(actor["id"]),
+                    },
+                ).fetchone())
+                match_id = int(inserted["id"])
+                execute_sql(
+                    self.conn,
                     """UPDATE farm_round_clans
-                       SET registration_status = 'match_failed', match_id = ?, opponent_tag = ?,
-                           opponent_name = ?, result = 'match_failed', score_after = score_before,
-                           registered_at = ?, registered_by = ?, last_attempt_at = ?,
-                           last_error = NULL, updated_at = ?
-                       WHERE round_id = ? AND clan_id = ?""",
-                    (
-                        match_id, opponent_tag, opponent_name, now, int(actor["id"]), now, now,
-                        int(round_row["id"]), int(source["clan_id"]),
-                    ),
+                       SET registration_status = 'match_failed', match_id = :match_id,
+                           opponent_tag = :opponent_tag, opponent_name = :opponent_name,
+                           result = 'match_failed', score_after = score_before,
+                           registered_at = :registered_at, registered_by = :registered_by,
+                           last_attempt_at = :last_attempt_at, last_error = NULL,
+                           updated_at = :updated_at
+                       WHERE round_id = :round_id AND clan_id = :clan_id""",
+                    {
+                        "match_id": match_id, "opponent_tag": opponent_tag,
+                        "opponent_name": opponent_name, "registered_at": now,
+                        "registered_by": int(actor["id"]), "last_attempt_at": now,
+                        "updated_at": now, "round_id": int(fresh_round["id"]),
+                        "clan_id": int(source["clan_id"]),
+                    },
                 )
                 self._record_attempt_sql(
                     actor, source, "match_failed", duration_ms, summary,
                     official_time_kind=official_time_kind, official_time=official_time,
                 )
-                self._finalize_round(int(round_row["id"]), now)
+                self._finalize_round(int(fresh_round["id"]), now)
         return self._result_payload(int(round_row["id"]), int(source["clan_id"]), reused=False)
 
     def _record_retry(
@@ -365,16 +414,32 @@ class FarmRegistrationService:
     ) -> dict:
         now = now_iso()
         clean_message = str(message or "")[:500]
-        with self.transaction(write=True):
-            cursor = self.conn.execute(
+        with transaction_scope(self.conn):
+            round_row = self._round(int(source["round_id"]), for_update=True)
+            fresh_source = self._round_clan_by_id(
+                int(source["round_id"]), int(source["clan_id"]), for_update=True
+            )
+            if fresh_source is None:
+                raise RegistrationError("clan_not_found", "部落不在当前场次中", status_code=404)
+            if fresh_source["registration_status"] in NON_REGISTERABLE_STATUSES:
+                return self._result_payload(
+                    int(source["round_id"]), int(source["clan_id"]), reused=True
+                )
+            self._assert_round_registerable(round_row)
+            cursor = execute_sql(
+                self.conn,
                 """UPDATE farm_round_clans
-                   SET registration_status = ?, last_attempt_at = ?, last_error = ?, updated_at = ?
-                   WHERE round_id = ? AND clan_id = ?
+                   SET registration_status = :registration_status,
+                       last_attempt_at = :last_attempt_at, last_error = :last_error,
+                       updated_at = :updated_at
+                   WHERE round_id = :round_id AND clan_id = :clan_id
                      AND registration_status NOT IN ('internal_matched', 'match_failed', 'revoked')""",
-                (
-                    status, now, clean_message, now, int(source["round_id"]),
-                    int(source["clan_id"]),
-                ),
+                {
+                    "registration_status": status, "last_attempt_at": now,
+                    "last_error": clean_message, "updated_at": now,
+                    "round_id": int(source["round_id"]),
+                    "clan_id": int(source["clan_id"]),
+                },
             )
             if cursor.rowcount == 0:
                 return self._result_payload(
@@ -394,65 +459,138 @@ class FarmRegistrationService:
         error_message=None, official_time_kind=None, official_time=None,
     ) -> None:
         opponent = summary.get("opponent") or {}
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """INSERT INTO farm_registration_attempts
                (round_id, clan_id, requested_by, outcome, official_state,
                 official_war_type, official_time_kind, official_time,
                 opponent_tag, opponent_name, error_code, error_message,
                 duration_ms, summary_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                int(source["round_id"]), int(source["clan_id"]), int(actor["id"]), outcome,
-                summary.get("state"), summary.get("war_type"), official_time_kind,
-                official_time, opponent.get("tag"), opponent.get("name"), error_code,
-                error_message, int(duration_ms),
-                json.dumps(summary, ensure_ascii=False, sort_keys=True), now_iso(),
-            ),
+               VALUES (:round_id, :clan_id, :requested_by, :outcome, :official_state,
+                       :official_war_type, :official_time_kind, :official_time,
+                       :opponent_tag, :opponent_name, :error_code, :error_message,
+                       :duration_ms, :summary_json, :created_at)""",
+            {
+                "round_id": int(source["round_id"]), "clan_id": int(source["clan_id"]),
+                "requested_by": int(actor["id"]), "outcome": outcome,
+                "official_state": summary.get("state"),
+                "official_war_type": summary.get("war_type"),
+                "official_time_kind": official_time_kind, "official_time": official_time,
+                "opponent_tag": opponent.get("tag"), "opponent_name": opponent.get("name"),
+                "error_code": error_code, "error_message": error_message,
+                "duration_ms": int(duration_ms),
+                "summary_json": json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                "created_at": now_iso(),
+            },
         )
 
     def _set_retry_state(self, source, status, error) -> bool:
         now = now_iso()
-        with self.transaction(write=True):
-            cursor = self.conn.execute(
+        with transaction_scope(self.conn):
+            round_row = self._round(int(source["round_id"]), for_update=True)
+            fresh_source = self._round_clan_by_id(
+                int(source["round_id"]), int(source["clan_id"]), for_update=True
+            )
+            if fresh_source is None:
+                raise RegistrationError("clan_not_found", "部落不在当前场次中", status_code=404)
+            if fresh_source["registration_status"] in NON_REGISTERABLE_STATUSES:
+                return False
+            self._assert_round_registerable(round_row)
+            cursor = execute_sql(
+                self.conn,
                 """UPDATE farm_round_clans
-                   SET registration_status = ?, last_attempt_at = ?, last_error = ?, updated_at = ?
-                   WHERE round_id = ? AND clan_id = ?
+                   SET registration_status = :registration_status,
+                       last_attempt_at = :last_attempt_at, last_error = :last_error,
+                       updated_at = :updated_at
+                   WHERE round_id = :round_id AND clan_id = :clan_id
                      AND registration_status NOT IN ('internal_matched', 'match_failed', 'revoked')""",
-                (status, now, error, now, int(source["round_id"]), int(source["clan_id"])),
+                {
+                    "registration_status": status, "last_attempt_at": now,
+                    "last_error": error, "updated_at": now,
+                    "round_id": int(source["round_id"]),
+                    "clan_id": int(source["clan_id"]),
+                },
             )
         return cursor.rowcount > 0
 
     def _finalize_round(self, round_id: int, now: str) -> None:
-        total, final = self.conn.execute(
+        counts = execute_sql(
+            self.conn,
             """SELECT COUNT(*), SUM(CASE WHEN registration_status IN
                    ('internal_matched', 'match_failed') THEN 1 ELSE 0 END)
-               FROM farm_round_clans WHERE round_id = ?""",
-            (int(round_id),),
+               FROM farm_round_clans WHERE round_id = :round_id""",
+            {"round_id": int(round_id)},
         ).fetchone()
+        total, final = counts[0], counts[1]
         status = "completed" if total and int(final or 0) == int(total) else "partially_registered"
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """UPDATE farm_rounds
-               SET status = ?, time_locked_at = COALESCE(time_locked_at, ?), updated_at = ?
-               WHERE id = ?""",
-            (status, now, now, int(round_id)),
+               SET status = :status, time_locked_at = COALESCE(time_locked_at, :now),
+                   updated_at = :updated_at
+               WHERE id = :round_id""",
+            {"status": status, "now": now, "updated_at": now, "round_id": int(round_id)},
         )
 
-    def _assert_snapshot_balance(self, row) -> None:
-        current = self.conn.execute(
-            "SELECT score FROM farm_clans WHERE id = ?", (int(row["clan_id"]),)
-        ).fetchone()
-        if current is None or int(current["score"]) != int(row["score_before"]):
-            raise RegistrationError(
-                "score_out_of_sync", "部落当前积分与本轮快照不一致，已停止结算", status_code=409
-            )
+    def _assert_snapshot_balances(self, rows) -> None:
+        clan_ids = sorted({int(row["clan_id"]) for row in rows})
+        parameters = {f"clan_id_{index}": clan_id for index, clan_id in enumerate(clan_ids)}
+        placeholders = ", ".join(f":clan_id_{index}" for index in range(len(clan_ids)))
+        current_scores = {
+            int(row["id"]): int(row["score"])
+            for row in (row_to_dict(item) or {} for item in execute_sql(
+                self.conn,
+                "SELECT id, score FROM farm_clans WHERE id IN (" + placeholders + ") "
+                "ORDER BY id" + self._for_update_clause(),
+                parameters,
+            ).fetchall())
+        }
+        for row in rows:
+            if current_scores.get(int(row["clan_id"])) != int(row["score_before"]):
+                raise RegistrationError(
+                    "score_out_of_sync", "部落当前积分与本轮快照不一致，已停止结算", status_code=409
+                )
 
-    def _round(self, round_id: int):
-        row = self.conn.execute(
-            "SELECT * FROM farm_rounds WHERE id = ?", (int(round_id),)
-        ).fetchone()
+    def _round(self, round_id: int, *, for_update: bool = False) -> dict:
+        row = row_to_dict(execute_sql(
+            self.conn,
+            "SELECT * FROM farm_rounds WHERE id = :round_id"
+            + (self._for_update_clause() if for_update else ""),
+            {"round_id": int(round_id)},
+        ).fetchone())
         if row is None:
             raise RegistrationError("round_not_found", "互刷场次不存在", status_code=404)
         return row
+
+    @staticmethod
+    def _assert_round_registerable(round_row: dict | None) -> None:
+        if round_row is None:
+            raise RegistrationError("round_not_found", "互刷场次不存在", status_code=404)
+        if round_row["status"] not in {"open", "partially_registered"}:
+            raise RegistrationError("round_not_open", "当前场次尚未开放登记", status_code=409)
+
+    def _lock_settlement_rows(self, round_id: int, clan_ids) -> tuple[dict, dict[int, dict]]:
+        """Lock the round, then its participating rows in stable ID order.
+
+        The round row is the cross-process mutex shared with cancellation/reopen. Keeping
+        this order makes API workers serialize without holding a lock during the COC call.
+        """
+        round_row = self._round(round_id, for_update=True)
+        ids = sorted({int(clan_id) for clan_id in clan_ids})
+        parameters = {f"clan_id_{index}": clan_id for index, clan_id in enumerate(ids)}
+        placeholders = ", ".join(f":clan_id_{index}" for index in range(len(ids)))
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
+            """SELECT rc.*, c.score AS current_score FROM farm_round_clans rc
+               JOIN farm_clans c ON c.id = rc.clan_id
+               WHERE rc.round_id = :round_id AND rc.clan_id IN ("""
+            + placeholders + ") ORDER BY rc.clan_id" + self._for_update_clause("rc"),
+            {"round_id": int(round_id), **parameters},
+        ).fetchall()]
+        by_id = {int(row["clan_id"]): row for row in rows}
+        if set(by_id) != set(ids):
+            raise RegistrationError("clan_not_found", "部落不在当前场次中", status_code=404)
+        return round_row, by_id
 
     def _round_clan(self, round_id: int, clan_tag: str):
         row = self._round_clan_optional(round_id, clan_tag)
@@ -462,22 +600,27 @@ class FarmRegistrationService:
 
     def _round_clan_optional(self, round_id: int, clan_tag: str):
         key = coc_tag_key(clan_tag)
-        rows = self.conn.execute(
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT rc.*, c.score AS current_score FROM farm_round_clans rc
-               JOIN farm_clans c ON c.id = rc.clan_id WHERE rc.round_id = ?""",
-            (int(round_id),),
-        ).fetchall()
+               JOIN farm_clans c ON c.id = rc.clan_id WHERE rc.round_id = :round_id""",
+            {"round_id": int(round_id)},
+        ).fetchall()]
         return next(
             (row for row in rows if coc_tag_key(row["clan_tag_snapshot"]) == key), None
         )
 
-    def _round_clan_by_id(self, round_id: int, clan_id: int):
-        return self.conn.execute(
+    def _round_clan_by_id(
+        self, round_id: int, clan_id: int, *, for_update: bool = False
+    ) -> dict | None:
+        return row_to_dict(execute_sql(
+            self.conn,
             """SELECT rc.*, c.score AS current_score FROM farm_round_clans rc
                JOIN farm_clans c ON c.id = rc.clan_id
-               WHERE rc.round_id = ? AND rc.clan_id = ?""",
-            (int(round_id), int(clan_id)),
-        ).fetchone()
+               WHERE rc.round_id = :round_id AND rc.clan_id = :clan_id"""
+            + (self._for_update_clause("rc") if for_update else ""),
+            {"round_id": int(round_id), "clan_id": int(clan_id)},
+        ).fetchone())
 
     def _result_payload(self, round_id: int, clan_id: int, *, reused: bool) -> dict:
         row = self._round_clan_by_id(round_id, clan_id)
@@ -516,18 +659,25 @@ class FarmRegistrationService:
         return max(0, int((time.monotonic() - started) * 1000))
 
     def _audit_match(self, actor, match_id, pair_key, decision, now) -> None:
-        self.conn.execute(
+        execute_sql(
+            self.conn,
             """INSERT INTO farm_audit_logs
                (actor_account_id, action, entity_type, entity_id, after_json, created_at)
-               VALUES (?, 'match.settled', 'farm_match', ?, ?, ?)""",
-            (
-                int(actor["id"]), str(match_id),
-                json.dumps(
+               VALUES (:actor_id, 'match.settled', 'farm_match', :entity_id,
+                       :after_json, :created_at)""",
+            {
+                "actor_id": int(actor["id"]), "entity_id": str(match_id),
+                "after_json": json.dumps(
                     {"pair_key": pair_key, "winner_clan_id": decision.winner_clan_id,
                      "loser_clan_id": decision.loser_clan_id,
                      "tie_break_used": decision.tie_break_used},
                     ensure_ascii=False, sort_keys=True,
                 ),
-                now,
-            ),
+                "created_at": now,
+            },
         )
+
+    def _for_update_clause(self, table_alias: str | None = None) -> str:
+        if getattr(getattr(self.conn, "dialect", None), "name", None) == "postgresql":
+            return f" FOR UPDATE OF {table_alias}" if table_alias else " FOR UPDATE"
+        return ""

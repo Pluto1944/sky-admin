@@ -6,10 +6,12 @@ import pytest
 
 from modules.coc_sync.official.api_client import CocApiError
 from modules.farm_system.registration import FarmRegistrationService, RegistrationError
+from modules.farm_system.operations import FarmCreatorOperations
 from modules.farm_system.repository import FarmAccountRepository, FarmClanRepository
 from modules.farm_system.rounds import FarmRoundService
 from modules.farm_system.service import FarmAuthService
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase
 
 
 PREP_TIME = "20261012T031500.000Z"
@@ -131,6 +133,37 @@ def test_internal_match_settles_both_sides_and_is_idempotent(db):
     assert db.conn.execute("SELECT time_locked_at FROM farm_rounds").fetchone()[0]
 
 
+def test_core_session_registration_remains_compatible_with_sqlite(tmp_path):
+    path = tmp_path / "farm-core-registration.db"
+    setup = Database(str(path))
+    setup.init_schema()
+    _, first, _, clan_a, clan_b, round_row = _setup_pair(setup)
+    setup.close()
+
+    core = CoreDatabase(f"sqlite+pysqlite:///{path}")
+    try:
+        with core.session() as session:
+            result = FarmRegistrationService(
+                session, FakeCocClient(_war("#AAA", "#BBB")),
+                choose_tie_winner=lambda pair: pair[0],
+            ).register(first, round_row["id"], "#AAA")
+        assert result["registration_status"] == "internal_matched"
+
+        check = Database(str(path))
+        try:
+            assert check.conn.execute("SELECT COUNT(*) FROM farm_matches").fetchone()[0] == 1
+            assert check.conn.execute("SELECT COUNT(*) FROM farm_score_ledger").fetchone()[0] == 2
+            scores = [
+                check.conn.execute("SELECT score FROM farm_clans WHERE id = ?", (clan_id,)).fetchone()[0]
+                for clan_id in (clan_a["id"], clan_b["id"])
+            ]
+            assert scores == [0, 1]
+        finally:
+            check.close()
+    finally:
+        core.dispose()
+
+
 def test_registration_settlement_joins_outer_database_transaction(db):
     _, first, _, clan_a, clan_b, round_row = _setup_pair(db)
     service = FarmRegistrationService(
@@ -153,6 +186,31 @@ def test_registration_settlement_joins_outer_database_transaction(db):
     assert {
         row[0] for row in db.conn.execute("SELECT registration_status FROM farm_round_clans")
     } == {"not_registered"}
+
+
+def test_round_cancelled_during_coc_request_prevents_late_settlement(db):
+    creator, first, _, clan_a, clan_b, round_row = _setup_pair(db)
+
+    class CancellingCocClient:
+        def get_current_war(self, clan_tag):
+            FarmCreatorOperations(db).cancel_round(
+                creator, round_row["id"], "测试网络请求期间取消场次"
+            )
+            return _war(clan_tag, "#BBB")
+
+    with pytest.raises(RegistrationError) as exc:
+        FarmRegistrationService(db, CancellingCocClient()).register(
+            first, round_row["id"], "#AAA"
+        )
+
+    assert exc.value.code == "round_not_open"
+    assert db.conn.execute("SELECT COUNT(*) FROM farm_matches").fetchone()[0] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM farm_score_ledger").fetchone()[0] == 0
+    scores = [
+        db.conn.execute("SELECT score FROM farm_clans WHERE id = ?", (clan_id,)).fetchone()[0]
+        for clan_id in (clan_a["id"], clan_b["id"])
+    ]
+    assert scores == [-1, 2]
 
 
 def test_equal_score_random_is_saved_once(db):

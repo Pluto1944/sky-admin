@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from shared.config.env_loader import load_env
 from shared.runtime_identity import capture_runtime_identity
+from .deps import dispose_core_database
 from .routes import router
 from .alliance_routes import router as alliance_router
 from .alliance_operations_routes import router as alliance_operations_router
@@ -25,6 +27,14 @@ def create_app() -> FastAPI:
     runtime_identity = capture_runtime_identity("api")
     # 生产环境关闭自动文档，减少攻击面
     is_prod = os.environ.get("SKY_ADMIN_ENV") == "production"
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            dispose_core_database()
+
     app = FastAPI(
         title="Sky Admin API",
         description="COC 联赛管理后台 API",
@@ -32,6 +42,7 @@ def create_app() -> FastAPI:
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
+        lifespan=lifespan,
     )
     app.state.runtime_identity = runtime_identity
     logger.info(

@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
-from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from typing import Callable
 
 from modules.coc_sync.current_war import normalize_current_war
 from shared.db.connection import Database, now_iso
+from shared.db.core import CoreDatabaseSession
+from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .management import FarmPermissionError, _assert_manager
 from .rounds import FINAL_REGISTRATION_STATUSES, public_round
@@ -41,7 +40,7 @@ def _next_check_at(round_scheduled_at: str, status: str, checked_at: datetime) -
 
 
 def save_monitor_snapshot(
-    db: Database,
+    db: Database | CoreDatabaseSession,
     *,
     round_id: int,
     clan_id: int,
@@ -52,9 +51,11 @@ def save_monitor_snapshot(
     conn = db.conn
     checked_text = checked_at or now_iso()
     checked = _parse_iso(checked_text) or datetime.now(timezone.utc)
-    round_row = conn.execute(
-        "SELECT scheduled_at FROM farm_rounds WHERE id = ?", (int(round_id),)
-    ).fetchone()
+    round_row = row_to_dict(execute_sql(
+        conn,
+        "SELECT scheduled_at FROM farm_rounds WHERE id = :round_id",
+        {"round_id": int(round_id)},
+    ).fetchone())
     if round_row is None:
         return
     status = normalized.get("status") or "not_in_war"
@@ -63,13 +64,16 @@ def save_monitor_snapshot(
     opponent = normalized.get("opponent") or {}
     official_time = normalized.get("preparation_start_time")
     next_check = _next_check_at(round_row["scheduled_at"], status, checked)
-    with db.transaction(write=True):
-        conn.execute(
+    with transaction_scope(conn):
+        execute_sql(
+            conn,
             """INSERT INTO farm_round_monitors
                (round_id, clan_id, war_status, opponent_tag, opponent_name,
                 official_time, source, checked_at, next_check_at, error,
                 check_count, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+               VALUES (:round_id, :clan_id, :war_status, :opponent_tag, :opponent_name,
+                       :official_time, :source, :checked_at, :next_check_at, :error,
+                       1, :created_at, :updated_at)
                ON CONFLICT(round_id, clan_id) DO UPDATE SET
                    war_status=excluded.war_status,
                    opponent_tag=excluded.opponent_tag,
@@ -81,16 +85,19 @@ def save_monitor_snapshot(
                    error=excluded.error,
                    check_count=farm_round_monitors.check_count + 1,
                    updated_at=excluded.updated_at""",
-            (
-                int(round_id), int(clan_id), status, opponent.get("tag"),
-                opponent.get("name"), official_time, source, checked_text, next_check,
-                normalized.get("error"), checked_text, checked_text,
-            ),
+            {
+                "round_id": int(round_id), "clan_id": int(clan_id),
+                "war_status": status, "opponent_tag": opponent.get("tag"),
+                "opponent_name": opponent.get("name"), "official_time": official_time,
+                "source": source, "checked_at": checked_text,
+                "next_check_at": next_check, "error": normalized.get("error"),
+                "created_at": checked_text, "updated_at": checked_text,
+            },
         )
 
 
 def save_monitor_error(
-    db: Database,
+    db: Database | CoreDatabaseSession,
     *,
     round_id: int,
     clan_id: int,
@@ -109,33 +116,42 @@ def save_monitor_error(
 
 
 class FarmMonitoringService:
-    def __init__(self, db: Database, coc_client=None):
+    def __init__(self, db: Database | CoreDatabaseSession, coc_client=None):
         self.db = db
         self.conn = db.conn
-        self.transaction: Callable[..., AbstractContextManager] = db.transaction
         self.coc_client = coc_client
 
-    def _current_active_round(self):
-        placeholders = ",".join("?" for _ in ACTIVE_ROUND_STATUSES)
-        return self.conn.execute(
+    def _current_active_round(self) -> dict | None:
+        placeholders = ", ".join(
+            f":status_{index}" for index in range(len(ACTIVE_ROUND_STATUSES))
+        )
+        parameters = {
+            f"status_{index}": status
+            for index, status in enumerate(ACTIVE_ROUND_STATUSES)
+        }
+        return row_to_dict(execute_sql(
+            self.conn,
             f"""SELECT * FROM farm_rounds
                 WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT 1""",
-            ACTIVE_ROUND_STATUSES,
-        ).fetchone()
+            parameters,
+        ).fetchone())
 
-    def _current_round(self):
+    def _current_round(self) -> dict | None:
         active = self._current_active_round()
         if active is not None:
             return active
-        return self.conn.execute(
+        return row_to_dict(execute_sql(
+            self.conn,
             "SELECT * FROM farm_rounds WHERE status = 'completed' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        ).fetchone())
 
-    def _round(self, round_id: int | None = None):
+    def _round(self, round_id: int | None = None) -> dict:
         row = (
-            self.conn.execute(
-                "SELECT * FROM farm_rounds WHERE id = ?", (int(round_id),)
-            ).fetchone()
+            row_to_dict(execute_sql(
+                self.conn,
+                "SELECT * FROM farm_rounds WHERE id = :round_id",
+                {"round_id": int(round_id)},
+            ).fetchone())
             if round_id is not None
             else self._current_round()
         )
@@ -147,26 +163,36 @@ class FarmMonitoringService:
         scheduled = _parse_iso(round_row["scheduled_at"]) or datetime.now(timezone.utc)
         first_check = (scheduled + timedelta(minutes=5)).isoformat(timespec="seconds")
         now = now_iso()
-        with self.transaction(write=True):
-            self.conn.execute(
-                """INSERT OR IGNORE INTO farm_round_monitors
+        with transaction_scope(self.conn):
+            execute_sql(
+                self.conn,
+                """INSERT INTO farm_round_monitors
                    (round_id, clan_id, war_status, next_check_at, created_at, updated_at)
-                   SELECT round_id, clan_id, 'unchecked', ?, ?, ?
-                   FROM farm_round_clans WHERE round_id = ?""",
-                (first_check, now, now, int(round_row["id"])),
+                   SELECT round_id, clan_id, 'unchecked', :next_check_at, :created_at, :updated_at
+                   FROM farm_round_clans WHERE round_id = :round_id
+                   ON CONFLICT(round_id, clan_id) DO NOTHING""",
+                {
+                    "next_check_at": first_check, "created_at": now,
+                    "updated_at": now, "round_id": int(round_row["id"]),
+                },
             )
-            attempts = self.conn.execute(
+            attempts = [row_to_dict(row) or {} for row in execute_sql(
+                self.conn,
                 """SELECT a.clan_id, a.summary_json, a.error_message, a.created_at
                    FROM farm_registration_attempts a
                    JOIN (
                        SELECT clan_id, MAX(id) AS latest_id
-                       FROM farm_registration_attempts WHERE round_id = ? GROUP BY clan_id
+                       FROM farm_registration_attempts
+                       WHERE round_id = :latest_round_id GROUP BY clan_id
                    ) latest ON latest.latest_id = a.id
                    JOIN farm_round_monitors m
                      ON m.round_id = a.round_id AND m.clan_id = a.clan_id
-                   WHERE a.round_id = ? AND m.checked_at IS NULL""",
-                (int(round_row["id"]), int(round_row["id"])),
-            ).fetchall()
+                   WHERE a.round_id = :round_id AND m.checked_at IS NULL""",
+                {
+                    "latest_round_id": int(round_row["id"]),
+                    "round_id": int(round_row["id"]),
+                },
+            ).fetchall()]
             for attempt in attempts:
                 try:
                     summary = json.loads(attempt["summary_json"] or "{}")
@@ -177,26 +203,38 @@ class FarmMonitoringService:
                     continue
                 opponent = summary.get("opponent") or {}
                 checked = _parse_iso(attempt["created_at"]) or datetime.now(timezone.utc)
-                self.conn.execute(
+                execute_sql(
+                    self.conn,
                     """UPDATE farm_round_monitors
-                       SET war_status=?, opponent_tag=?, opponent_name=?, official_time=?,
-                           source='registration_backfill', checked_at=?, next_check_at=?,
-                           error=?, check_count=1, updated_at=?
-                       WHERE round_id=? AND clan_id=?""",
-                    (
-                        status if status in DETECTED_WAR_STATUSES | {"not_in_war", "cwl", "error"}
-                        else "error",
-                        opponent.get("tag"), opponent.get("name"),
-                        summary.get("preparation_start_time"), attempt["created_at"],
-                        _next_check_at(round_row["scheduled_at"], status, checked),
-                        attempt["error_message"], attempt["created_at"],
-                        int(round_row["id"]), int(attempt["clan_id"]),
-                    ),
+                       SET war_status=:war_status, opponent_tag=:opponent_tag,
+                           opponent_name=:opponent_name, official_time=:official_time,
+                           source='registration_backfill', checked_at=:checked_at,
+                           next_check_at=:next_check_at, error=:error,
+                           check_count=1, updated_at=:updated_at
+                       WHERE round_id=:round_id AND clan_id=:clan_id""",
+                    {
+                        "war_status": (
+                            status if status in DETECTED_WAR_STATUSES | {"not_in_war", "cwl", "error"}
+                            else "error"
+                        ),
+                        "opponent_tag": opponent.get("tag"),
+                        "opponent_name": opponent.get("name"),
+                        "official_time": summary.get("preparation_start_time"),
+                        "checked_at": attempt["created_at"],
+                        "next_check_at": _next_check_at(
+                            round_row["scheduled_at"], status, checked
+                        ),
+                        "error": attempt["error_message"],
+                        "updated_at": attempt["created_at"],
+                        "round_id": int(round_row["id"]),
+                        "clan_id": int(attempt["clan_id"]),
+                    },
                 )
 
     def _items(self, round_row) -> list[dict]:
         self.ensure_round_rows(round_row)
-        rows = self.conn.execute(
+        rows = [row_to_dict(row) or {} for row in execute_sql(
+            self.conn,
             """SELECT rc.*, c.score AS current_score,
                       a.display_name AS account_name, a.username AS account_username,
                       m.war_status, m.opponent_tag AS monitor_opponent_tag,
@@ -208,9 +246,9 @@ class FarmMonitoringService:
                JOIN farm_auth_accounts a ON a.id = rc.account_id_snapshot
                LEFT JOIN farm_round_monitors m
                  ON m.round_id = rc.round_id AND m.clan_id = rc.clan_id
-               WHERE rc.round_id = ?""",
-            (int(round_row["id"]),),
-        ).fetchall()
+               WHERE rc.round_id = :round_id""",
+            {"round_id": int(round_row["id"])},
+        ).fetchall()]
         return [self._public_item(row) for row in rows]
 
     @staticmethod
@@ -415,29 +453,43 @@ class FarmMonitoringService:
             raise ValueError("已完成场次不能刷新部落监控")
         self.ensure_round_rows(round_row)
         now = now_iso()
-        placeholders = ",".join("?" for _ in REFRESHABLE_WAR_STATUSES)
-        with self.transaction(write=True):
-            cursor = self.conn.execute(
+        placeholders = ", ".join(
+            f":status_{index}" for index in range(len(REFRESHABLE_WAR_STATUSES))
+        )
+        status_parameters = {
+            f"status_{index}": status
+            for index, status in enumerate(sorted(REFRESHABLE_WAR_STATUSES))
+        }
+        with transaction_scope(self.conn):
+            cursor = execute_sql(
+                self.conn,
                 f"""UPDATE farm_round_monitors
-                    SET next_check_at = ?, updated_at = ?
-                    WHERE round_id = ? AND war_status IN ({placeholders})""",
-                (now, now, int(round_row["id"]), *sorted(REFRESHABLE_WAR_STATUSES)),
+                    SET next_check_at = :next_check_at, updated_at = :updated_at
+                    WHERE round_id = :round_id AND war_status IN ({placeholders})""",
+                {
+                    "next_check_at": now, "updated_at": now,
+                    "round_id": int(round_row["id"]), **status_parameters,
+                },
             )
-            self.conn.execute(
+            execute_sql(
+                self.conn,
                 """INSERT INTO farm_audit_logs
                    (actor_account_id, action, entity_type, entity_id, after_json, created_at)
-                   VALUES (?, 'monitor.refresh_requested', 'farm_round', ?, ?, ?)""",
-                (
-                    int(actor["id"]), str(round_row["id"]),
-                    json.dumps({"queued": cursor.rowcount}, ensure_ascii=False), now,
-                ),
+                   VALUES (:actor_id, 'monitor.refresh_requested', 'farm_round',
+                           :entity_id, :after_json, :created_at)""",
+                {
+                    "actor_id": int(actor["id"]), "entity_id": str(round_row["id"]),
+                    "after_json": json.dumps({"queued": cursor.rowcount}, ensure_ascii=False),
+                    "created_at": now,
+                },
             )
         return {"round_id": int(round_row["id"]), "queued": cursor.rowcount}
 
     def run_due(self, *, now: datetime | None = None, limit: int | None = None) -> dict:
         if self.coc_client is None:
             raise RuntimeError("部落监控任务缺少 COC 客户端")
-        round_row = self._current_active_round()
+        with transaction_scope(self.conn, write=False):
+            round_row = self._current_active_round()
         if round_row is None:
             return {"status": "skipped", "reason": "当前没有可监控的互刷场次"}
         self.ensure_round_rows(round_row)
@@ -445,16 +497,21 @@ class FarmMonitoringService:
         current_text = current.isoformat(timespec="seconds")
         batch_size = limit if limit is not None else int(os.getenv("FARM_MONITOR_BATCH_SIZE", "20"))
         batch_size = max(1, min(int(batch_size), 50))
-        rows = self.conn.execute(
+        with transaction_scope(self.conn, write=False):
+            rows = [row_to_dict(row) or {} for row in execute_sql(
+                self.conn,
             """SELECT rc.clan_id, rc.clan_tag_snapshot, rc.clan_name_snapshot
                FROM farm_round_monitors m
                JOIN farm_round_clans rc
                  ON rc.round_id = m.round_id AND rc.clan_id = m.clan_id
-               WHERE m.round_id = ? AND m.next_check_at IS NOT NULL
-                 AND m.next_check_at <= ?
-               ORDER BY m.next_check_at, rc.clan_id LIMIT ?""",
-            (int(round_row["id"]), current_text, batch_size),
-        ).fetchall()
+               WHERE m.round_id = :round_id AND m.next_check_at IS NOT NULL
+                 AND m.next_check_at <= :current_text
+               ORDER BY m.next_check_at, rc.clan_id LIMIT :batch_size""",
+                {
+                    "round_id": int(round_row["id"]),
+                    "current_text": current_text, "batch_size": batch_size,
+                },
+            ).fetchall()]
         if not rows:
             return {"status": "skipped", "reason": "没有到期的部落监控检查"}
         success = 0
