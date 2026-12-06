@@ -51,6 +51,18 @@ def _validate(cfg: dict) -> None:
         if key in promotion and not 0 <= promotion[key] <= 1:
             raise ConfigLoadError(f"{key} 必须在 0 到 1 之间")
 
+    legend_attack_warning_ratio = cfg.get("cwl_registration", {}).get(
+        "legend_attack_warning_ratio", 0.75
+    )
+    if (
+        isinstance(legend_attack_warning_ratio, bool)
+        or not isinstance(legend_attack_warning_ratio, (int, float))
+        or not 0 < legend_attack_warning_ratio <= 1
+    ):
+        raise ConfigLoadError(
+            "legend_attack_warning_ratio 必须大于 0 且不超过 1"
+        )
+
     # 校验部落 category 值合法
     VALID_CLAN_CATEGORIES = {"combat", "normal", "farm", "flat"}
     for clan in cfg.get("coc_sync", {}).get("clans", []):

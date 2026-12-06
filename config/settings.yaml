@@ -124,6 +124,9 @@ cwl_registration:
 
   combat_min_match_value: 600
 
+  # 泰坦实战队成员传奇活跃提醒：低于最近完整传奇赛季可用攻击上限的比例时告警。
+  legend_attack_warning_ratio: 0.75
+
   registration_column_keywords:
     player_name:
       include: [主号游戏昵称, 主号]

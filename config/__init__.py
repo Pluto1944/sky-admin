@@ -74,6 +74,9 @@ CLAN_CATEGORY_LABELS: dict[str, str] = {
 _cwl = _cfg["cwl_registration"]
 SORT_WEIGHTS: dict = _cwl["sort_weights"]
 COMBAT_MIN_MATCH_VALUE: int = _cwl["combat_min_match_value"]
+LEGEND_ATTACK_WARNING_RATIO: float = float(
+    _cwl.get("legend_attack_warning_ratio", 0.75)
+)
 REGISTRATION_COLUMN_KEYWORDS: dict = _cwl["registration_column_keywords"]
 REGISTRATION_TAG_SOURCE: str = _cwl["registration_tag_source"]
 REGISTRATION_DEDUP: str = _cwl["registration_dedup"]

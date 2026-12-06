@@ -7,6 +7,7 @@
 - is_cwl_war(war) — 判断单场战斗是否为 CWL
 - filter_cwl_wars(clan_tag, period) — 筛选指定月份 CWL 战斗
 - aggregate_players(cwl_wars, clan_tag) — 汇总玩家战绩
+- fetch_current_legend_season(player_tag) / fetch_legend_day_attacks(day, tags) — 传奇进攻统计
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from shared.observability import observe_external_request
 
@@ -29,6 +30,10 @@ API_BASE = "https://api.clashk.ing"
 
 def _metric_identity(url: str) -> tuple[str, str | None]:
     parts = [unquote(part) for part in urlparse(url).path.split("/") if part]
+    if "legends" in parts and "days" in parts:
+        return "legend_day", None
+    if "legend" in parts and "season" in parts:
+        return "legend_season", None
     if "previous" in parts:
         index = parts.index("previous")
         return "war_log", parts[index - 1] if index else None
@@ -51,6 +56,40 @@ def _curl_get(url: str, timeout: int = 30) -> dict | list | None:
         ) as observation:
             result = subprocess.run(
                 ["curl", "-s", "-H", "Accept: application/json", url],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if result.returncode != 0:
+                observation.mark_failed(
+                    "process_error", error_type=f"curl_exit_{result.returncode}",
+                )
+                return None
+            body = result.stdout.strip()
+            if not body or body == "null":
+                observation.mark_failed("empty_response", error_type="empty_response")
+                return None
+            return json.loads(body)
+    except Exception as e:
+        print(f"  [ClashKing HTTP] {e}", file=sys.stderr)
+        return None
+
+
+def _curl_post_json(
+    url: str, payload: dict, timeout: int = 30,
+) -> dict | list | None:
+    """用 curl 发送 JSON POST 请求，绕过 Cloudflare 防护。"""
+    operation, resource_key = _metric_identity(url)
+    try:
+        with observe_external_request(
+            "clashking", operation, resource_key=resource_key,
+        ) as observation:
+            result = subprocess.run(
+                [
+                    "curl", "-s", "-X", "POST",
+                    "-H", "Accept: application/json",
+                    "-H", "Content-Type: application/json",
+                    "--data-binary", json.dumps(payload, separators=(",", ":")),
+                    url,
+                ],
                 capture_output=True, text=True, timeout=timeout,
             )
             if result.returncode != 0:
@@ -188,6 +227,54 @@ def fetch_historical_cwl_groups(clan_tag: str, period: str) -> list[dict]:
             continue
         groups.append(group)
     return groups
+
+
+def fetch_current_legend_season(player_tag: str) -> dict | None:
+    """Fetch current Legend season metadata for one player.
+
+    The endpoint also returns the global season window when the player has no
+    recorded Legend attacks, which lets the caller identify the last completed
+    season without inferring it from a calendar month.
+    """
+    normalized = _normalize_tag(player_tag)
+    if not normalized:
+        return None
+    encoded = quote(f"#{normalized}", safe="")
+    data = _curl_get(f"{API_BASE}/v2/player/{encoded}/legend/season")
+    return data if isinstance(data, dict) else None
+
+
+def fetch_legend_day_attacks(day: str, player_tags: list[str]) -> dict[str, int] | None:
+    """Fetch recorded Legend attack counts for up to 100 tags on one day.
+
+    Returns a map keyed by normalized player tag. A missing tag is kept
+    distinguishable from a returned zero so callers can report incomplete data.
+    """
+    normalized_tags = sorted({
+        _normalize_tag(tag) for tag in player_tags if _normalize_tag(tag)
+    })
+    if not normalized_tags:
+        return {}
+    if len(normalized_tags) > 100:
+        raise ValueError("ClashKing 传奇日批量查询最多支持 100 个玩家 Tag")
+
+    payload = {
+        "day": day,
+        "tags": [f"#{tag}" for tag in normalized_tags],
+    }
+    data = _curl_post_json(f"{API_BASE}/v2/legends/days", payload)
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return None
+
+    result: dict[str, int] = {}
+    for item in data["items"]:
+        if not isinstance(item, dict):
+            continue
+        tag = _normalize_tag(str(item.get("tag") or ""))
+        attacks = item.get("attacks")
+        if tag and isinstance(attacks, int) and not isinstance(attacks, bool):
+            result[tag] = max(0, attacks)
+    return result
 
 
 def aggregate_players(cwl_wars: list[dict], clan_tag: str) -> list[dict]:

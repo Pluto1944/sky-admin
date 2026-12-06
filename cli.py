@@ -28,6 +28,10 @@ from functools import wraps
 
 from modules.coc_sync.service import CocSyncService
 from modules.cwl_registration.importer import RegistrationImporter
+from modules.cwl_registration.legend_activity import (
+    collect_titan_legend_activity,
+    format_titan_legend_activity_report,
+)
 from modules.cwl_registration.repository import RegistrationRepository
 from modules.cwl_registration.roster import LeagueArranger
 import config
@@ -268,6 +272,10 @@ def cmd_arrange(args) -> None:
     )
     where = f"腾讯文档 {target}" if to == "tencent" else target
     _print_arrange_report(ordered, team_results, args.period, where)
+    legend_report = collect_titan_legend_activity(
+        team_results, config.LEGEND_ATTACK_WARNING_RATIO
+    )
+    print(format_titan_legend_activity_report(legend_report))
 
 
 @_with_db

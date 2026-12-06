@@ -229,7 +229,19 @@ curl -s "https://api.clashk.ing/list/seasons?last=6"
 curl -s https://api.clashk.ing/global/counts
 ```
 
-### 2.4 速率限制
+### 2.4 CWL 编排使用的传奇活跃接口
+
+2026-12-06 核对 ClashKing 当前 OpenAPI 后，联赛编排的泰坦活跃告警使用以下 v2 接口：
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/v2/player/{playerTag}/legend/season` | 读取当前传奇赛季的 `seasonStart` / `seasonEnd`，用于推导前一个完整赛季窗口 |
+| POST | `/v2/legends/days` | 请求体 `{ "day": "YYYY-MM-DD", "tags": ["#TAG"] }`，批量读取当日逐玩家 `attacks`；单次最多 100 个 Tag |
+
+告警将前一完整传奇赛季的逐日 `attacks` 相加。`season_attack_wins` 和旧的 `attackWins` 是进攻胜场，不能替代
+传奇赛季实际进攻次数。该数据仅用于编排后的人工提醒；接口缺失日期或玩家记录时应标记为不完整，不能按 0 刀处理。
+
+### 2.5 速率限制
 
 | 类型 | 限制 |
 |------|------|
