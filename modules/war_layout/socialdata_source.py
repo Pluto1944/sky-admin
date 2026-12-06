@@ -14,7 +14,12 @@ from .source_x import XPage
 
 
 class SocialDataError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        # Authentication, billing and rate-limit failures are provider-wide;
+        # continuing with other authors would repeat the same blocked request.
+        self.stop_all_fetching = http_status in {401, 402, 403, 429}
 
 
 class SocialDataSource:
@@ -79,7 +84,12 @@ class SocialDataSource:
                 response.raise_for_status()
                 payload = response.json()
         except (requests.RequestException, ValueError) as exc:
-            raise SocialDataError(f"SocialData request failed: {type(exc).__name__}") from exc
+            response = getattr(exc, "response", None)
+            http_status = getattr(response, "status_code", None)
+            raise SocialDataError(
+                f"SocialData request failed: {type(exc).__name__}",
+                http_status=http_status,
+            ) from exc
         if not isinstance(payload, dict):
             raise SocialDataError("SocialData returned invalid JSON")
         if payload.get("status") == "error":

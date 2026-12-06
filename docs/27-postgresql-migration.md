@@ -32,9 +32,11 @@
 > 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
 > systemd 服务仍使用 SQLite。PostgreSQL `max_connections=100`；API 两 worker、Scheduler、Worker 各按默认池上限 15 估算共 60，
 > 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
-> 此外，Worker 新重试逻辑已提交并加载，仍需继续观察；备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
-> 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
-> 最后核对：2026-12-06 17:23 CST。
+> 此外，Worker 新重试逻辑已提交并加载，仍需继续观察；最终停写快照、导入对账、运行版本一致性和维护窗口尚未完成，因此当前仍不可切换生产。
+> 备份失败自动告警接收渠道由用户后续提供，不作为切换前置条件；在配置前需人工确认切换后的首份 PostgreSQL 备份成功。
+> 2026-12-06 18:18 CST 预切换检查发现 `/api/system/version` 返回 `degraded`、`consistent=false`，严格运行版本校验失败：API、Scheduler、Sync Worker 分别登记提交 `ea0eb33`、`ba95055`、`02851da`，未统一到当前 `cca8b04`；Scheduler/Worker 登记为启动时存在 tracked dirty。当前工作区另有未提交的 `modules/war_layout/*` 用户改动，切换前须先确定如何处置并将服务部署到干净一致的提交。API、Scheduler、Sync Worker 和 PostgreSQL 当时均 active，systemd restart count 为 0；根盘可用约 5.1 GB。生产切换已暂停。
+> 本次统一版本预检中，阵型采集模块测试 `62 passed`；全量 `modules tests` 测试 `640 passed, 14 skipped`，2 条既有 Starlette/httpx 弃用警告。此轮通过清除 `DATABASE_URL` 与 `TEST_POSTGRES_URL` 环境后运行，避免测试误连生产库；14 项 PostgreSQL 专项集成测试因此跳过，不能替代先前隔离 PostgreSQL 集成测试结果。
+> 最后核对：2026-12-06 18:46 CST。
 
 ## 目标与边界
 
@@ -360,8 +362,8 @@ SQL 必须显式表达可移植语义：
   尚未切换，未配置 URL 时仍走 SQLite，`reset-db` 仍只支持 SQLite。
 - 维护与回填脚本按切库后的使用要求分类：历史 CWL/普通战回填、填坑号导入、互刷账号管理及观测报告支持显式 PostgreSQL；`sync_farm_stats.py` 已成为委托 Scheduler 的单次兼容入口，旧 `--loop` 拒绝运行。
   `prepare_farm_system.py`、`migrate_alliance_m1.py`、`migrate_alliance_cwl.py`、`backfill_league_teams.py`、`backfill_league_results.sh`、`retire_legacy_results.py` 与 `retire_normal_war_legacy.py` 是 SQLite 工具，现会在发现 `DATABASE_URL` 时拒绝操作，防止默默访问旧文件；`audit_farm_system.py` 只有在传入显式 `--db-path` 时才允许检查离线 SQLite 文件。`archive_local_backups_to_cos.py` 仅归档既有 SQLite 备份，不是活动 PostgreSQL 的恢复方案。基线/元数据生成脚本仅用于开发期 SQLite schema 快照。
-- `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。2026-12-06 已用生产 SQLite 快照导入的隔离 PostgreSQL 库，经真实 COSFS 挂载上传、远端校验及恢复到独立空库；50 张表、1,958,540 行、4 个非内建触发器、29 个序列值以及 Alembic head / schema 检查一致。演练备份保留在 `rebuild/sky-admin/pg-migration-rehearsal-20261206/`，恢复库已在核验后删除以回收空间；这并非生产 PostgreSQL 备份。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。切库后的备份成功率需进入服务告警。
-- 待完成：继续观察生产 SQLite Scheduler/Worker 稳定性（Worker 曾在 SQLite 锁期间重启 9 次，之后心跳恢复）；在真实快照 PG 副本上进行受控的 Worker 业务处理周期，确保不会触发未批准的外部调用。还需确定备份失败告警的接收渠道并演练告警；生产候选库 `sky_admin` 已由非超级用户 `ubuntu` 拥有，服务通过本地 peer socket 连接，池容量相对 PostgreSQL 连接上限已核算。仍需完成最终停写快照导入及业务接口对账，以及切换/回滚操作演练。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
+- `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。2026-12-06 已用生产 SQLite 快照导入的隔离 PostgreSQL 库，经真实 COSFS 挂载上传、远端校验及恢复到独立空库；50 张表、1,958,540 行、4 个非内建触发器、29 个序列值以及 Alembic head / schema 检查一致。演练备份保留在 `rebuild/sky-admin/pg-migration-rehearsal-20261206/`，恢复库已在核验后删除以回收空间；这并非生产 PostgreSQL 备份。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。自动告警接收渠道由用户后续提供；配置前人工核对切库后的备份结果。
+- 待完成：继续观察生产 SQLite Scheduler/Worker 稳定性；生产候选库 `sky_admin` 已由非超级用户 `ubuntu` 拥有，服务通过本地 peer socket 连接，池容量相对 PostgreSQL 连接上限已核算。仍需完成最终停写快照导入及关键业务对账，并安排维护窗口。切换期间确认备份状态和首份 PostgreSQL 备份成功即可；自动失败告警接收渠道由用户后续提供，暂不阻塞切换。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
 - 已完成 CLI 按命令作用域创建并关闭数据库会话；Scheduler 的 `sync_jobs` 控制面、运行观测、服务心跳及
   全部主库任务均使用调度器注入的 Core 会话。Sync Worker 的主线程/执行线程会话隔离、SQLite 锁退避和 handler
   注入也已完成；测试覆盖 SQLite/Core 会话事务边界、`cwl_assembly` 外部请求期间无数据库事务，以及 PostgreSQL
@@ -444,7 +446,7 @@ SQL 必须显式表达可移植语义：
 
 1. **切换前确认**：确认变更已提交且部署版本一致；全量 SQLite + PostgreSQL 集成测试通过；候选 `sky_admin` schema 在 Alembic head、
    业务表为空；备份 timer 最近成功且 COS 有可恢复归档；确认可用磁盘空间覆盖快照、PG 数据/WAL 峰值，并始终给 COSFS 留至少 1 GB。
-   备份失败告警接收渠道需先配置并演练。若告警渠道未定、备份不完整或磁盘余量不足，则不进入维护窗口。
+   自动备份失败告警渠道暂不作为前置条件；切换期间应确认现有备份可用，并在恢复生产写入前验证首份 PostgreSQL 备份成功。若备份不完整或磁盘余量不足，则不进入维护窗口。
 2. **冻结并留存源库**：停止 `sky-admin.service`、`sky-scheduler.service`、`sky-sync-worker.service`，确认无人工 CLI/导入脚本仍在写主库。
    使用 `scripts/snapshot_sqlite_for_migration.py` 生成权限为 `0600` 的独立快照，并保存到受限本地目录；快照不要放进 Git 或 COS FUSE 工作目录。
    快照自身必须通过 SQLite integrity 与 foreign-key 检查。例如：
@@ -486,8 +488,8 @@ SQL 必须显式表达可移植语义：
 - 不改变前端；数据库后端切换完成后，小程序 API 契约保持不变。
 - 不把生产数据库地址、口令或证书写入仓库；凭证只由部署环境注入。
 - 不因本地 Alembic 基线已能建表、Scheduler/Worker 可连接 Core 或 CLI 已支持显式 PostgreSQL URL，就设置生产
-  `DATABASE_URL`、迁移最终停写快照或重启服务；COS 隔离恢复演练已通过，但 PostgreSQL 生产凭证/服务配置、真实外部
-  Worker 受控验收、最终停写快照导入与对账、备份失败告警及切换/回滚演练仍未完成。
+  `DATABASE_URL`、迁移最终停写快照或重启服务；COS 隔离恢复演练已通过。生产凭证/服务配置、最终停写快照导入与对账、
+  维护窗口及切换前后的检查仍待完成；自动备份失败告警接收渠道可在用户提供后补齐，不是切换门槛。
 
 ## 验收条件
 

@@ -13,6 +13,8 @@ from collections import deque
 class SocialDataBudgetExceeded(RuntimeError):
     """Raised before a request that could exceed the configured free budget."""
 
+    stop_all_fetching = True
+
 
 class SocialDataBudgetGuard:
     """Allow at most ``max_requests`` in every rolling ``window_seconds``."""

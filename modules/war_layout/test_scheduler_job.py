@@ -9,7 +9,7 @@ from .repository import WarLayoutRepository
 from .scheduler_job import build_http_service, run_job
 from .service import WarLayoutService
 from .settings import WarLayoutSettings
-from .source_x import XPage, XSource
+from .source_x import AuthorFetchFailure, XPage, XSource
 from .wechat_publisher import WeChatPublisher
 
 
@@ -28,6 +28,34 @@ def test_scheduler_wrapper_returns_serializable_success():
 def test_scheduler_wrapper_hides_error_details():
     result = run_job(_service(), WarLayoutSettings((), ""), dry_run=True)
     assert result == {"status": "failed", "reason": "ValueError"}
+
+
+def test_scheduler_wrapper_reports_partial_draft_as_incomplete():
+    class _PartialService:
+        def run_once(self, *args, **kwargs):
+            return SimpleNamespace(
+                posts=2,
+                layouts=2,
+                discovered=2,
+                skipped=0,
+                draft=SimpleNamespace(media_id="draft-1"),
+                mass_send=None,
+                fetch_failures=(AuthorFetchFailure("broken", "SocialDataError"),),
+            )
+
+    settings = WarLayoutSettings(
+        ("first", "broken"),
+        "token",
+        wechat_app_id="app",
+        wechat_app_secret="secret",
+    )
+
+    result = run_job(_PartialService(), settings, dry_run=False)
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "部分作者拉取失败（broken: SocialDataError）；已创建部分草稿，未群发"
+    assert result["draft_media_id"] == "draft-1"
+    assert result["fetch_failures"] == [{"author": "broken", "error_type": "SocialDataError"}]
 
 
 def test_scheduler_wrapper_reports_safe_image_failure_stage():

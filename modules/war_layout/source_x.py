@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 from .models import PostPayload
@@ -10,25 +10,67 @@ class XPage:
     next_token: str | None = None
 
 
+@dataclass(frozen=True)
+class AuthorFetchFailure:
+    author: str
+    error_type: str
+
+
+@dataclass(frozen=True)
+class FetchPostsResult:
+    posts: tuple[PostPayload, ...]
+    failures: tuple[AuthorFetchFailure, ...]
+
+
 class XSource:
     """Small X API adapter; HTTP is injected so dry-runs stay deterministic."""
 
     def __init__(self, transport: Callable[[str, str | None], XPage]):
         self.transport = transport
 
+    def _fetch_author(self, author: str, *, since_id: str | None, max_pages: int) -> Iterator[PostPayload]:
+        token: str | None = None
+        for _ in range(max_pages):
+            page = self.transport(author, token)
+            for post in page.posts:
+                if since_id is None or post.post_id > since_id:
+                    yield post
+            if not page.next_token:
+                break
+            token = page.next_token
+
     def fetch_posts(self, authors: Iterable[str], *, since_id: str | None = None, max_pages: int = 10) -> list[PostPayload]:
         if max_pages < 1:
             return []
         result: list[PostPayload] = []
         for author in authors:
-            token: str | None = None
-            for _ in range(max_pages):
-                page = self.transport(author, token)
-                result.extend(post for post in page.posts if since_id is None or post.post_id > since_id)
-                if not page.next_token:
-                    break
-                token = page.next_token
+            result.extend(self._fetch_author(author, since_id=since_id, max_pages=max_pages))
         return result
+
+    def fetch_posts_with_failures(
+        self,
+        authors: Iterable[str],
+        *,
+        since_id: str | None = None,
+        max_pages: int = 10,
+    ) -> FetchPostsResult:
+        """Fetch every author once per page, isolating author-scoped failures.
+
+        A transport can set ``stop_all_fetching`` on an exception when continuing
+        would violate a provider-wide limit or policy (for example SocialData 402).
+        """
+        if max_pages < 1:
+            return FetchPostsResult((), ())
+        posts: list[PostPayload] = []
+        failures: list[AuthorFetchFailure] = []
+        for author in authors:
+            try:
+                posts.extend(self._fetch_author(author, since_id=since_id, max_pages=max_pages))
+            except Exception as exc:
+                if getattr(exc, "stop_all_fetching", False):
+                    raise
+                failures.append(AuthorFetchFailure(author, type(exc).__name__))
+        return FetchPostsResult(tuple(posts), tuple(failures))
 
 
 def dry_run_summary(posts: Iterable[PostPayload]) -> dict[str, int]:

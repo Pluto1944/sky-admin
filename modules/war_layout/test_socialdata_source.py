@@ -1,6 +1,7 @@
 import pytest
+import requests
 
-from .socialdata_source import SocialDataSource
+from .socialdata_source import SocialDataError, SocialDataSource
 from .socialdata_guard import SocialDataBudgetExceeded
 
 
@@ -45,3 +46,26 @@ def test_socialdata_source_rejects_pagination_and_budget():
     with pytest.raises(Exception): source("alice", "cursor")
     source.guard.check_and_record(); source.guard.check_and_record(); source.guard.check_and_record()
     with pytest.raises(SocialDataBudgetExceeded): source.guard.check_and_record()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "stops_all_fetching"),
+    [(500, False), (402, True), (429, True)],
+)
+def test_socialdata_http_errors_expose_safe_status_and_scope(status_code, stops_all_fetching):
+    class ErrorSession:
+        def get(self, url, **_kwargs):
+            response = requests.Response()
+            response.status_code = status_code
+            response.url = url
+            response._content = b"provider response body"
+            return response
+
+    source = SocialDataSource("key", session=ErrorSession(), user_ids={"alice": "42"})
+
+    with pytest.raises(SocialDataError) as caught:
+        source("alice", None)
+
+    assert caught.value.http_status == status_code
+    assert caught.value.stop_all_fetching is stops_all_fetching
+    assert "provider response body" not in str(caught.value)

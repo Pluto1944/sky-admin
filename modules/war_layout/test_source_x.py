@@ -1,5 +1,5 @@
 from .models import PostPayload
-from .source_x import XPage, XSource, dry_run_summary
+from .source_x import AuthorFetchFailure, XPage, XSource, dry_run_summary
 
 
 def test_fetches_pages_in_author_order_and_supports_dry_run():
@@ -17,3 +17,41 @@ def test_fetches_pages_in_author_order_and_supports_dry_run():
     assert [post.post_id for post in posts] == ["1", "2", "3"]
     assert calls == [("a", None), ("a", "next"), ("b", None)]
     assert dry_run_summary(posts) == {"posts": 3, "authors": 2, "images": 0}
+
+
+def test_fetch_posts_with_failures_continues_to_later_authors():
+    calls = []
+
+    def transport(author, token):
+        calls.append((author, token))
+        if author == "broken":
+            raise RuntimeError("provider response details are not exposed")
+        return XPage((PostPayload(author, author, "", ()),))
+
+    result = XSource(transport).fetch_posts_with_failures(["first", "broken", "last"])
+
+    assert [post.post_id for post in result.posts] == ["first", "last"]
+    assert result.failures == (AuthorFetchFailure("broken", "RuntimeError"),)
+    assert calls == [("first", None), ("broken", None), ("last", None)]
+
+
+def test_fetch_posts_with_failures_stops_on_provider_wide_block():
+    class ProviderBlocked(RuntimeError):
+        stop_all_fetching = True
+
+    calls = []
+
+    def transport(author, token):
+        calls.append((author, token))
+        if author == "blocked":
+            raise ProviderBlocked("stop")
+        return XPage(())
+
+    try:
+        XSource(transport).fetch_posts_with_failures(["first", "blocked", "last"])
+    except ProviderBlocked:
+        pass
+    else:
+        raise AssertionError("provider-wide block should stop the fetch")
+
+    assert calls == [("first", None), ("blocked", None)]

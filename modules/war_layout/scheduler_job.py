@@ -24,8 +24,9 @@ def run_job(service: WarLayoutService, settings: WarLayoutSettings, *, dry_run: 
         # WAR_LAYOUT_AUTO_MASS_SEND is disabled.
         should_mass_send = settings.auto_mass_send and auto_mass_send is not False
         result = service.run_once(list(settings.authors), dry_run=dry_run, auto_mass_send=should_mass_send and not dry_run)
+        fetch_failures = tuple(getattr(result, "fetch_failures", ()))
         response = {
-            "status": "success",
+            "status": "failed" if fetch_failures else "success",
             "posts": result.posts,
             "layouts": result.layouts,
             "discovered": result.discovered,
@@ -33,6 +34,19 @@ def run_job(service: WarLayoutService, settings: WarLayoutSettings, *, dry_run: 
             "draft_media_id": result.draft.media_id if result.draft else None,
             "mass_send_msg_id": result.mass_send.msg_id if result.mass_send else None,
         }
+        if fetch_failures:
+            failures = "; ".join(
+                f"{failure.author}: {failure.error_type}"
+                for failure in fetch_failures
+            )
+            if result.draft:
+                response["reason"] = f"部分作者拉取失败（{failures}）；已创建部分草稿，未群发"
+            else:
+                response["reason"] = f"部分作者拉取失败（{failures}）；本次未创建草稿"
+            response["fetch_failures"] = [
+                {"author": failure.author, "error_type": failure.error_type}
+                for failure in fetch_failures
+            ]
         if should_mass_send and not dry_run:
             try:
                 response["mass_send_statuses"] = service.refresh_mass_send_statuses()

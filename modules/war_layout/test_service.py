@@ -33,6 +33,72 @@ def test_execute_is_idempotent():
     assert len(created) == 1
 
 
+def test_partial_fetch_creates_draft_without_advancing_watermark_or_mass_sending():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    repo = WarLayoutRepository(db)
+    repo.initialize()
+    old_watermark = datetime.now(timezone.utc) - timedelta(days=1)
+    repo.record_global_sync(
+        window_start=old_watermark - timedelta(hours=1),
+        window_end=old_watermark,
+        status="success",
+    )
+
+    broken = True
+
+    def transport(author, _token):
+        if author == "broken" and broken:
+            raise RuntimeError("upstream failure")
+        return XPage((PostPayload(
+            f"post-{author}",
+            author,
+            f"https://link.clashofclans.com/{author}",
+            (f"https://img/{author}",),
+        ),))
+
+    drafts = []
+    sends = []
+    publisher = WeChatPublisher(
+        lambda _: "media-1",
+        lambda payload: drafts.append(payload) or "draft-1",
+        mass_send=lambda *args: sends.append(args) or {"msg_id": "unexpected"},
+    )
+    service = WarLayoutService(XSource(transport), repo, publisher)
+
+    result = service.run_once(
+        ["first", "broken", "last"],
+        dry_run=False,
+        auto_mass_send=True,
+    )
+
+    assert result.posts == 2
+    assert result.layouts == 2
+    assert result.draft.media_id == "draft-1"
+    assert [failure.author for failure in result.fetch_failures] == ["broken"]
+    assert len(drafts) == 1
+    assert sends == []
+    assert repo.get_global_last_pull_time() == old_watermark
+    history = db.execute(
+        "SELECT status, error_message FROM war_layout_sync_history ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert tuple(history) == ("partial", "broken: RuntimeError")
+
+    broken = False
+    retry = service.run_once(["first", "broken", "last"], dry_run=False)
+
+    assert retry.layouts == 1
+    assert retry.discovered == 1
+    assert retry.skipped == 2
+    assert retry.draft.media_id == "draft-1"
+    assert retry.fetch_failures == ()
+    assert repo.get_global_last_pull_time() > old_watermark
+    assert db.execute("SELECT COUNT(*) FROM war_layout_items").fetchone()[0] == 3
+    assert db.execute(
+        "SELECT status FROM war_layout_sync_history ORDER BY id DESC LIMIT 1"
+    ).fetchone()[0] == "success"
+
+
 def test_daily_limit_is_five_per_author():
     db = sqlite3.connect(":memory:")
     posts = tuple(

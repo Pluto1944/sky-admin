@@ -8,7 +8,7 @@ from .extractor import extract_layouts, layout_fingerprint
 from .models import PostPayload, LayoutCandidate
 from .media import ImageMaterializer
 from .repository import WarLayoutRepository
-from .source_x import XSource
+from .source_x import AuthorFetchFailure, XSource
 from .wechat_publisher import WeChatDraft, WeChatMassSend, WeChatPublisher
 
 
@@ -20,6 +20,7 @@ class RunResult:
     skipped: int
     draft: WeChatDraft | None = None
     mass_send: WeChatMassSend | None = None
+    fetch_failures: tuple[AuthorFetchFailure, ...] = ()
 
 
 def public_error_reason(exc: BaseException) -> str:
@@ -37,13 +38,22 @@ class WarLayoutService:
     def __init__(self, source: XSource, repository: WarLayoutRepository, publisher: WeChatPublisher, materializer: ImageMaterializer | None = None):
         self.source, self.repository, self.publisher, self.materializer = source, repository, publisher, materializer
 
+    @staticmethod
+    def _fetch_failure_summary(failures: tuple[AuthorFetchFailure, ...]) -> str | None:
+        if not failures:
+            return None
+        return "; ".join(f"{failure.author}: {failure.error_type}" for failure in failures)
+
     def run_once(self, authors: list[str], *, since_id: str | None = None, dry_run: bool = True, published_on: date | None = None, force: bool = False, publish_limit: int | None = None, auto_mass_send: bool = False) -> RunResult:
         if publish_limit is not None and publish_limit < 1:
             raise ValueError("publish_limit must be positive")
         run_started_at = datetime.now(timezone.utc)
         if not dry_run:
             self.repository.initialize()
-        posts = self.source.fetch_posts(authors, since_id=since_id)
+        fetch_result = self.source.fetch_posts_with_failures(authors, since_id=since_id)
+        posts = list(fetch_result.posts)
+        fetch_failures = fetch_result.failures
+        fetch_failure_summary = self._fetch_failure_summary(fetch_failures)
         if not dry_run:
             # Use each author's persisted watermark.  A first run only looks
             # back 24 hours; subsequent runs are strictly incremental.
@@ -62,7 +72,7 @@ class WarLayoutService:
             layouts.append(layout)
             author_counts[layout.author] = count + 1
         if dry_run:
-            return RunResult(len(posts), len(layouts), 0, 0)
+            return RunResult(len(posts), len(layouts), 0, 0, fetch_failures=fetch_failures)
         discovered = skipped = 0
         new_layouts = []
         for layout in layouts:
@@ -90,8 +100,15 @@ class WarLayoutService:
             else:
                 skipped += 1
         if not new_layouts:
-            self.repository.record_global_sync(window_start=watermark, window_end=run_started_at, status="success", posts=len(posts), layouts=0)
-            return RunResult(len(posts), 0, discovered, skipped)
+            self.repository.record_global_sync(
+                window_start=watermark,
+                window_end=run_started_at,
+                status="partial" if fetch_failures else "success",
+                posts=len(posts),
+                layouts=0,
+                error_message=fetch_failure_summary,
+            )
+            return RunResult(len(posts), 0, discovered, skipped, fetch_failures=fetch_failures)
         publish_layouts = new_layouts if publish_limit is None else new_layouts[:publish_limit]
         try:
             if self.materializer:
@@ -118,7 +135,9 @@ class WarLayoutService:
             for layout in publish_layouts:
                 self.repository.update_status(layout_fingerprint(layout.layout_url), "draft_created", draft_media_id=draft.media_id)
         mass_send = None
-        if draft and auto_mass_send:
+        # A partial source result can still produce a useful reviewable draft,
+        # but it must never be sent as if it represented the complete author set.
+        if draft and auto_mass_send and not fetch_failures:
             fingerprints = sorted(layout_fingerprint(layout.layout_url) for layout in publish_layouts)
             client_msg_id = sha256("|".join(fingerprints).encode("utf-8")).hexdigest()[:32]
             try:
@@ -157,11 +176,15 @@ class WarLayoutService:
         self.repository.record_global_sync(
             window_start=watermark,
             window_end=run_started_at,
-            status="success",
+            status="partial" if fetch_failures else "success",
             posts=len(posts),
             layouts=len(publish_layouts),
+            error_message=fetch_failure_summary,
         )
-        return RunResult(len(posts), len(publish_layouts), discovered, skipped, draft, mass_send)
+        return RunResult(
+            len(posts), len(publish_layouts), discovered, skipped,
+            draft, mass_send, fetch_failures,
+        )
 
     def _materialize(self, layout: LayoutCandidate) -> LayoutCandidate:
         """Download every source image once and reuse the first as the cover."""
