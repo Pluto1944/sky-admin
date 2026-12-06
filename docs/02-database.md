@@ -221,6 +221,9 @@ F4 的 `farm_matches`、`farm_score_ledger` 和 `farm_registration_attempts` 分
 
 ## 重建与恢复
 
+生产 PostgreSQL 新机部署、COS 备份校验/隔离恢复、数据库排障与回滚步骤见
+[`docs/28-postgresql-operations.md`](./28-postgresql-operations.md)；不要用早期 SQLite 兼容路径替代生产恢复。
+
 | 数据 | 重建方式 |
 |---|---|
 | `member_war_facts` | 从 `war_history_cache` 的最终完整 JSON 物化 |

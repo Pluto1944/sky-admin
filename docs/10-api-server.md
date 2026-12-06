@@ -7,8 +7,9 @@
 - **线上地址**: `https://api.skycoc.cc`
 - **框架**: FastAPI
 - **认证**: 微信 JWT 与互刷系统 JWT（均为 HS256、30 天有效期，受众和校验依赖隔离）
-- **数据库**: 线上当前仍为 SQLite（与主项目共用 `data/league.db`）；应用已支持通过 `DATABASE_URL` 使用 SQLite 或 PostgreSQL。
-  PostgreSQL 切换仍在预生产阶段，本机隔离迁移副本不代表线上服务已经切库。
+- **数据库**: 生产使用 PostgreSQL 16.16（`sky_admin`，本机 Unix socket/peer）；`data/league.db` 是迁移前来源，不是生产权威库。
+  SQLite 兼容和测试路径仍保留。生产数据库的恢复、排障和回滚边界见
+  [`PostgreSQL 运维手册`](./28-postgresql-operations.md)。
 
 ---
 
@@ -32,12 +33,14 @@ api_server/
 ## 数据库连接生命周期
 
 已迁移路由通过 `get_core_db()` 获得请求级 `CoreDatabaseSession`，结束请求时关闭连接；
-SQLite 迁移模式仍兼容旧 `get_db()`，并在进程首次访问主库时执行一次 schema bootstrap。
-PostgreSQL 模式不自动创建或升级 schema，必须先运行 Alembic。`:memory:` SQLite 测试库例外，
+生产请求通过 `DATABASE_URL` 连接 PostgreSQL。SQLite 兼容路径仍使用旧 `get_db()`，并在进程首次访问
+SQLite 主库时执行 schema bootstrap。PostgreSQL 不自动创建或升级 schema，部署前必须先运行 Alembic 迁移。
+`:memory:` SQLite 测试库例外，
 保留进程级连接以维持测试数据共享。API lifespan 负责进程关闭时释放 Core Engine。
 
-当前 API 路由已统一使用 Core 会话；但线上数据库仍为 SQLite，不能据此认为 PostgreSQL 已上线。
-`PlayerService` 统一相关写事务，其他模块的业务事务边界以对应领域文档和 PostgreSQL 集成测试为准。
+当前生产 API、Scheduler 与 Sync Worker 使用统一 Core 数据库工厂连接 PostgreSQL。`PlayerService` 统一相关写事务，
+其他模块的业务事务边界以对应领域文档和 PostgreSQL 集成测试为准。生产 PostgreSQL schema 只由 Alembic 管理；
+不要依赖应用启动时自动建表，也不要在恢复备份前对目标库执行 `alembic upgrade head`。
 
 ---
 
@@ -820,7 +823,8 @@ StandardError=append:/var/log/sky-admin-error.log
 WantedBy=multi-user.target
 ```
 
-> 完整部署流程与运维命令见 [`deploy/README.md`](../deploy/README.md) 与 `deploy/deploy.sh`。
+> 完整部署流程与运维命令见 [`deploy/README.md`](../deploy/README.md)、[`PostgreSQL 运维手册`](./28-postgresql-operations.md)
+> 与 `deploy/deploy.sh`。一键部署脚本不负责安装/恢复 PostgreSQL 或恢复生产 `.env`。
 
 ### Nginx 反向代理
 

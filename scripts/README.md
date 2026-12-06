@@ -73,7 +73,9 @@ python scripts/fetch_cwl_data.py --period 2026-07
 
 数据库由 `DATABASE_URL` 选择。未设置时沿用当前 SQLite 文件和 schema bootstrap；设置为
 PostgreSQL URL 时，目标库必须已先应用 Alembic 迁移，然后该命令通过 SQLAlchemy Core 连接和单个
-短写事务完成重建。它只迁移这条手动维护命令，不代表 Scheduler/Worker 已切到 PostgreSQL。
+短写事务完成重建。生产 Scheduler/Sync Worker 也通过统一 Core 工厂使用 PostgreSQL；该命令仍必须显式连接正确的
+`DATABASE_URL`，不会替你创建 schema、选择生产/测试库或执行迁移。生产数据备份与恢复步骤见
+[`docs/28-postgresql-operations.md`](../docs/28-postgresql-operations.md)。
 
 ### `migrate_sqlite_to_postgres.py` — SQLite 主库数据导入
 
@@ -217,8 +219,8 @@ PostgreSQL URL 时目标库必须已先应用 Alembic，所有历史行和成员
 SQLite 模式保留主 SQLite 库和独立阵型库的快照。PostgreSQL 模式不读取或上传旧 `league.db`，而是
 用 `pg_dump --format=custom` 备份 `DATABASE_URL` 所指数据库，并要求 `pg_dump` / `pg_restore` 可用；
 归档须通过 `pg_restore --list`，否则不写入 COS。连接信息由 libpq 环境变量传给客户端，密码不会出现在
-命令行参数或 manifest 中。切换前要安装与服务器兼容的 PostgreSQL client tools，并在隔离空库完成
-实际恢复演练；仅 `pg_restore --list` 通过不等于备份已可恢复。
+命令行参数或 manifest 中。PostgreSQL 模式需安装与服务器兼容的 PostgreSQL client tools；实际恢复必须在隔离空库演练，
+仅 `pg_restore --list` 通过不等于备份已可恢复。新机恢复和排障流程见 [`docs/28-postgresql-operations.md`](../docs/28-postgresql-operations.md)。
 
 首次安装或排障时可只做本地验证：
 
