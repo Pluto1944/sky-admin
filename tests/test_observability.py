@@ -536,8 +536,57 @@ def test_report_runs_on_postgres_core_connection(monkeypatch):
                 hours=24,
                 now=datetime(2026, 10, 8, 1, tzinfo=timezone.utc),
             )
+            for index in range(2):
+                job_id = f"postgres_expired_{index}"
+                run_id = start_job_run(
+                    session.conn,
+                    job_id,
+                    "2026-08-01T00:00:00+00:00",
+                    transaction=session.transaction,
+                )
+                with capture_external_requests(job_id) as collector:
+                    with observe_external_request("coc_official", "clan_profile"):
+                        pass
+                finish_job_run(
+                    session.conn,
+                    run_id=run_id,
+                    job_id=job_id,
+                    finished_at="2026-08-01T00:00:01+00:00",
+                    status="success",
+                    duration_ms=1000,
+                    reason="ok",
+                    events=collector.events,
+                    transaction=session.transaction,
+                )
+
+            start_job_run(
+                session.conn,
+                "postgres_fresh",
+                "2026-10-07T00:00:00+00:00",
+                transaction=session.transaction,
+            )
+            deleted = prune_observability_history(
+                session.conn,
+                retention_days=30,
+                now=datetime(2026, 10, 8, 1, tzinfo=timezone.utc),
+                transaction=session.transaction,
+                batch_size=1,
+            )
+            remaining_expired = session.conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM sync_job_runs WHERE substr(job_id, 1, 17) = 'postgres_expired_'"
+            ).scalar_one()
+            remaining_expired_events = session.conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM external_request_events WHERE substr(job_id, 1, 17) = 'postgres_expired_'"
+            ).scalar_one()
+            fresh_runs = session.conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM sync_job_runs WHERE job_id = 'postgres_fresh'"
+            ).scalar_one()
         assert report["jobs"][0]["job_id"] == "postgres_report"
         assert report["sync_queue"]["available"] is True
+        assert deleted == 2
+        assert remaining_expired == 0
+        assert remaining_expired_events == 0
+        assert fresh_runs == 1
     finally:
         if database is not None:
             database.dispose()
