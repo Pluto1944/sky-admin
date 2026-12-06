@@ -45,6 +45,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -57,6 +58,7 @@ load_env()
 
 import config  # noqa: E402
 from shared.db.connection import Database  # noqa: E402
+from shared.db.core import CoreDatabase  # noqa: E402
 from shared.observability import (  # noqa: E402
     capture_external_requests,
     finish_job_run,
@@ -66,6 +68,8 @@ from shared.observability import (  # noqa: E402
 )
 from shared.runtime_identity import capture_runtime_identity  # noqa: E402
 from shared.service_runtime import record_service_runtime, touch_service_runtime  # noqa: E402
+from shared.db.core import validate_legacy_sqlite_target  # noqa: E402
+from shared.db.sql import execute_sql, row_to_dict  # noqa: E402
 
 POLL_SECONDS = 60  # 主循环轮询间隔（秒）
 BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
@@ -92,7 +96,26 @@ def now_iso() -> str:
 # 各任务 run 函数
 # ═══════════════════════════════════════════════════════════════════════
 
-def _run_farm_stats() -> dict:
+@contextmanager
+def _task_database(db=None):
+    """Use the scheduler's database handle, or open a legacy handle for direct calls.
+
+    Migrated tasks receive the scheduler-owned Unit of Work.  The fallback keeps the
+    existing direct/manual invocation behavior while the remaining scheduler jobs are
+    still being ported.
+    """
+    if db is not None:
+        yield db
+        return
+    validate_legacy_sqlite_target(config.DB_PATH, component="Scheduler 任务")
+    owned = Database(config.DB_PATH)
+    try:
+        yield owned
+    finally:
+        owned.close()
+
+
+def _run_farm_stats(db=None) -> dict:
     """拉取所有互刷部落统计，写入 farm_stats 表。"""
     farm_clans = config.get_farm_clans()
     if not farm_clans:
@@ -101,33 +124,40 @@ def _run_farm_stats() -> dict:
     from modules.coc_sync.clashking.farm_stats import get_all_farm_stats
 
     stats_list = get_all_farm_stats(farm_clans, delay=0.3)
-    db = Database(config.DB_PATH)
     ts = now_iso()
     success = 0
-    for stats in stats_list:
-        db.conn.execute(
-            """INSERT OR REPLACE INTO farm_stats
-               (clan_tag, clan_name, category, member_count, stats_json, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (
-                stats["clan_tag"],
-                stats["clan_name"],
-                stats.get("category", "farm"),
-                stats.get("member_count", 0),
-                json.dumps(stats, ensure_ascii=False),
-                ts,
-            ),
-        )
-        success += 1
-    db.conn.commit()
-    db.close()
+    with _task_database(db) as active_db:
+        with active_db.transaction():
+            for stats in stats_list:
+                execute_sql(
+                    active_db.conn,
+                    """INSERT INTO farm_stats
+                       (clan_tag, clan_name, category, member_count, stats_json, updated_at)
+                       VALUES (:clan_tag, :clan_name, :category, :member_count,
+                               :stats_json, :updated_at)
+                       ON CONFLICT(clan_tag) DO UPDATE SET
+                           clan_name=excluded.clan_name,
+                           category=excluded.category,
+                           member_count=excluded.member_count,
+                           stats_json=excluded.stats_json,
+                           updated_at=excluded.updated_at""",
+                    {
+                        "clan_tag": stats["clan_tag"],
+                        "clan_name": stats["clan_name"],
+                        "category": stats.get("category", "farm"),
+                        "member_count": stats.get("member_count", 0),
+                        "stats_json": json.dumps(stats, ensure_ascii=False),
+                        "updated_at": ts,
+                    },
+                )
+                success += 1
 
     if not success:
         return {"status": "failed", "reason": "0 个部落写入成功"}
     return {"status": "success", "reason": f"同步 {success} 个互刷部落"}
 
 
-def _run_farm_monitor() -> dict:
+def _run_farm_monitor(db=None) -> dict:
     """分批检查当前互刷场次中尚未确认战争状态的部落。"""
     if os.getenv("FARM_SYSTEM_ENABLED", "false").strip().lower() not in {
         "1", "true", "yes", "on",
@@ -137,11 +167,8 @@ def _run_farm_monitor() -> dict:
     from modules.coc_sync.official.api_client import CocApiClient
     from modules.farm_system.monitoring import FarmMonitoringService
 
-    db = Database(config.DB_PATH)
-    try:
-        return FarmMonitoringService(db, CocApiClient()).run_due()
-    finally:
-        db.close()
+    with _task_database(db) as active_db:
+        return FarmMonitoringService(active_db, CocApiClient()).run_due()
 
 
 CURRENT_WAR_REFRESH_MINUTES = {
@@ -249,7 +276,7 @@ def _cwl_war_refresh_due(
 
 
 def _archive_current_war(
-    db: Database,
+    db,
     item: dict,
     keep_ended: int = 45,
     cleanup_active: bool = True,
@@ -267,12 +294,16 @@ def _archive_current_war(
 
     payload = json.dumps(record["data"], ensure_ascii=False, sort_keys=True)
     payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    db.conn.execute(
+    execute_sql(
+        db.conn,
         """INSERT INTO war_history_cache
            (clan_tag, war_key, clan_name, category, opponent_tag, opponent_name,
             status, result, preparation_start_time, start_time, end_time,
             source, finalized_at, payload_version, payload_hash, data_json, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (:clan_tag, :war_key, :clan_name, :category, :opponent_tag,
+                   :opponent_name, :status, :result, :preparation_start_time,
+                   :start_time, :end_time, :source, :finalized_at, :payload_version,
+                   :payload_hash, :data_json, :updated_at)
            ON CONFLICT(clan_tag, war_key) DO UPDATE SET
                clan_name = excluded.clan_name,
                category = excluded.category,
@@ -289,14 +320,25 @@ def _archive_current_war(
                payload_hash = excluded.payload_hash,
                data_json = excluded.data_json,
                updated_at = excluded.updated_at""",
-        (
-            record["clan_tag"], record["war_key"], record["clan_name"],
-            record["category"], record["opponent_tag"], record["opponent_name"],
-            record["status"], record["result"], record["preparation_start_time"],
-            record["start_time"], record["end_time"],
-            record["source"], record["finalized_at"], record["payload_version"],
-            payload_hash, payload, record["updated_at"],
-        ),
+        {
+            "clan_tag": record["clan_tag"],
+            "war_key": record["war_key"],
+            "clan_name": record["clan_name"],
+            "category": record["category"],
+            "opponent_tag": record["opponent_tag"],
+            "opponent_name": record["opponent_name"],
+            "status": record["status"],
+            "result": record["result"],
+            "preparation_start_time": record["preparation_start_time"],
+            "start_time": record["start_time"],
+            "end_time": record["end_time"],
+            "source": record["source"],
+            "finalized_at": record["finalized_at"],
+            "payload_version": record["payload_version"],
+            "payload_hash": payload_hash,
+            "data_json": payload,
+            "updated_at": record["updated_at"],
+        },
     )
     fact_changes = materialize_war_member_facts(db.conn, item, record["updated_at"])
     if affected_player_tags is not None:
@@ -306,30 +348,37 @@ def _archive_current_war(
         player_service.mark_activity(player_tag, record["updated_at"], "war_attack")
     # 兼容历史升级遗留的未结束草稿；新的归档链路只写 war_ended。
     if cleanup_active:
-        db.conn.execute(
+        execute_sql(
+            db.conn,
             """DELETE FROM war_history_cache
-               WHERE clan_tag = ? AND status != 'war_ended' AND war_key != ?""",
-            (record["clan_tag"], record["war_key"]),
+               WHERE clan_tag = :clan_tag AND status != 'war_ended' AND war_key != :war_key""",
+            {"clan_tag": record["clan_tag"], "war_key": record["war_key"]},
         )
-    db.conn.execute(
+    execute_sql(
+        db.conn,
         """DELETE FROM war_history_cache
-           WHERE clan_tag = ? AND status = 'war_ended' AND war_key IN (
-               SELECT war_key FROM war_history_cache
-               WHERE clan_tag = ? AND status = 'war_ended'
-               ORDER BY end_time DESC, war_key DESC
-               LIMIT -1 OFFSET ?
+           WHERE clan_tag = :clan_tag AND status = 'war_ended' AND war_key IN (
+               SELECT war_key FROM (
+                   SELECT war_key, ROW_NUMBER() OVER (
+                       ORDER BY end_time DESC, war_key DESC
+                   ) AS row_number
+                   FROM war_history_cache
+                   WHERE clan_tag = :clan_tag AND status = 'war_ended'
+               ) AS ranked
+               WHERE row_number > :keep_ended
            )""",
-        (record["clan_tag"], record["clan_tag"], keep_ended),
+        {"clan_tag": record["clan_tag"], "keep_ended": keep_ended},
     )
-    db.conn.execute(
+    execute_sql(
+        db.conn,
         """DELETE FROM member_war_facts
-           WHERE clan_tag = ? AND NOT EXISTS (
+           WHERE clan_tag = :clan_tag AND NOT EXISTS (
                SELECT 1 FROM war_history_cache history
                WHERE history.clan_tag = member_war_facts.clan_tag
                  AND history.war_key = member_war_facts.war_key
                  AND history.status = 'war_ended'
            )""",
-        (record["clan_tag"],),
+        {"clan_tag": record["clan_tag"]},
     )
     return True
 
@@ -358,6 +407,8 @@ def _run_current_wars(
     force: bool = False,
     now: datetime | None = None,
     clans: list[dict] | None = None,
+    *,
+    db=None,
 ) -> dict:
     """按战争状态增量拉取已启用自有部落，写入当前战争缓存。"""
     from modules.coc_sync.service import CocSyncService
@@ -378,113 +429,133 @@ def _run_current_wars(
 
     current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     attempted_at = current_time.isoformat(timespec="seconds")
-    db = Database(config.DB_PATH)
-    cached_by_tag = {
-        row["clan_tag"]: dict(row)
-        for row in db.conn.execute("SELECT * FROM current_war_cache").fetchall()
-    }
-    due_clans = []
-    for clan in clans:
-        cached = cached_by_tag.get(clan["tag"])
-        if force or cached is None:
-            due_clans.append(clan)
-            continue
-        age = _minutes_since(cached.get("attempted_at") or cached.get("updated_at"), current_time)
-        if age is None or age >= _current_war_refresh_minutes(cached, current_time):
-            due_clans.append(clan)
-
-    if not due_clans:
-        db.close()
-        return {"status": "skipped", "reason": f"{len(clans)} 个部落均未到刷新时间"}
-
-    items = CocSyncService().fetch_current_wars(due_clans)
     success = 0
     failed = 0
-    for item in items:
-        previous = cached_by_tag.get(item["clan_tag"], {})
-        failure_count = (
-            int(previous.get("failure_count") or 0) + 1
-            if item["status"] == "error"
-            else 0
-        )
-        if item["status"] == "error" and previous.get("data_json") and previous.get("status") != "error":
-            # 短暂网络异常不应抹掉上一次成功的战争快照。仅记录本次失败，
-            # API 继续返回可用快照，并通过 sync_error 告知前端数据可能陈旧。
-            db.conn.execute(
-                """UPDATE current_war_cache
-                   SET clan_name = ?, category = ?, error = ?, attempted_at = ?, failure_count = ?
-                   WHERE clan_tag = ?""",
-                (
-                    item["clan_name"], item["category"], item.get("error"),
-                    attempted_at, failure_count, item["clan_tag"],
-                ),
+    with _task_database(db) as active_db:
+        with active_db.transaction(write=False):
+            cached_by_tag = {
+                row["clan_tag"]: row_to_dict(row)
+                for row in execute_sql(
+                    active_db.conn, "SELECT * FROM current_war_cache",
+                ).fetchall()
+            }
+        due_clans = []
+        for clan in clans:
+            cached = cached_by_tag.get(clan["tag"])
+            if force or cached is None:
+                due_clans.append(clan)
+                continue
+            age = _minutes_since(
+                cached.get("attempted_at") or cached.get("updated_at"), current_time,
             )
-            failed += 1
-            continue
+            if age is None or age >= _current_war_refresh_minutes(cached, current_time):
+                due_clans.append(clan)
 
-        payload = json.dumps(item, ensure_ascii=False, sort_keys=True)
-        payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        war_key = None
-        if item.get("status") == "war_ended":
-            from modules.coc_sync.war_history import war_history_key
-            war_key = war_history_key(item)
-        db.conn.execute(
-            """INSERT INTO current_war_cache
-               (clan_tag, clan_name, category, status, data_json, error, updated_at,
-                attempted_at, failure_count, war_key, expected_end_at, payload_version,
-                payload_hash, last_success_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(clan_tag) DO UPDATE SET
-                   clan_name = excluded.clan_name,
-                   category = excluded.category,
-                   status = excluded.status,
-                   data_json = excluded.data_json,
-                   error = excluded.error,
-                   updated_at = excluded.updated_at,
-                   attempted_at = excluded.attempted_at,
-                   failure_count = excluded.failure_count,
-                   war_key = excluded.war_key,
-                   expected_end_at = excluded.expected_end_at,
-                   payload_version = excluded.payload_version,
-                   payload_hash = excluded.payload_hash,
-                   last_success_at = excluded.last_success_at""",
-            (
-                item["clan_tag"],
-                item["clan_name"],
-                item["category"],
-                item["status"],
-                payload,
-                item.get("error"),
-                item["synced_at"],
-                attempted_at,
-                failure_count,
-                war_key,
-                item.get("end_time"),
-                int(item.get("payload_version") or 1),
-                payload_hash,
-                item["synced_at"] if item["status"] != "error" else None,
-            ),
-        )
-        if item["status"] != "error":
-            # 进行中战争的事实用于活动观察和历史快照，但成员战斗摘要只统计
-            # 已结束战争；因此仅在结束状态收集需要重算的账号。
-            archived = _archive_current_war(
-                db,
-                item,
-                affected_player_tags=None,
-            )
-            if archived:
-                db.conn.execute(
-                    """UPDATE current_war_cache SET history_sealed_at = ?
-                       WHERE clan_tag = ? AND war_key = ?""",
-                    (item["synced_at"], item["clan_tag"], war_key),
+        if not due_clans:
+            return {"status": "skipped", "reason": f"{len(clans)} 个部落均未到刷新时间"}
+
+        # All network I/O finishes before opening the write transaction.
+        items = CocSyncService().fetch_current_wars(due_clans)
+        with active_db.transaction():
+            for item in items:
+                previous = cached_by_tag.get(item["clan_tag"], {})
+                failure_count = (
+                    int(previous.get("failure_count") or 0) + 1
+                    if item["status"] == "error"
+                    else 0
                 )
-        if item["status"] == "error":
-            failed += 1
-        else:
-            success += 1
-    db.conn.commit()
-    db.close()
+                if (
+                    item["status"] == "error" and previous.get("data_json")
+                    and previous.get("status") != "error"
+                ):
+                    # Preserve the last successful snapshot on transient errors.
+                    execute_sql(
+                        active_db.conn,
+                        """UPDATE current_war_cache
+                           SET clan_name = :clan_name, category = :category,
+                               error = :error, attempted_at = :attempted_at,
+                               failure_count = :failure_count
+                           WHERE clan_tag = :clan_tag""",
+                        {
+                            "clan_name": item["clan_name"],
+                            "category": item["category"],
+                            "error": item.get("error"),
+                            "attempted_at": attempted_at,
+                            "failure_count": failure_count,
+                            "clan_tag": item["clan_tag"],
+                        },
+                    )
+                    failed += 1
+                    continue
+
+                payload = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                war_key = None
+                if item.get("status") == "war_ended":
+                    from modules.coc_sync.war_history import war_history_key
+                    war_key = war_history_key(item)
+                execute_sql(
+                    active_db.conn,
+                    """INSERT INTO current_war_cache
+                       (clan_tag, clan_name, category, status, data_json, error, updated_at,
+                        attempted_at, failure_count, war_key, expected_end_at, payload_version,
+                        payload_hash, last_success_at)
+                       VALUES (:clan_tag, :clan_name, :category, :status, :data_json,
+                               :error, :updated_at, :attempted_at, :failure_count,
+                               :war_key, :expected_end_at, :payload_version, :payload_hash,
+                               :last_success_at)
+                       ON CONFLICT(clan_tag) DO UPDATE SET
+                           clan_name = excluded.clan_name,
+                           category = excluded.category,
+                           status = excluded.status,
+                           data_json = excluded.data_json,
+                           error = excluded.error,
+                           updated_at = excluded.updated_at,
+                           attempted_at = excluded.attempted_at,
+                           failure_count = excluded.failure_count,
+                           war_key = excluded.war_key,
+                           expected_end_at = excluded.expected_end_at,
+                           payload_version = excluded.payload_version,
+                           payload_hash = excluded.payload_hash,
+                           last_success_at = excluded.last_success_at""",
+                    {
+                        "clan_tag": item["clan_tag"],
+                        "clan_name": item["clan_name"],
+                        "category": item["category"],
+                        "status": item["status"],
+                        "data_json": payload,
+                        "error": item.get("error"),
+                        "updated_at": item["synced_at"],
+                        "attempted_at": attempted_at,
+                        "failure_count": failure_count,
+                        "war_key": war_key,
+                        "expected_end_at": item.get("end_time"),
+                        "payload_version": int(item.get("payload_version") or 1),
+                        "payload_hash": payload_hash,
+                        "last_success_at": (
+                            item["synced_at"] if item["status"] != "error" else None
+                        ),
+                    },
+                )
+                if item["status"] != "error":
+                    # Current-war snapshots are retained while active; only a completed
+                    # ordinary war is sealed into the compact history projection.
+                    archived = _archive_current_war(active_db, item)
+                    if archived:
+                        execute_sql(
+                            active_db.conn,
+                            """UPDATE current_war_cache SET history_sealed_at = :sealed_at
+                               WHERE clan_tag = :clan_tag AND war_key = :war_key""",
+                            {
+                                "sealed_at": item["synced_at"],
+                                "clan_tag": item["clan_tag"],
+                                "war_key": war_key,
+                            },
+                        )
+                if item["status"] == "error":
+                    failed += 1
+                else:
+                    success += 1
 
     if not success:
         return {"status": "failed", "reason": f"全部 {failed} 个部落同步失败"}
@@ -507,7 +578,7 @@ def _minutes_since(value: str | None, now: datetime) -> float | None:
         return None
 
 
-def _refresh_cwl_projections(db: Database, teams: list[dict], period: str, timestamp: str) -> tuple[int, int]:
+def _refresh_cwl_projections(db, teams: list[dict], period: str, timestamp: str) -> tuple[int, int]:
     """标记原始档案完整性，并只为完整分组重建联赛月度投影。"""
     from modules.coc_sync.cwl_live import group_war_tags
     from modules.coc_sync.cwl_projection import group_raw_status, rebuild_league_results
@@ -518,10 +589,12 @@ def _refresh_cwl_projections(db: Database, teams: list[dict], period: str, times
         clan_tag = normalize_tag(team.get("clan_tag"))
         if not clan_tag:
             continue
-        group_row = db.conn.execute(
-            "SELECT data_json, raw_status FROM cwl_live_group_cache WHERE period = ? AND clan_tag = ?",
-            (period, clan_tag),
-        ).fetchone()
+        group_row = row_to_dict(execute_sql(
+            db.conn,
+            "SELECT data_json, raw_status FROM cwl_live_group_cache "
+            "WHERE period = :period AND clan_tag = :clan_tag",
+            {"period": period, "clan_tag": clan_tag},
+        ).fetchone())
         if not group_row or not group_row["data_json"]:
             continue
         try:
@@ -531,22 +604,31 @@ def _refresh_cwl_projections(db: Database, teams: list[dict], period: str, times
         tags = group_war_tags(group)
         wars: dict[str, dict] = {}
         if tags:
-            placeholders = ",".join("?" for _ in tags)
-            rows = db.conn.execute(
-                f"SELECT war_tag, data_json FROM cwl_live_war_cache WHERE war_tag IN ({placeholders})",
-                tags,
+            params = {f"war_tag_{index}": tag for index, tag in enumerate(tags)}
+            placeholders = ", ".join(f":{key}" for key in params)
+            rows = execute_sql(
+                db.conn,
+                "SELECT war_tag, data_json FROM cwl_live_war_cache "
+                f"WHERE war_tag IN ({placeholders})",
+                params,
             ).fetchall()
             for row in rows:
+                row = row_to_dict(row)
                 try:
                     wars[normalize_tag(row["war_tag"])] = json.loads(row["data_json"] or "{}")
                 except (TypeError, json.JSONDecodeError):
                     continue
         status = group_raw_status(group, wars)
-        db.conn.execute(
+        execute_sql(
+            db.conn,
             """UPDATE cwl_live_group_cache
-               SET raw_status = ?, raw_complete_at = CASE WHEN ? = 'complete' THEN ? ELSE NULL END
-               WHERE period = ? AND clan_tag = ?""",
-            (status, status, timestamp, period, clan_tag),
+               SET raw_status = :status,
+                   raw_complete_at = CASE WHEN :status = 'complete' THEN :timestamp ELSE NULL END
+               WHERE period = :period AND clan_tag = :clan_tag""",
+            {
+                "status": status, "timestamp": timestamp,
+                "period": period, "clan_tag": clan_tag,
+            },
         )
         if status != "complete":
             continue
@@ -562,42 +644,45 @@ def _refresh_cwl_projections(db: Database, teams: list[dict], period: str, times
     return complete, projected
 
 
-def _cwl_live_teams_for_period(db: Database, period: str) -> list[dict]:
+def _cwl_live_teams_for_period(db, period: str) -> list[dict]:
     """合并苍穹兼容快照和联盟月度配置，按 clan_tag 全局去重。
 
     ``league_results`` 已按 ``period + clan_tag + player_tag`` 保存公共投影，
     因而外部联盟队伍也可以安全投影；苍穹旧快照仅提供兼容展示元数据。
     """
     merged: dict[str, dict] = {}
-    legacy_rows = db.conn.execute(
+    legacy_rows = execute_sql(
+        db.conn,
         """SELECT period, team_index, team_alias, team_name, clan_tag,
                   category, member_count, league_level
            FROM league_teams
-           WHERE period = ? AND category IN ('combat', 'shell')
+           WHERE period = :period AND category IN ('combat', 'shell')
            ORDER BY team_index""",
-        (period,),
+        {"period": period},
     ).fetchall()
     from modules.coc_sync.official.mapper import normalize_tag
 
     for row in legacy_rows:
-        item = dict(row)
+        item = row_to_dict(row)
         tag = normalize_tag(item.get("clan_tag"))
         if not tag:
             continue
         item["clan_tag"] = tag
         merged[tag] = item
 
-    rows = db.conn.execute(
+    rows = execute_sql(
+        db.conn,
         """SELECT teams.id, teams.team_index, teams.team_alias,
                   teams.clan_name_snapshot, teams.clan_tag, teams.category,
                   teams.sort_order
            FROM alliance_cwl_teams AS teams
            JOIN alliance_cwl_seasons AS seasons ON seasons.id = teams.season_id
-           WHERE seasons.period = ? AND seasons.status IN ('active', 'frozen', 'complete')
+           WHERE seasons.period = :period AND seasons.status IN ('active', 'frozen', 'complete')
            ORDER BY teams.sort_order, teams.team_index, teams.id""",
-        (period,),
+        {"period": period},
     ).fetchall()
     for row in rows:
+        row = row_to_dict(row)
         tag = normalize_tag(row["clan_tag"])
         if not tag or tag in merged:
             continue
@@ -619,6 +704,25 @@ def _run_cwl_live(
     now: datetime | None = None,
     teams: list[dict] | None = None,
     period_override: str | None = None,
+    *,
+    db=None,
+) -> dict:
+    with _task_database(db) as active_db:
+        return _run_cwl_live_with_database(
+            active_db,
+            force=force,
+            now=now,
+            teams=teams,
+            period_override=period_override,
+        )
+
+
+def _run_cwl_live_with_database(
+    db,
+    force: bool = False,
+    now: datetime | None = None,
+    teams: list[dict] | None = None,
+    period_override: str | None = None,
 ) -> dict:
     """增量刷新当前月份 CWL 联赛组与逐场战争缓存。"""
     from modules.coc_sync.cwl_live import group_war_tags
@@ -633,10 +737,10 @@ def _run_cwl_live(
     if teams is None and "cwl_live" in _queue_live_types():
         return {"status": "skipped", "reason": "cwl_live 已由 M4 Worker 接管"}
 
-    db = Database(config.DB_PATH)
-    teams = _cwl_live_teams_for_period(db, period) if teams is None else teams
+    if teams is None:
+        with db.transaction(write=False):
+            teams = _cwl_live_teams_for_period(db, period)
     if not teams:
-        db.close()
         return {"status": "skipped", "reason": f"{period} 无已确认的联盟联赛队伍"}
 
     service = CocSyncService()
@@ -650,117 +754,160 @@ def _run_cwl_live(
             group_failed += 1
             continue
         team["clan_tag"] = clan_tag
-        cached = db.conn.execute(
-            "SELECT * FROM cwl_live_group_cache WHERE period = ? AND clan_tag = ?",
-            (period, clan_tag),
-        ).fetchone()
-        cached = dict(cached) if cached else None
+        with db.transaction(write=False):
+            cached = row_to_dict(execute_sql(
+                db.conn,
+                "SELECT * FROM cwl_live_group_cache "
+                "WHERE period = :period AND clan_tag = :clan_tag",
+                {"period": period, "clan_tag": clan_tag},
+            ).fetchone())
         age = _minutes_since((cached or {}).get("attempted_at"), local_now)
         due = force or cached is None or (cached.get("status") != "ended" and (age is None or age >= 30))
 
         if due:
             try:
                 group = service.fetch_cwl_group(team)
+            except Exception as exc:  # noqa: BLE001 - 单队失败隔离
+                group_failed += 1
+                with db.transaction():
+                    if cached:
+                        execute_sql(
+                            db.conn,
+                            """UPDATE cwl_live_group_cache
+                               SET error = :error, attempted_at = :attempted_at
+                               WHERE period = :period AND clan_tag = :clan_tag""",
+                            {
+                                "error": str(exc), "attempted_at": attempted_at,
+                                "period": period, "clan_tag": clan_tag,
+                            },
+                        )
+                    else:
+                        execute_sql(
+                            db.conn,
+                            """INSERT INTO cwl_live_group_cache
+                               (period, clan_tag, team_index, team_alias, team_name, category,
+                                league_level, status, error, updated_at, attempted_at)
+                               VALUES (:period, :clan_tag, :team_index, :team_alias, :team_name,
+                                       :category, :league_level, 'error', :error, NULL, :attempted_at)""",
+                            {
+                                "period": period, "clan_tag": clan_tag,
+                                "team_index": team["team_index"],
+                                "team_alias": team["team_alias"],
+                                "team_name": team.get("team_name"),
+                                "category": team["category"],
+                                "league_level": team.get("league_level"),
+                                "error": str(exc), "attempted_at": attempted_at,
+                            },
+                        )
+            else:
                 if group and group.get("season") == period:
                     status = "ended" if group.get("state") == "ended" else "active"
                     group_payload = json.dumps(group, ensure_ascii=False, sort_keys=True)
                     group_hash = hashlib.sha256(group_payload.encode("utf-8")).hexdigest()
-                    db.conn.execute(
-                        """INSERT INTO cwl_live_group_cache
-                           (period, clan_tag, team_index, team_alias, team_name, category,
-                            league_level, season, state, status, data_json, error,
-                            updated_at, attempted_at, source, payload_version, payload_hash)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-                           ON CONFLICT(period, clan_tag) DO UPDATE SET
-                               team_index = excluded.team_index,
-                               team_alias = excluded.team_alias,
-                               team_name = excluded.team_name,
-                               category = excluded.category,
-                               league_level = excluded.league_level,
-                               season = excluded.season,
-                               state = excluded.state,
-                               status = excluded.status,
-                               data_json = excluded.data_json,
-                               error = NULL,
-                               updated_at = excluded.updated_at,
-                               attempted_at = excluded.attempted_at,
-                               source = excluded.source,
-                               payload_version = excluded.payload_version,
-                               payload_hash = excluded.payload_hash""",
-                        (
-                            period, clan_tag, team["team_index"], team["team_alias"],
-                            team.get("team_name"), team["category"], team.get("league_level"),
-                            group.get("season"), group.get("state"), status,
-                            group_payload, group.get("synced_at"), attempted_at,
-                            "official_coc", int(group.get("payload_version") or 1), group_hash,
-                        ),
-                    )
+                    with db.transaction():
+                        execute_sql(
+                            db.conn,
+                            """INSERT INTO cwl_live_group_cache
+                               (period, clan_tag, team_index, team_alias, team_name, category,
+                                league_level, season, state, status, data_json, error,
+                                updated_at, attempted_at, source, payload_version, payload_hash)
+                               VALUES (:period, :clan_tag, :team_index, :team_alias, :team_name,
+                                       :category, :league_level, :season, :state, :status,
+                                       :data_json, NULL, :updated_at, :attempted_at, :source,
+                                       :payload_version, :payload_hash)
+                               ON CONFLICT(period, clan_tag) DO UPDATE SET
+                                   team_index = excluded.team_index,
+                                   team_alias = excluded.team_alias,
+                                   team_name = excluded.team_name,
+                                   category = excluded.category,
+                                   league_level = excluded.league_level,
+                                   season = excluded.season,
+                                   state = excluded.state,
+                                   status = excluded.status,
+                                   data_json = excluded.data_json,
+                                   error = NULL,
+                                   updated_at = excluded.updated_at,
+                                   attempted_at = excluded.attempted_at,
+                                   source = excluded.source,
+                                   payload_version = excluded.payload_version,
+                                   payload_hash = excluded.payload_hash""",
+                            {
+                                "period": period, "clan_tag": clan_tag,
+                                "team_index": team["team_index"],
+                                "team_alias": team["team_alias"],
+                                "team_name": team.get("team_name"),
+                                "category": team["category"],
+                                "league_level": team.get("league_level"),
+                                "season": group.get("season"), "state": group.get("state"),
+                                "status": status, "data_json": group_payload,
+                                "updated_at": group.get("synced_at"),
+                                "attempted_at": attempted_at, "source": "official_coc",
+                                "payload_version": int(group.get("payload_version") or 1),
+                                "payload_hash": group_hash,
+                            },
+                        )
                     group_ok += 1
                 elif cached and cached.get("data_json"):
-                    db.conn.execute(
-                        """UPDATE cwl_live_group_cache
-                           SET error = ?, attempted_at = ?
-                           WHERE period = ? AND clan_tag = ?""",
-                        ("官方暂未返回当前赛季联赛组", attempted_at, period, clan_tag),
-                    )
+                    with db.transaction():
+                        execute_sql(
+                            db.conn,
+                            """UPDATE cwl_live_group_cache
+                               SET error = :error, attempted_at = :attempted_at
+                               WHERE period = :period AND clan_tag = :clan_tag""",
+                            {
+                                "error": "官方暂未返回当前赛季联赛组",
+                                "attempted_at": attempted_at,
+                                "period": period, "clan_tag": clan_tag,
+                            },
+                        )
                     group_waiting += 1
                 else:
                     message = (
                         f"官方返回赛季 {group.get('season')}，与 {period} 不一致"
                         if group and group.get("season") else "等待联赛开启"
                     )
-                    db.conn.execute(
-                        """INSERT INTO cwl_live_group_cache
-                           (period, clan_tag, team_index, team_alias, team_name, category,
-                            league_level, season, state, status, data_json, error,
-                            updated_at, attempted_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?, NULL, ?)
-                           ON CONFLICT(period, clan_tag) DO UPDATE SET
-                               team_index = excluded.team_index,
-                               team_alias = excluded.team_alias,
-                               team_name = excluded.team_name,
-                               category = excluded.category,
-                               league_level = excluded.league_level,
-                               season = excluded.season,
-                               state = excluded.state,
-                               status = 'waiting',
-                               error = excluded.error,
-                               attempted_at = excluded.attempted_at""",
-                        (
-                            period, clan_tag, team["team_index"], team["team_alias"],
-                            team.get("team_name"), team["category"], team.get("league_level"),
-                            group.get("season") if group else None,
-                            group.get("state") if group else None,
-                            message, attempted_at,
-                        ),
-                    )
+                    with db.transaction():
+                        execute_sql(
+                            db.conn,
+                            """INSERT INTO cwl_live_group_cache
+                               (period, clan_tag, team_index, team_alias, team_name, category,
+                                league_level, season, state, status, data_json, error,
+                                updated_at, attempted_at)
+                               VALUES (:period, :clan_tag, :team_index, :team_alias, :team_name,
+                                       :category, :league_level, :season, :state, 'waiting',
+                                       NULL, :error, NULL, :attempted_at)
+                               ON CONFLICT(period, clan_tag) DO UPDATE SET
+                                   team_index = excluded.team_index,
+                                   team_alias = excluded.team_alias,
+                                   team_name = excluded.team_name,
+                                   category = excluded.category,
+                                   league_level = excluded.league_level,
+                                   season = excluded.season,
+                                   state = excluded.state,
+                                   status = 'waiting',
+                                   error = excluded.error,
+                                   attempted_at = excluded.attempted_at""",
+                            {
+                                "period": period, "clan_tag": clan_tag,
+                                "team_index": team["team_index"],
+                                "team_alias": team["team_alias"],
+                                "team_name": team.get("team_name"),
+                                "category": team["category"],
+                                "league_level": team.get("league_level"),
+                                "season": group.get("season") if group else None,
+                                "state": group.get("state") if group else None,
+                                "error": message, "attempted_at": attempted_at,
+                            },
+                        )
                     group_waiting += 1
-            except Exception as exc:  # noqa: BLE001 - 单队失败隔离
-                group_failed += 1
-                if cached:
-                    db.conn.execute(
-                        """UPDATE cwl_live_group_cache SET error = ?, attempted_at = ?
-                           WHERE period = ? AND clan_tag = ?""",
-                        (str(exc), attempted_at, period, clan_tag),
-                    )
-                else:
-                    db.conn.execute(
-                        """INSERT INTO cwl_live_group_cache
-                           (period, clan_tag, team_index, team_alias, team_name, category,
-                            league_level, status, error, updated_at, attempted_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 'error', ?, NULL, ?)""",
-                        (
-                            period, clan_tag, team["team_index"], team["team_alias"],
-                            team.get("team_name"), team["category"], team.get("league_level"),
-                            str(exc), attempted_at,
-                        ),
-                    )
-            db.conn.commit()
 
-        row = db.conn.execute(
-            "SELECT data_json FROM cwl_live_group_cache WHERE period = ? AND clan_tag = ?",
-            (period, clan_tag),
-        ).fetchone()
+        with db.transaction(write=False):
+            row = row_to_dict(execute_sql(
+                db.conn,
+                "SELECT data_json FROM cwl_live_group_cache "
+                "WHERE period = :period AND clan_tag = :clan_tag",
+                {"period": period, "clan_tag": clan_tag},
+            ).fetchone())
         if row and row["data_json"]:
             try:
                 group_payloads.append(json.loads(row["data_json"]))
@@ -785,14 +932,19 @@ def _run_cwl_live(
 
     cached_by_war_tag: dict[str, dict] = {}
     if unique_war_tags:
-        placeholders = ",".join("?" for _ in unique_war_tags)
-        cached_by_war_tag = {
-            row["war_tag"]: dict(row)
-            for row in db.conn.execute(
-                f"SELECT * FROM cwl_live_war_cache WHERE war_tag IN ({placeholders})",
-                unique_war_tags,
+        params = {f"war_tag_{index}": tag for index, tag in enumerate(unique_war_tags)}
+        placeholders = ", ".join(f":{key}" for key in params)
+        with db.transaction(write=False):
+            cached_rows = execute_sql(
+                db.conn,
+                "SELECT * FROM cwl_live_war_cache "
+                f"WHERE war_tag IN ({placeholders})",
+                params,
             ).fetchall()
-        }
+        cached_by_war_tag = {}
+        for raw_row in cached_rows:
+            row = row_to_dict(raw_row)
+            cached_by_war_tag[row["war_tag"]] = row
 
     war_ok = war_skipped = war_failed = 0
     from modules.player.member_stats import cwl_attack_counts
@@ -828,35 +980,46 @@ def _run_cwl_live(
             after_attacks = cwl_attack_counts(war, own_cwl_tags)
             war_payload = json.dumps(war, ensure_ascii=False, sort_keys=True)
             war_hash = hashlib.sha256(war_payload.encode("utf-8")).hexdigest()
-            db.conn.execute(
-                """INSERT INTO cwl_live_war_cache
-                   (war_tag, season, state, status, data_json, error, updated_at, attempted_at,
-                    source, finalized_at, payload_version, payload_hash)
-                   VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(war_tag) DO UPDATE SET
-                       season = excluded.season,
-                       state = excluded.state,
-                       status = excluded.status,
-                       data_json = excluded.data_json,
-                       error = NULL,
-                       updated_at = excluded.updated_at,
-                       attempted_at = excluded.attempted_at,
-                       source = excluded.source,
-                       finalized_at = excluded.finalized_at,
-                       payload_version = excluded.payload_version,
-                       payload_hash = excluded.payload_hash""",
-                (
-                    war_tag, period, war.get("state") or "unknown", war.get("status") or "unknown",
-                    war_payload, war.get("synced_at"), attempted_at,
-                    "official_coc", war.get("synced_at") if war.get("status") == "war_ended" else None,
-                    int(war.get("payload_version") or 1), war_hash,
-                ),
-            )
-            for player_tag, attacks in after_attacks.items():
-                if player_tag in before_attacks and attacks > before_attacks[player_tag]:
-                    player_service.mark_activity(
-                        player_tag, war.get("synced_at") or attempted_at, "cwl_attack"
-                    )
+            with db.transaction():
+                execute_sql(
+                    db.conn,
+                    """INSERT INTO cwl_live_war_cache
+                       (war_tag, season, state, status, data_json, error, updated_at, attempted_at,
+                        source, finalized_at, payload_version, payload_hash)
+                       VALUES (:war_tag, :season, :state, :status, :data_json, NULL,
+                               :updated_at, :attempted_at, :source, :finalized_at,
+                               :payload_version, :payload_hash)
+                       ON CONFLICT(war_tag) DO UPDATE SET
+                           season = excluded.season,
+                           state = excluded.state,
+                           status = excluded.status,
+                           data_json = excluded.data_json,
+                           error = NULL,
+                           updated_at = excluded.updated_at,
+                           attempted_at = excluded.attempted_at,
+                           source = excluded.source,
+                           finalized_at = excluded.finalized_at,
+                           payload_version = excluded.payload_version,
+                           payload_hash = excluded.payload_hash""",
+                    {
+                        "war_tag": war_tag, "season": period,
+                        "state": war.get("state") or "unknown",
+                        "status": war.get("status") or "unknown",
+                        "data_json": war_payload,
+                        "updated_at": war.get("synced_at"),
+                        "attempted_at": attempted_at, "source": "official_coc",
+                        "finalized_at": (
+                            war.get("synced_at") if war.get("status") == "war_ended" else None
+                        ),
+                        "payload_version": int(war.get("payload_version") or 1),
+                        "payload_hash": war_hash,
+                    },
+                )
+                for player_tag, attacks in after_attacks.items():
+                    if player_tag in before_attacks and attacks > before_attacks[player_tag]:
+                        player_service.mark_activity(
+                            player_tag, war.get("synced_at") or attempted_at, "cwl_attack"
+                        )
             cached_by_war_tag[war_tag] = {
                 **(cached or {}),
                 "war_tag": war_tag,
@@ -869,37 +1032,49 @@ def _run_cwl_live(
             war_ok += 1
         except Exception as exc:  # noqa: BLE001 - 单场失败隔离
             war_failed += 1
-            if cached:
-                db.conn.execute(
-                    "UPDATE cwl_live_war_cache SET error = ?, attempted_at = ? WHERE war_tag = ?",
-                    (str(exc), attempted_at, war_tag),
-                )
-                cached_by_war_tag[war_tag] = {
-                    **cached,
-                    "error": str(exc),
-                    "attempted_at": attempted_at,
-                }
-            else:
-                db.conn.execute(
-                    """INSERT INTO cwl_live_war_cache
-                       (war_tag, season, state, status, data_json, error, updated_at, attempted_at)
-                       VALUES (?, ?, 'unknown', 'error', NULL, ?, NULL, ?)""",
-                    (war_tag, period, str(exc), attempted_at),
-                )
-                cached_by_war_tag[war_tag] = {
-                    "war_tag": war_tag,
-                    "state": "unknown",
-                    "status": "error",
-                    "error": str(exc),
-                    "attempted_at": attempted_at,
-                }
-        db.conn.commit()
+            with db.transaction():
+                if cached:
+                    execute_sql(
+                        db.conn,
+                        """UPDATE cwl_live_war_cache
+                           SET error = :error, attempted_at = :attempted_at
+                           WHERE war_tag = :war_tag""",
+                        {
+                            "error": str(exc), "attempted_at": attempted_at,
+                            "war_tag": war_tag,
+                        },
+                    )
+                    cached_by_war_tag[war_tag] = {
+                        **cached,
+                        "error": str(exc),
+                        "attempted_at": attempted_at,
+                    }
+                else:
+                    execute_sql(
+                        db.conn,
+                        """INSERT INTO cwl_live_war_cache
+                           (war_tag, season, state, status, data_json, error, updated_at, attempted_at)
+                           VALUES (:war_tag, :season, 'unknown', 'error', NULL, :error, NULL,
+                                   :attempted_at)""",
+                        {
+                            "war_tag": war_tag, "season": period,
+                            "error": str(exc), "attempted_at": attempted_at,
+                        },
+                    )
+                    cached_by_war_tag[war_tag] = {
+                        "war_tag": war_tag,
+                        "state": "unknown",
+                        "status": "error",
+                        "error": str(exc),
+                        "attempted_at": attempted_at,
+                    }
 
-    complete_groups, projected_rows = _refresh_cwl_projections(db, teams, period, attempted_at)
-    from modules.alliance.cwl_config import refresh_season_statuses
-    refresh_season_statuses(db.conn, period)
-    db.conn.commit()
-    db.close()
+    with db.transaction():
+        complete_groups, projected_rows = _refresh_cwl_projections(
+            db, teams, period, attempted_at,
+        )
+        from modules.alliance.cwl_config import refresh_season_statuses
+        refresh_season_statuses(db.conn, period)
     if group_failed == len(teams) and not group_payloads:
         return {"status": "failed", "reason": f"{period} 全部 {len(teams)} 个联赛队伍同步失败"}
     suffix = f"，失败：组 {group_failed} / 战争 {war_failed}" if group_failed or war_failed else ""
@@ -913,7 +1088,7 @@ def _run_cwl_live(
 
 
 def _sync_clan_profiles(
-    db: Database,
+    db,
     service,
     clans: list[dict] | None = None,
 ) -> dict:
@@ -925,65 +1100,82 @@ def _sync_clan_profiles(
     )
     success = 0
     failed = 0
-    for result in profiles:
-        if result["status"] == "success":
-            profile = result["data"]
-            db.conn.execute(
-                """INSERT INTO clan_profile_cache
-                   (clan_tag, clan_name, category, status, data_json, error,
-                    updated_at, attempted_at)
-                   VALUES (?, ?, ?, 'success', ?, NULL, ?, ?)
-                   ON CONFLICT(clan_tag) DO UPDATE SET
-                       clan_name = excluded.clan_name,
-                       category = excluded.category,
-                       status = 'success',
-                       data_json = excluded.data_json,
-                       error = NULL,
-                       updated_at = excluded.updated_at,
-                       attempted_at = excluded.attempted_at""",
-                (
-                    profile["clan_tag"], profile["name"], profile["category"],
-                    json.dumps(profile, ensure_ascii=False), profile["synced_at"],
-                    result["attempted_at"],
-                ),
-            )
-            success += 1
-            continue
+    with db.transaction():
+        for result in profiles:
+            if result["status"] == "success":
+                profile = result["data"]
+                execute_sql(
+                    db.conn,
+                    """INSERT INTO clan_profile_cache
+                       (clan_tag, clan_name, category, status, data_json, error,
+                        updated_at, attempted_at)
+                       VALUES (:clan_tag, :clan_name, :category, 'success',
+                               :data_json, NULL, :updated_at, :attempted_at)
+                       ON CONFLICT(clan_tag) DO UPDATE SET
+                           clan_name = excluded.clan_name,
+                           category = excluded.category,
+                           status = 'success',
+                           data_json = excluded.data_json,
+                           error = NULL,
+                           updated_at = excluded.updated_at,
+                           attempted_at = excluded.attempted_at""",
+                    {
+                        "clan_tag": profile["clan_tag"],
+                        "clan_name": profile["name"],
+                        "category": profile["category"],
+                        "data_json": json.dumps(profile, ensure_ascii=False),
+                        "updated_at": profile["synced_at"],
+                        "attempted_at": result["attempted_at"],
+                    },
+                )
+                success += 1
+                continue
 
-        existing = db.conn.execute(
-            "SELECT data_json FROM clan_profile_cache WHERE clan_tag = ?",
-            (result["clan_tag"],),
-        ).fetchone()
-        if existing and existing["data_json"]:
-            db.conn.execute(
-                """UPDATE clan_profile_cache
-                   SET status = 'stale', error = ?, attempted_at = ?
-                   WHERE clan_tag = ?""",
-                (result["error"], result["attempted_at"], result["clan_tag"]),
-            )
-        else:
-            db.conn.execute(
-                """INSERT INTO clan_profile_cache
-                   (clan_tag, clan_name, category, status, data_json, error,
-                    updated_at, attempted_at)
-                   VALUES (?, ?, ?, 'error', NULL, ?, NULL, ?)
-                   ON CONFLICT(clan_tag) DO UPDATE SET
-                       clan_name = excluded.clan_name,
-                       category = excluded.category,
-                       status = 'error',
-                       error = excluded.error,
-                       attempted_at = excluded.attempted_at""",
-                (
-                    result["clan_tag"], result["clan_name"], result["category"],
-                    result["error"], result["attempted_at"],
-                ),
-            )
-        failed += 1
-    db.conn.commit()
+            existing = row_to_dict(execute_sql(
+                db.conn,
+                "SELECT data_json FROM clan_profile_cache WHERE clan_tag = :clan_tag",
+                {"clan_tag": result["clan_tag"]},
+            ).fetchone())
+            if existing and existing["data_json"]:
+                execute_sql(
+                    db.conn,
+                    """UPDATE clan_profile_cache
+                       SET status = 'stale', error = :error, attempted_at = :attempted_at
+                       WHERE clan_tag = :clan_tag""",
+                    {
+                        "error": result["error"],
+                        "attempted_at": result["attempted_at"],
+                        "clan_tag": result["clan_tag"],
+                    },
+                )
+            else:
+                execute_sql(
+                    db.conn,
+                    """INSERT INTO clan_profile_cache
+                       (clan_tag, clan_name, category, status, data_json, error,
+                        updated_at, attempted_at)
+                       VALUES (:clan_tag, :clan_name, :category, 'error', NULL,
+                               :error, NULL, :attempted_at)
+                       ON CONFLICT(clan_tag) DO UPDATE SET
+                           clan_name = excluded.clan_name,
+                           category = excluded.category,
+                           status = 'error',
+                           error = excluded.error,
+                           attempted_at = excluded.attempted_at""",
+                    {
+                        "clan_tag": result["clan_tag"],
+                        "clan_name": result["clan_name"],
+                        "category": result["category"],
+                        "error": result["error"],
+                        "attempted_at": result["attempted_at"],
+                    },
+                )
+            failed += 1
     return {"success": success, "failed": failed}
 
 
 def _run_coc_sync(
+    db=None,
     *,
     clans: list[dict] | None = None,
     sync_members: bool | None = None,
@@ -994,35 +1186,37 @@ def _run_coc_sync(
     from modules.player.repository import PlayerRepository
     from modules.player.service import PlayerService
 
-    db = Database(config.DB_PATH)
     live_types = _queue_live_types() if clans is None else set()
     if sync_members is None:
         sync_members = "clan_members" not in live_types
     if sync_profiles is None:
         sync_profiles = "clan_profile" not in live_types
     if not sync_members and not sync_profiles:
-        db.close()
         return {"status": "skipped", "reason": "clan_members 和 clan_profile 已由 M4 Worker 接管"}
-    player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
-    svc = CocSyncService(player_service)
-    subscribed_tags = None
-    if clans is not None:
-        subscribed_tags = {
-            row["clan_tag"]
-            for row in db.conn.execute(
-                "SELECT DISTINCT clan_tag FROM alliance_clans WHERE status = 'active'"
-            ).fetchall()
+    with _task_database(db) as active_db:
+        player_service = PlayerService(
+            PlayerRepository(active_db.conn), active_db.transaction,
+        )
+        svc = CocSyncService(player_service)
+        subscribed_tags = None
+        if clans is not None:
+            with active_db.transaction(write=False):
+                subscribed_tags = {
+                    row_to_dict(row)["clan_tag"]
+                    for row in execute_sql(
+                        active_db.conn,
+                        "SELECT DISTINCT clan_tag FROM alliance_clans WHERE status = 'active'",
+                    ).fetchall()
+                }
+        stats = svc.sync_clans(
+            clans, alliance_clan_tags=subscribed_tags,
+        ) if sync_members else {
+            "clans": 0, "members": 0, "created": 0, "updated": 0,
+            "duplicates": 0, "left": 0, "failed_clans": [],
         }
-    stats = svc.sync_clans(
-        clans, alliance_clan_tags=subscribed_tags,
-    ) if sync_members else {
-        "clans": 0, "members": 0, "created": 0, "updated": 0,
-        "duplicates": 0, "left": 0, "failed_clans": [],
-    }
-    profile_stats = _sync_clan_profiles(db, svc, clans) if sync_profiles else {
-        "success": 0, "failed": 0,
-    }
-    db.close()
+        profile_stats = _sync_clan_profiles(active_db, svc, clans) if sync_profiles else {
+            "success": 0, "failed": 0,
+        }
 
     reason = (
         f"成员同步 {'开启' if sync_members else '由 Worker 接管'}："
@@ -1038,15 +1232,38 @@ def _run_coc_sync(
     return {"status": "success", "reason": reason}
 
 
-def _player_detail_clan_tags(db: Database) -> set[str]:
+def _grant_expired_beyond_grace(expires_at: str | None, *, now: datetime) -> bool:
+    """Whether a time-limited grant expired more than seven days ago.
+
+    Grant timestamps are stored as ISO text. Parse them in Python so this policy has
+    the same behavior on SQLite and PostgreSQL instead of relying on SQLite datetime().
+    Invalid legacy values remain eligible, matching SQLite's NULL comparison behavior.
+    """
+    if not expires_at:
+        return False
+    try:
+        expires = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=7)
+    return expires.astimezone(timezone.utc) <= cutoff
+
+
+def _player_detail_clan_tags(
+    db, *, now: datetime | None = None,
+) -> set[str]:
     """Return clans eligible for the expensive daily per-player scan."""
     from modules.coc_sync.official.mapper import normalize_tag
-    from modules.alliance.plans import TIME_LIMITED_PLAN_SQL
+    from modules.alliance.plans import TIME_LIMITED_PLAN_CODES
 
-    result = {
-        row["clan_tag"]
-        for row in db.conn.execute(
-            f"""SELECT DISTINCT clans.clan_tag
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    rows = execute_sql(
+        db.conn,
+        """SELECT DISTINCT clans.clan_tag, alliances.plan_code,
+                  grants.id AS grant_id, grants.status AS grant_status,
+                  grants.expires_at AS grant_expires_at
                FROM alliance_clans AS clans
                JOIN alliances ON alliances.id=clans.alliance_id AND alliances.status='active'
                JOIN alliance_plans AS plans
@@ -1055,15 +1272,22 @@ def _player_detail_clan_tags(db: Database) -> set[str]:
                  ON grants.id=(SELECT MAX(g.id) FROM alliance_plan_grants AS g
                                WHERE g.alliance_id=alliances.id)
                WHERE clans.status='active'
-                 AND plans.sync_tier IN ('high','internal')
-                 AND NOT (
-                   alliances.plan_code IN {TIME_LIMITED_PLAN_SQL} AND grants.id IS NOT NULL
-                   AND (grants.status!='active' OR
-                        (grants.expires_at IS NOT NULL AND
-                         datetime(grants.expires_at) <= datetime('now', '-7 days')))
-                 )"""
-        ).fetchall()
-    }
+                 AND plans.sync_tier IN ('high','internal')""",
+    ).fetchall()
+    result: set[str] = set()
+    for raw_row in rows:
+        row = row_to_dict(raw_row)
+        if (
+            row["plan_code"] in TIME_LIMITED_PLAN_CODES
+            and row["grant_id"] is not None
+            and (
+                row["grant_status"] != "active"
+                or _grant_expired_beyond_grace(row["grant_expires_at"], now=current)
+            )
+        ):
+            continue
+        result.add(row["clan_tag"])
+
     result.update(
         normalize_tag(item.get("tag"))
         for item in config.CLANS if item.get("enabled", True)
@@ -1072,43 +1296,56 @@ def _player_detail_clan_tags(db: Database) -> set[str]:
     return result
 
 
-def _run_player_details() -> dict:
+def _run_player_details(db=None) -> dict:
     """每日补齐玩家详情，用于赛季进攻数和最近数据活动估算。"""
     from modules.coc_sync.official.mapper import map_player
     from modules.coc_sync.service import CocSyncService
     from modules.player.repository import PlayerRepository
     from modules.player.service import PlayerService
 
-    db = Database(config.DB_PATH)
-    repo = PlayerRepository(db.conn)
-    player_service = PlayerService(repo, db.transaction)
-    service = CocSyncService(api_client=None)
-    # M5 免费联盟只同步部落成员列表，不加入每日逐玩家详情扫描。若同一部落
-    # 也被 high/internal 套餐订阅，则它仍按最高质量需求采集一次。
-    high_quality_tags = _player_detail_clan_tags(db)
-    if high_quality_tags:
-        placeholders = ",".join("?" for _ in high_quality_tags)
-        rows = db.conn.execute(
-            f"""SELECT player_tag FROM accounts
-                WHERE membership_status='member' AND clan_tag IN ({placeholders})
-                ORDER BY player_tag""",
-            sorted(high_quality_tags),
-        ).fetchall()
-    else:
-        rows = []
-    success = 0
-    failed = 0
-    for row in rows:
-        try:
-            raw = service.fetch_player(row["player_tag"])
-            player_service.update_from_coc(map_player(raw, set(config.ALLIANCE_CLAN_TAGS)))
-            success += 1
-        except Exception as exc:  # noqa: BLE001 - 单玩家失败隔离
-            failed += 1
-            print(f"[warn] 玩家详情 {row['player_tag']} 同步失败：{exc}", file=sys.stderr)
-        if PLAYER_DETAIL_REQUEST_DELAY_SECONDS:
-            time.sleep(PLAYER_DETAIL_REQUEST_DELAY_SECONDS)
-    db.close()
+    with _task_database(db) as active_db:
+        # Snapshot the selection in a short read-only transaction. Never hold a DB
+        # transaction while waiting on the COC API; updates use PlayerService UoWs.
+        with active_db.transaction(write=False):
+            high_quality_tags = _player_detail_clan_tags(active_db)
+            if high_quality_tags:
+                clan_tags = sorted(high_quality_tags)
+                placeholders = ", ".join(f":clan_tag_{index}" for index in range(len(clan_tags)))
+                clan_params = {
+                    f"clan_tag_{index}": tag
+                    for index, tag in enumerate(clan_tags)
+                }
+                rows = [
+                    row_to_dict(row)
+                    for row in execute_sql(
+                        active_db.conn,
+                        f"""SELECT player_tag FROM accounts
+                            WHERE membership_status='member'
+                              AND clan_tag IN ({placeholders})
+                            ORDER BY player_tag""",
+                        clan_params,
+                    ).fetchall()
+                ]
+            else:
+                rows = []
+
+        repo = PlayerRepository(active_db.conn)
+        player_service = PlayerService(repo, active_db.transaction)
+        service = CocSyncService(api_client=None)
+        success = 0
+        failed = 0
+        for row in rows:
+            player_tag = row["player_tag"]
+            try:
+                raw = service.fetch_player(player_tag)
+                player_service.update_from_coc(map_player(raw, set(config.ALLIANCE_CLAN_TAGS)))
+                success += 1
+            except Exception as exc:  # noqa: BLE001 - 单玩家失败隔离
+                failed += 1
+                print(f"[warn] 玩家详情 {player_tag} 同步失败：{exc}", file=sys.stderr)
+            if PLAYER_DETAIL_REQUEST_DELAY_SECONDS:
+                time.sleep(PLAYER_DETAIL_REQUEST_DELAY_SECONDS)
+
     if not success and failed:
         return {"status": "failed", "reason": f"全部 {failed} 名玩家详情同步失败"}
     suffix = f"，失败 {failed}" if failed else ""
@@ -1122,7 +1359,9 @@ def _capital_window_open(local_now: datetime) -> bool:
     )
 
 
-def _run_capital_raid_status(force: bool = False, now: datetime | None = None) -> dict:
+def _run_capital_raid_status(
+    force: bool = False, now: datetime | None = None, *, db=None,
+) -> dict:
     """同步自有部落当前突袭周末是否已经开启。"""
     from modules.coc_sync.capital_status import (
         raid_weekend_window,
@@ -1142,111 +1381,151 @@ def _run_capital_raid_status(force: bool = False, now: datetime | None = None) -
     weekend_end_iso = weekend_end.isoformat(timespec="seconds")
     active = current < weekend_end
 
-    db = Database(config.DB_PATH)
-    cached_by_tag = {
-        row["clan_tag"]: dict(row)
-        for row in db.conn.execute("SELECT * FROM capital_raid_status_cache").fetchall()
-    }
+    with _task_database(db) as active_db:
+        with active_db.transaction(write=False):
+            cached_by_tag = {
+                row["clan_tag"]: row_to_dict(row)
+                for row in execute_sql(
+                    active_db.conn, "SELECT * FROM capital_raid_status_cache",
+                ).fetchall()
+            }
 
-    due = []
-    locally_finalized = 0
-    for clan in clans:
-        clan_tag = normalize_tag(clan.get("tag"))
-        cached = cached_by_tag.get(clan_tag)
-        same_weekend = bool(cached and cached.get("weekend_start") == weekend_start_iso)
-        if not force and same_weekend:
-            status = cached.get("status")
-            if active and status == "ongoing" and not cached.get("error"):
-                continue
-            if not active and status in {"ended", "missed"} and not cached.get("error"):
-                continue
-            if not active and status == "ongoing":
-                db.conn.execute(
-                    """UPDATE capital_raid_status_cache
-                       SET status = 'ended', error = NULL, updated_at = ?, attempted_at = ?,
-                           failure_count = 0
-                       WHERE clan_tag = ?""",
-                    (attempted_at, attempted_at, clan_tag),
-                )
-                locally_finalized += 1
-                continue
-            age = _minutes_since(cached.get("attempted_at"), current)
-            refresh_minutes = 10 if active else 60
-            if age is not None and age < refresh_minutes:
-                continue
-        due.append((clan, clan_tag, cached))
+        due = []
+        finalize_tags = []
+        for clan in clans:
+            clan_tag = normalize_tag(clan.get("tag"))
+            cached = cached_by_tag.get(clan_tag)
+            same_weekend = bool(cached and cached.get("weekend_start") == weekend_start_iso)
+            if not force and same_weekend:
+                status = cached.get("status")
+                if active and status == "ongoing" and not cached.get("error"):
+                    continue
+                if not active and status in {"ended", "missed"} and not cached.get("error"):
+                    continue
+                if not active and status == "ongoing":
+                    finalize_tags.append(clan_tag)
+                    continue
+                age = _minutes_since(cached.get("attempted_at"), current)
+                refresh_minutes = 10 if active else 60
+                if age is not None and age < refresh_minutes:
+                    continue
+            due.append((clan, clan_tag, cached))
 
-    service = CocSyncService()
-    success = 0
-    failed = 0
-    for clan, clan_tag, previous in due:
-        try:
-            seasons = service.fetch_capital_raid_seasons(clan_tag, limit=2)
-            status = summarize_capital_raid_status(seasons, current)
-        except Exception as exc:  # noqa: BLE001 - 单部落失败隔离
-            failure_count = int((previous or {}).get("failure_count") or 0) + 1
-            if previous and previous.get("weekend_start") == weekend_start_iso:
-                db.conn.execute(
-                    """UPDATE capital_raid_status_cache
-                       SET clan_name = ?, error = ?, attempted_at = ?, failure_count = ?
-                       WHERE clan_tag = ?""",
-                    (
-                        clan.get("name") or clan_tag,
-                        str(exc), attempted_at, failure_count, clan_tag,
-                    ),
-                )
-            else:
-                db.conn.execute(
-                    """INSERT INTO capital_raid_status_cache
-                       (clan_tag, clan_name, status, raid_state, weekend_start,
-                        weekend_end, error, updated_at, attempted_at, failure_count)
-                       VALUES (?, ?, 'sync_pending', NULL, ?, ?, ?, NULL, ?, ?)
-                       ON CONFLICT(clan_tag) DO UPDATE SET
-                           clan_name = excluded.clan_name,
-                           status = excluded.status,
-                           raid_state = NULL,
-                           weekend_start = excluded.weekend_start,
-                           weekend_end = excluded.weekend_end,
-                           error = excluded.error,
-                           updated_at = NULL,
-                           attempted_at = excluded.attempted_at,
-                           failure_count = excluded.failure_count""",
-                    (
-                        clan_tag, clan.get("name") or clan_tag,
-                        weekend_start_iso, weekend_end_iso, str(exc),
-                        attempted_at, failure_count,
-                    ),
-                )
-            failed += 1
-            print(f"[warn] 都城状态 {clan_tag} 同步失败：{exc}", file=sys.stderr)
-            continue
+        locally_finalized = len(finalize_tags)
+        if finalize_tags:
+            with active_db.transaction():
+                for clan_tag in finalize_tags:
+                    execute_sql(
+                        active_db.conn,
+                        """UPDATE capital_raid_status_cache
+                           SET status = 'ended', error = NULL, updated_at = :updated_at,
+                               attempted_at = :attempted_at, failure_count = 0
+                           WHERE clan_tag = :clan_tag""",
+                        {
+                            "updated_at": attempted_at,
+                            "attempted_at": attempted_at,
+                            "clan_tag": clan_tag,
+                        },
+                    )
 
-        db.conn.execute(
-            """INSERT INTO capital_raid_status_cache
-               (clan_tag, clan_name, status, raid_state, weekend_start,
-                weekend_end, error, updated_at, attempted_at, failure_count)
-               VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)
-               ON CONFLICT(clan_tag) DO UPDATE SET
-                   clan_name = excluded.clan_name,
-                   status = excluded.status,
-                   raid_state = excluded.raid_state,
-                   weekend_start = excluded.weekend_start,
-                   weekend_end = excluded.weekend_end,
-                   error = NULL,
-                   updated_at = excluded.updated_at,
-                   attempted_at = excluded.attempted_at,
-                   failure_count = 0""",
-            (
-                clan_tag, clan.get("name") or clan_tag,
-                status["status"], status["raid_state"],
-                status["weekend_start"], status["weekend_end"],
-                attempted_at, attempted_at,
-            ),
-        )
-        success += 1
+        outcomes = []
+        if due:
+            service = CocSyncService()
+            for clan, clan_tag, previous in due:
+                try:
+                    seasons = service.fetch_capital_raid_seasons(clan_tag, limit=2)
+                    status = summarize_capital_raid_status(seasons, current)
+                    outcomes.append((clan, clan_tag, previous, status, None))
+                except Exception as exc:  # noqa: BLE001 - 单部落失败隔离
+                    outcomes.append((clan, clan_tag, previous, None, exc))
+                    print(f"[warn] 都城状态 {clan_tag} 同步失败：{exc}", file=sys.stderr)
 
-    db.conn.commit()
-    db.close()
+        success = 0
+        failed = 0
+        if outcomes:
+            with active_db.transaction():
+                for clan, clan_tag, previous, status, error in outcomes:
+                    clan_name = clan.get("name") or clan_tag
+                    if error is not None:
+                        failure_count = int((previous or {}).get("failure_count") or 0) + 1
+                        if previous and previous.get("weekend_start") == weekend_start_iso:
+                            execute_sql(
+                                active_db.conn,
+                                """UPDATE capital_raid_status_cache
+                                   SET clan_name = :clan_name, error = :error,
+                                       attempted_at = :attempted_at, failure_count = :failure_count
+                                   WHERE clan_tag = :clan_tag""",
+                                {
+                                    "clan_name": clan_name,
+                                    "error": str(error),
+                                    "attempted_at": attempted_at,
+                                    "failure_count": failure_count,
+                                    "clan_tag": clan_tag,
+                                },
+                            )
+                        else:
+                            execute_sql(
+                                active_db.conn,
+                                """INSERT INTO capital_raid_status_cache
+                                   (clan_tag, clan_name, status, raid_state, weekend_start,
+                                    weekend_end, error, updated_at, attempted_at, failure_count)
+                                   VALUES (:clan_tag, :clan_name, 'sync_pending', NULL,
+                                           :weekend_start, :weekend_end, :error, NULL,
+                                           :attempted_at, :failure_count)
+                                   ON CONFLICT(clan_tag) DO UPDATE SET
+                                       clan_name = excluded.clan_name,
+                                       status = excluded.status,
+                                       raid_state = NULL,
+                                       weekend_start = excluded.weekend_start,
+                                       weekend_end = excluded.weekend_end,
+                                       error = excluded.error,
+                                       updated_at = NULL,
+                                       attempted_at = excluded.attempted_at,
+                                       failure_count = excluded.failure_count""",
+                                {
+                                    "clan_tag": clan_tag,
+                                    "clan_name": clan_name,
+                                    "weekend_start": weekend_start_iso,
+                                    "weekend_end": weekend_end_iso,
+                                    "error": str(error),
+                                    "attempted_at": attempted_at,
+                                    "failure_count": failure_count,
+                                },
+                            )
+                        failed += 1
+                        continue
+
+                    execute_sql(
+                        active_db.conn,
+                        """INSERT INTO capital_raid_status_cache
+                           (clan_tag, clan_name, status, raid_state, weekend_start,
+                            weekend_end, error, updated_at, attempted_at, failure_count)
+                           VALUES (:clan_tag, :clan_name, :status, :raid_state,
+                                   :weekend_start, :weekend_end, NULL, :updated_at,
+                                   :attempted_at, 0)
+                           ON CONFLICT(clan_tag) DO UPDATE SET
+                               clan_name = excluded.clan_name,
+                               status = excluded.status,
+                               raid_state = excluded.raid_state,
+                               weekend_start = excluded.weekend_start,
+                               weekend_end = excluded.weekend_end,
+                               error = NULL,
+                               updated_at = excluded.updated_at,
+                               attempted_at = excluded.attempted_at,
+                               failure_count = 0""",
+                        {
+                            "clan_tag": clan_tag,
+                            "clan_name": clan_name,
+                            "status": status["status"],
+                            "raid_state": status["raid_state"],
+                            "weekend_start": status["weekend_start"],
+                            "weekend_end": status["weekend_end"],
+                            "updated_at": attempted_at,
+                            "attempted_at": attempted_at,
+                        },
+                    )
+                    success += 1
+
     if not due and not locally_finalized:
         return {"status": "skipped", "reason": f"{len(clans)} 个部落状态无需刷新"}
     if not success and failed and not locally_finalized:
@@ -1262,7 +1541,9 @@ def _run_capital_raid_status(force: bool = False, now: datetime | None = None) -
     return {"status": "success", "reason": "，".join(details)}
 
 
-def _run_capital_member_stats(force: bool = False, now: datetime | None = None) -> dict:
+def _run_capital_member_stats(
+    force: bool = False, now: datetime | None = None, *, db=None,
+) -> dict:
     """每周二抓取最近已结束突袭周末；失败时周三仍可按 6 小时间隔重试。"""
     from modules.coc_sync.official.mapper import normalize_tag
     from modules.coc_sync.service import CocSyncService
@@ -1272,71 +1553,86 @@ def _run_capital_member_stats(force: bool = False, now: datetime | None = None) 
     if not force and not _capital_window_open(local_now):
         return {"status": "skipped", "reason": "不在周二03:00至周三的都城统计窗口"}
 
-    db = Database(config.DB_PATH)
     week_start = (local_now - timedelta(days=local_now.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
     success_marker = week_start.replace(hour=3).astimezone(timezone.utc).isoformat(timespec="seconds")
-    if not force:
-        row = db.conn.execute(
-            "SELECT MAX(fetched_at) AS fetched_at FROM capital_raid_member_results"
-        ).fetchone()
-        if row and row["fetched_at"] and row["fetched_at"] >= success_marker:
-            db.close()
-            return {"status": "skipped", "reason": "本周都城成员统计已完成"}
-
-    service = CocSyncService()
     fetched_at = current.astimezone(timezone.utc).isoformat(timespec="seconds")
     success = 0
     failed = 0
-    written = 0
-    for clan in config.CLANS:
-        if not clan.get("enabled", True):
-            continue
-        clan_tag = normalize_tag(clan.get("tag"))
-        try:
-            seasons = service.fetch_capital_raid_seasons(clan_tag, limit=8)
-        except Exception as exc:  # noqa: BLE001 - 单部落失败隔离
-            failed += 1
-            print(f"[warn] 都城统计 {clan_tag} 同步失败：{exc}", file=sys.stderr)
-            continue
-        success += 1
-        for season in seasons:
-            state = str(season.get("state") or "").lower()
-            if state and state != "ended":
+    upsert_rows = []
+    with _task_database(db) as active_db:
+        if not force:
+            with active_db.transaction(write=False):
+                row = row_to_dict(execute_sql(
+                    active_db.conn,
+                    "SELECT MAX(fetched_at) AS fetched_at FROM capital_raid_member_results",
+                ).fetchone())
+            if row and row["fetched_at"] and row["fetched_at"] >= success_marker:
+                return {"status": "skipped", "reason": "本周都城成员统计已完成"}
+
+        service = CocSyncService()
+        for clan in config.CLANS:
+            if not clan.get("enabled", True):
                 continue
-            start_time = season.get("startTime")
-            if not start_time:
+            clan_tag = normalize_tag(clan.get("tag"))
+            try:
+                seasons = service.fetch_capital_raid_seasons(clan_tag, limit=8)
+            except Exception as exc:  # noqa: BLE001 - 单部落失败隔离
+                failed += 1
+                print(f"[warn] 都城统计 {clan_tag} 同步失败：{exc}", file=sys.stderr)
                 continue
-            for member in season.get("members") or []:
-                player_tag = normalize_tag(member.get("tag"))
-                if not player_tag:
+            success += 1
+            for season in seasons:
+                state = str(season.get("state") or "").lower()
+                if state and state != "ended":
                     continue
-                db.conn.execute(
-                    """INSERT INTO capital_raid_member_results
-                       (clan_tag, start_time, end_time, player_tag, player_name,
-                        attack_limit, bonus_attack_limit, attacks,
-                        capital_resources_looted, fetched_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(clan_tag, start_time, player_tag) DO UPDATE SET
-                           end_time = excluded.end_time,
-                           player_name = excluded.player_name,
-                           attack_limit = excluded.attack_limit,
-                           bonus_attack_limit = excluded.bonus_attack_limit,
-                           attacks = excluded.attacks,
-                           capital_resources_looted = excluded.capital_resources_looted,
-                           fetched_at = excluded.fetched_at""",
-                    (
-                        clan_tag, start_time, season.get("endTime"), player_tag,
-                        member.get("name"), int(member.get("attackLimit") or 0),
-                        int(member.get("bonusAttackLimit") or 0),
-                        int(member.get("attacks") or 0),
-                        int(member.get("capitalResourcesLooted") or 0), fetched_at,
-                    ),
-                )
-                written += 1
-    db.conn.commit()
-    db.close()
+                start_time = season.get("startTime")
+                if not start_time:
+                    continue
+                for member in season.get("members") or []:
+                    player_tag = normalize_tag(member.get("tag"))
+                    if not player_tag:
+                        continue
+                    upsert_rows.append({
+                        "clan_tag": clan_tag,
+                        "start_time": start_time,
+                        "end_time": season.get("endTime"),
+                        "player_tag": player_tag,
+                        "player_name": member.get("name"),
+                        "attack_limit": int(member.get("attackLimit") or 0),
+                        "bonus_attack_limit": int(member.get("bonusAttackLimit") or 0),
+                        "attacks": int(member.get("attacks") or 0),
+                        "capital_resources_looted": int(
+                            member.get("capitalResourcesLooted") or 0
+                        ),
+                        "fetched_at": fetched_at,
+                    })
+
+        if upsert_rows:
+            with active_db.transaction():
+                for values in upsert_rows:
+                    execute_sql(
+                        active_db.conn,
+                        """INSERT INTO capital_raid_member_results
+                           (clan_tag, start_time, end_time, player_tag, player_name,
+                            attack_limit, bonus_attack_limit, attacks,
+                            capital_resources_looted, fetched_at)
+                           VALUES (:clan_tag, :start_time, :end_time, :player_tag,
+                                   :player_name, :attack_limit, :bonus_attack_limit,
+                                   :attacks, :capital_resources_looted, :fetched_at)
+                           ON CONFLICT(clan_tag, start_time, player_tag) DO UPDATE SET
+                               end_time = excluded.end_time,
+                               player_name = excluded.player_name,
+                               attack_limit = excluded.attack_limit,
+                               bonus_attack_limit = excluded.bonus_attack_limit,
+                               attacks = excluded.attacks,
+                               capital_resources_looted = excluded.capital_resources_looted,
+                               fetched_at = excluded.fetched_at""",
+                        values,
+                    )
+
+    written = len(upsert_rows)
     if not success and failed:
         return {"status": "failed", "reason": f"全部 {failed} 个部落都城统计失败"}
     suffix = f"，失败部落 {failed}" if failed else ""
@@ -1362,7 +1658,9 @@ def _previous_period(local_now: datetime) -> str:
     return (first - timedelta(days=1)).strftime("%Y-%m")
 
 
-def _run_clan_games_stats(force: bool = False, now: datetime | None = None) -> dict:
+def _run_clan_games_stats(
+    force: bool = False, now: datetime | None = None, *, db=None,
+) -> dict:
     """每月29日保存竞赛累计成就快照并与上期基准做差。"""
     from modules.coc_sync.official.mapper import map_player, normalize_tag
     from modules.coc_sync.service import CocSyncService
@@ -1379,63 +1677,93 @@ def _run_clan_games_stats(force: bool = False, now: datetime | None = None) -> d
     baseline_only = force and not in_result_window
     period = _previous_period(local_now) if baseline_only else local_now.strftime("%Y-%m")
     fetched_at = current.astimezone(timezone.utc).isoformat(timespec="seconds")
-    db = Database(config.DB_PATH)
-    repo = PlayerRepository(db.conn)
-    members = db.conn.execute(
-        "SELECT player_tag FROM accounts WHERE membership_status = 'member' ORDER BY player_tag"
-    ).fetchall()
-    if not force:
-        done = db.conn.execute(
-            "SELECT COUNT(*) AS count FROM clan_games_member_snapshots WHERE period = ?",
-            (period,),
-        ).fetchone()["count"]
-        if members and done >= len(members):
-            db.close()
-            return {"status": "skipped", "reason": f"{period} 竞赛成员统计已完成"}
-
-    player_service = PlayerService(repo, db.transaction)
-    service = CocSyncService()
     success = 0
     failed = 0
-    for row in members:
-        player_tag = row["player_tag"]
-        try:
-            player = service.fetch_player(player_tag)
-            player_service.update_from_coc(map_player(player, set(config.ALLIANCE_CLAN_TAGS)))
-            cumulative = _achievement_value(player, "Games Champion")
-            previous = db.conn.execute(
-                """SELECT cumulative_value FROM clan_games_member_snapshots
-                   WHERE player_tag = ? AND period < ? ORDER BY period DESC LIMIT 1""",
-                (player_tag, period),
-            ).fetchone()
-            complete = previous is not None and cumulative >= int(previous["cumulative_value"] or 0)
-            points = cumulative - int(previous["cumulative_value"] or 0) if complete else None
-            db.conn.execute(
-                """INSERT INTO clan_games_member_snapshots
-                   (period, player_tag, player_name, clan_tag, cumulative_value,
-                    points, complete, fetched_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(period, player_tag) DO UPDATE SET
-                       player_name = excluded.player_name,
-                       clan_tag = excluded.clan_tag,
-                       cumulative_value = excluded.cumulative_value,
-                       points = excluded.points,
-                       complete = excluded.complete,
-                       fetched_at = excluded.fetched_at""",
-                (
-                    period, player_tag, player.get("name"),
-                    normalize_tag((player.get("clan") or {}).get("tag")), cumulative,
-                    points, int(complete), fetched_at,
-                ),
-            )
-            db.conn.commit()
-            success += 1
-        except Exception as exc:  # noqa: BLE001 - 单玩家失败隔离
-            failed += 1
-            print(f"[warn] 竞赛统计 {player_tag} 同步失败：{exc}", file=sys.stderr)
-        if PLAYER_DETAIL_REQUEST_DELAY_SECONDS:
-            time.sleep(PLAYER_DETAIL_REQUEST_DELAY_SECONDS)
-    db.close()
+    with _task_database(db) as active_db:
+        with active_db.transaction(write=False):
+            members = [
+                row_to_dict(row)
+                for row in execute_sql(
+                    active_db.conn,
+                    """SELECT player_tag FROM accounts
+                       WHERE membership_status = 'member' ORDER BY player_tag""",
+                ).fetchall()
+            ]
+            if not force:
+                done = row_to_dict(execute_sql(
+                    active_db.conn,
+                    """SELECT COUNT(*) AS count FROM clan_games_member_snapshots
+                       WHERE period = :period""",
+                    {"period": period},
+                ).fetchone())["count"]
+                if members and done >= len(members):
+                    return {
+                        "status": "skipped",
+                        "reason": f"{period} 竞赛成员统计已完成",
+                    }
+
+            previous_by_tag = {}
+            previous_rows = execute_sql(
+                active_db.conn,
+                """SELECT player_tag, cumulative_value
+                   FROM clan_games_member_snapshots
+                   WHERE period < :period
+                   ORDER BY period DESC""",
+                {"period": period},
+            ).fetchall()
+            for raw_row in previous_rows:
+                previous = row_to_dict(raw_row)
+                previous_by_tag.setdefault(previous["player_tag"], previous)
+
+        player_service = PlayerService(
+            PlayerRepository(active_db.conn), active_db.transaction,
+        )
+        service = CocSyncService()
+        for row in members:
+            player_tag = row["player_tag"]
+            try:
+                player = service.fetch_player(player_tag)
+                player_service.update_from_coc(map_player(player, set(config.ALLIANCE_CLAN_TAGS)))
+                cumulative = _achievement_value(player, "Games Champion")
+                previous = previous_by_tag.get(player_tag)
+                complete = (
+                    previous is not None
+                    and cumulative >= int(previous["cumulative_value"] or 0)
+                )
+                points = cumulative - int(previous["cumulative_value"] or 0) if complete else None
+                with active_db.transaction():
+                    execute_sql(
+                        active_db.conn,
+                        """INSERT INTO clan_games_member_snapshots
+                           (period, player_tag, player_name, clan_tag, cumulative_value,
+                            points, complete, fetched_at)
+                           VALUES (:period, :player_tag, :player_name, :clan_tag,
+                                   :cumulative_value, :points, :complete, :fetched_at)
+                           ON CONFLICT(period, player_tag) DO UPDATE SET
+                               player_name = excluded.player_name,
+                               clan_tag = excluded.clan_tag,
+                               cumulative_value = excluded.cumulative_value,
+                               points = excluded.points,
+                               complete = excluded.complete,
+                               fetched_at = excluded.fetched_at""",
+                        {
+                            "period": period,
+                            "player_tag": player_tag,
+                            "player_name": player.get("name"),
+                            "clan_tag": normalize_tag((player.get("clan") or {}).get("tag")),
+                            "cumulative_value": cumulative,
+                            "points": points,
+                            "complete": int(complete),
+                            "fetched_at": fetched_at,
+                        },
+                    )
+                success += 1
+            except Exception as exc:  # noqa: BLE001 - 单玩家失败隔离
+                failed += 1
+                print(f"[warn] 竞赛统计 {player_tag} 同步失败：{exc}", file=sys.stderr)
+            if PLAYER_DETAIL_REQUEST_DELAY_SECONDS:
+                time.sleep(PLAYER_DETAIL_REQUEST_DELAY_SECONDS)
+
     if not success and failed:
         return {"status": "failed", "reason": f"全部 {failed} 名玩家竞赛统计失败"}
     suffix = f"，失败 {failed}" if failed else ""
@@ -1443,18 +1771,31 @@ def _run_clan_games_stats(force: bool = False, now: datetime | None = None) -> d
     return {"status": "success", "reason": f"{period} {action} {success}{suffix}"}
 
 
-def _run_member_combat_stats() -> dict:
+def _run_member_combat_stats(db=None) -> dict:
     """补齐历史档案的逐玩家事实；成员摘要在 API 查询时实时派生。"""
     from modules.player.member_stats import materialize_cached_war_facts
 
-    db = Database(config.DB_PATH)
-    count = materialize_cached_war_facts(db.conn)
-    db.conn.commit()
-    db.close()
+    with _task_database(db) as active_db:
+        with active_db.transaction():
+            count = materialize_cached_war_facts(active_db.conn)
     return {"status": "success", "reason": f"物化 {count} 场普通战玩家事实"}
 
 
-def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
+def _run_cwl_assembly(
+    force: bool = False,
+    now: datetime | None = None,
+    *,
+    db=None,
+) -> dict:
+    with _task_database(db) as active_db:
+        return _run_cwl_assembly_with_database(active_db, force=force, now=now)
+
+
+def _run_cwl_assembly_with_database(
+    db,
+    force: bool = False,
+    now: datetime | None = None,
+) -> dict:
     """生成正式名单月度快照，并按部落刷新集结检查缓存。"""
     from modules.coc_sync.cwl_assembly import (
         compare_roster_members,
@@ -1474,35 +1815,33 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
     if not force and local_now < window_start:
         return {"status": "skipped", "reason": f"{period} 集结检查将在 1 日 14:00 开始"}
 
-    db = Database(config.DB_PATH)
-    teams = [dict(row) for row in db.conn.execute(
-        """SELECT period, team_index, team_alias, team_name, clan_tag,
-                  category, member_count, league_level, leader
-           FROM league_teams
-           WHERE period = ? AND category IN ('combat', 'shell')
-           ORDER BY team_index""",
-        (period,),
-    ).fetchall()]
+    with db.transaction(write=False):
+        teams = [row_to_dict(row) for row in execute_sql(
+            db.conn,
+            """SELECT period, team_index, team_alias, team_name, clan_tag,
+                      category, member_count, league_level, leader
+               FROM league_teams
+               WHERE period = :period AND category IN ('combat', 'shell')
+               ORDER BY team_index""",
+            {"period": period},
+        ).fetchall()]
+        snapshot = row_to_dict(execute_sql(
+            db.conn,
+            "SELECT * FROM cwl_roster_snapshots WHERE period = :period AND is_active = 1",
+            {"period": period},
+        ).fetchone())
     if not teams:
-        db.close()
         return {"status": "skipped", "reason": f"{period} 无 league_teams 联赛队伍"}
 
     attempted_at = local_now.astimezone(timezone.utc).isoformat(timespec="seconds")
-    snapshot_row = db.conn.execute(
-        "SELECT * FROM cwl_roster_snapshots WHERE period = ? AND is_active = 1",
-        (period,),
-    ).fetchone()
-    snapshot = dict(snapshot_row) if snapshot_row else None
 
     if not force and local_now >= window_end and snapshot is None:
-        db.close()
         return {"status": "skipped", "reason": f"{period} 集结窗口已结束且没有正式名单快照"}
 
     if snapshot is None or force:
         source_sheet = published_sheet_name(period)
         file_id = os.environ.get("PUBLISH_DOC_FILE_ID", "").strip()
         if not file_id:
-            db.close()
             return {"status": "failed", "reason": "未配置 PUBLISH_DOC_FILE_ID"}
         try:
             rows = TencentDocAdapter().read_sheet(file_id, source_sheet)
@@ -1518,57 +1857,63 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
                         team["leader_name"] = str(profile.get("leader_name") or "").strip()
                     except Exception:  # noqa: BLE001 - 抬头补充失败不应阻断正式成员快照
                         pass
-            content_hash = roster_content_hash(roster)
-            previous_roster = None
-            if snapshot is not None:
-                try:
-                    previous_roster = json.loads(snapshot["data_json"])
-                except (KeyError, TypeError, json.JSONDecodeError):
-                    previous_roster = None
-            preserve_assembly = (
-                previous_roster is not None
-                and roster_membership_signature(previous_roster)
-                == roster_membership_signature(roster)
-            )
-            next_revision = db.conn.execute(
-                "SELECT COALESCE(MAX(revision), 0) + 1 FROM cwl_roster_snapshots WHERE period = ?",
-                (period,),
-            ).fetchone()[0]
-            with db.conn:
-                db.conn.execute(
-                    "UPDATE cwl_roster_snapshots SET is_active = 0 WHERE period = ? AND is_active = 1",
-                    (period,),
-                )
-                cursor = db.conn.execute(
-                    """INSERT INTO cwl_roster_snapshots
-                       (period, revision, is_active, source_sheet, content_hash, data_json, created_at)
-                       VALUES (?, ?, 1, ?, ?, ?, ?)""",
-                    (
-                        period, next_revision, source_sheet, content_hash,
-                        json.dumps(roster, ensure_ascii=False), attempted_at,
-                    ),
-                )
-                if snapshot is not None:
-                    if preserve_assembly:
-                        # 已冻结的集结记录必须继续指向实际核对时的 revision；
-                        # 最新 active revision 仅供尚未冻结的队伍继续检查/展示。
-                        pass
-                    else:
-                        db.conn.execute("DELETE FROM cwl_assembly_cache WHERE period = ?", (period,))
-            snapshot = {
-                "id": cursor.lastrowid,
-                "period": period,
-                "revision": next_revision,
-                "data_json": json.dumps(roster, ensure_ascii=False),
-            }
         except Exception as exc:  # noqa: BLE001 - 失败不能写入半成品快照
-            db.close()
             return {"status": "failed", "reason": f"正式名单快照失败：{exc}"}
+
+        content_hash = roster_content_hash(roster)
+        previous_roster = None
+        if snapshot is not None:
+            try:
+                previous_roster = json.loads(snapshot["data_json"])
+            except (KeyError, TypeError, json.JSONDecodeError):
+                previous_roster = None
+        preserve_assembly = (
+            previous_roster is not None
+            and roster_membership_signature(previous_roster)
+            == roster_membership_signature(roster)
+        )
+        snapshot_payload = json.dumps(roster, ensure_ascii=False)
+        with db.transaction():
+            next_revision = row_to_dict(execute_sql(
+                db.conn,
+                """SELECT COALESCE(MAX(revision), 0) + 1 AS next_revision
+                   FROM cwl_roster_snapshots WHERE period = :period""",
+                {"period": period},
+            ).fetchone())["next_revision"]
+            execute_sql(
+                db.conn,
+                """UPDATE cwl_roster_snapshots SET is_active = 0
+                   WHERE period = :period AND is_active = 1""",
+                {"period": period},
+            )
+            snapshot_id = row_to_dict(execute_sql(
+                db.conn,
+                """INSERT INTO cwl_roster_snapshots
+                   (period, revision, is_active, source_sheet, content_hash, data_json, created_at)
+                   VALUES (:period, :revision, 1, :source_sheet, :content_hash, :data_json, :created_at)
+                   RETURNING id""",
+                {
+                    "period": period, "revision": next_revision,
+                    "source_sheet": source_sheet, "content_hash": content_hash,
+                    "data_json": snapshot_payload, "created_at": attempted_at,
+                },
+            ).fetchone())["id"]
+            if snapshot is not None and not preserve_assembly:
+                execute_sql(
+                    db.conn,
+                    "DELETE FROM cwl_assembly_cache WHERE period = :period",
+                    {"period": period},
+                )
+        snapshot = {
+            "id": snapshot_id,
+            "period": period,
+            "revision": next_revision,
+            "data_json": snapshot_payload,
+        }
 
     try:
         roster = json.loads(snapshot["data_json"])
     except (KeyError, TypeError, json.JSONDecodeError):
-        db.close()
         return {"status": "failed", "reason": "正式名单快照内容损坏"}
 
     # 截止时冻结尚未开启的部落；此后日常任务不再发外部请求。
@@ -1576,42 +1921,52 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
         changed = 0
         for team in roster.get("teams", []):
             clan_tag = normalize_tag(team.get("clan_tag"))
-            existing = db.conn.execute(
-                "SELECT locked_at FROM cwl_assembly_cache WHERE period = ? AND clan_tag = ?",
-                (period, clan_tag),
-            ).fetchone()
+            with db.transaction(write=False):
+                existing = row_to_dict(execute_sql(
+                    db.conn,
+                    "SELECT locked_at FROM cwl_assembly_cache "
+                    "WHERE period = :period AND clan_tag = :clan_tag",
+                    {"period": period, "clan_tag": clan_tag},
+                ).fetchone())
             if existing and existing["locked_at"]:
                 continue
-            db.conn.execute(
-                """INSERT INTO cwl_assembly_cache
-                   (period, clan_tag, roster_snapshot_id, team_index, team_alias,
-                    team_name, category, status, data_json, error, updated_at,
-                    attempted_at, locked_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'cutoff', NULL, NULL, NULL, ?, ?)
-                   ON CONFLICT(period, clan_tag) DO UPDATE SET
-                       status = 'cutoff',
-                       attempted_at = excluded.attempted_at,
-                       locked_at = excluded.locked_at""",
-                (
-                    period, clan_tag, snapshot["id"], team.get("team_index"),
-                    team.get("team_alias") or clan_tag, team.get("team_name"),
-                    team.get("category") or "combat", attempted_at, attempted_at,
-                ),
-            )
+            with db.transaction():
+                execute_sql(
+                    db.conn,
+                    """INSERT INTO cwl_assembly_cache
+                       (period, clan_tag, roster_snapshot_id, team_index, team_alias,
+                        team_name, category, status, data_json, error, updated_at,
+                        attempted_at, locked_at)
+                       VALUES (:period, :clan_tag, :snapshot_id, :team_index, :team_alias,
+                               :team_name, :category, 'cutoff', NULL, NULL, NULL,
+                               :attempted_at, :locked_at)
+                       ON CONFLICT(period, clan_tag) DO UPDATE SET
+                           status = 'cutoff',
+                           attempted_at = excluded.attempted_at,
+                           locked_at = excluded.locked_at""",
+                    {
+                        "period": period, "clan_tag": clan_tag,
+                        "snapshot_id": snapshot["id"], "team_index": team.get("team_index"),
+                        "team_alias": team.get("team_alias") or clan_tag,
+                        "team_name": team.get("team_name"),
+                        "category": team.get("category") or "combat",
+                        "attempted_at": attempted_at, "locked_at": attempted_at,
+                    },
+                )
             changed += 1
-        db.conn.commit()
-        db.close()
         return {"status": "skipped", "reason": f"{period} 集结窗口已结束，冻结 {changed} 个部落"}
 
     service = CocSyncService()
     success = failed = locked = skipped = 0
     for team in roster.get("teams", []):
         clan_tag = normalize_tag(team.get("clan_tag"))
-        cached_row = db.conn.execute(
-            "SELECT * FROM cwl_assembly_cache WHERE period = ? AND clan_tag = ?",
-            (period, clan_tag),
-        ).fetchone()
-        cached = dict(cached_row) if cached_row else None
+        with db.transaction(write=False):
+            cached = row_to_dict(execute_sql(
+                db.conn,
+                "SELECT * FROM cwl_assembly_cache "
+                "WHERE period = :period AND clan_tag = :clan_tag",
+                {"period": period, "clan_tag": clan_tag},
+            ).fetchone())
         if cached and cached.get("locked_at"):
             skipped += 1
             continue
@@ -1625,27 +1980,38 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
             )
         except Exception as exc:  # noqa: BLE001 - 单部落失败隔离并保留成功缓存
             failed += 1
-            if cached:
-                db.conn.execute(
-                    """UPDATE cwl_assembly_cache
-                       SET error = ?, attempted_at = ?
-                       WHERE period = ? AND clan_tag = ?""",
-                    (str(exc), attempted_at, period, clan_tag),
-                )
-            else:
-                db.conn.execute(
-                    """INSERT INTO cwl_assembly_cache
-                       (period, clan_tag, roster_snapshot_id, team_index, team_alias,
-                        team_name, category, status, data_json, error, updated_at,
-                        attempted_at, locked_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'error', NULL, ?, NULL, ?, NULL)""",
-                    (
-                        period, clan_tag, snapshot["id"], team.get("team_index"),
-                        team.get("team_alias") or clan_tag, team.get("team_name"),
-                        team.get("category") or "combat", str(exc), attempted_at,
-                    ),
-                )
-            db.conn.commit()
+            with db.transaction():
+                if cached:
+                    execute_sql(
+                        db.conn,
+                        """UPDATE cwl_assembly_cache
+                           SET error = :error, attempted_at = :attempted_at
+                           WHERE period = :period AND clan_tag = :clan_tag""",
+                        {
+                            "error": str(exc), "attempted_at": attempted_at,
+                            "period": period, "clan_tag": clan_tag,
+                        },
+                    )
+                else:
+                    execute_sql(
+                        db.conn,
+                        """INSERT INTO cwl_assembly_cache
+                           (period, clan_tag, roster_snapshot_id, team_index, team_alias,
+                            team_name, category, status, data_json, error, updated_at,
+                            attempted_at, locked_at)
+                           VALUES (:period, :clan_tag, :snapshot_id, :team_index,
+                                   :team_alias, :team_name, :category, 'error', NULL,
+                                   :error, NULL, :attempted_at, NULL)""",
+                        {
+                            "period": period, "clan_tag": clan_tag,
+                            "snapshot_id": snapshot["id"],
+                            "team_index": team.get("team_index"),
+                            "team_alias": team.get("team_alias") or clan_tag,
+                            "team_name": team.get("team_name"),
+                            "category": team.get("category") or "combat",
+                            "error": str(exc), "attempted_at": attempted_at,
+                        },
+                    )
             continue
 
         status = "checking"
@@ -1661,36 +2027,43 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
             group_error = f"联赛开启状态查询失败：{exc}"
 
         payload = {**team, **comparison}
-        db.conn.execute(
-            """INSERT INTO cwl_assembly_cache
-               (period, clan_tag, roster_snapshot_id, team_index, team_alias,
-                team_name, category, status, data_json, error, updated_at,
-                attempted_at, locked_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(period, clan_tag) DO UPDATE SET
-                   roster_snapshot_id = excluded.roster_snapshot_id,
-                   team_index = excluded.team_index,
-                   team_alias = excluded.team_alias,
-                   team_name = excluded.team_name,
-                   category = excluded.category,
-                   status = excluded.status,
-                   data_json = excluded.data_json,
-                   error = excluded.error,
-                   updated_at = excluded.updated_at,
-                   attempted_at = excluded.attempted_at,
-                   locked_at = excluded.locked_at""",
-            (
-                period, clan_tag, snapshot["id"], team.get("team_index"),
-                team.get("team_alias") or clan_tag, team.get("team_name"),
-                team.get("category") or "combat", status,
-                json.dumps(payload, ensure_ascii=False), group_error,
-                attempted_at, attempted_at, locked_at,
-            ),
-        )
-        db.conn.commit()
+        with db.transaction():
+            execute_sql(
+                db.conn,
+                """INSERT INTO cwl_assembly_cache
+                   (period, clan_tag, roster_snapshot_id, team_index, team_alias,
+                    team_name, category, status, data_json, error, updated_at,
+                    attempted_at, locked_at)
+                   VALUES (:period, :clan_tag, :snapshot_id, :team_index, :team_alias,
+                           :team_name, :category, :status, :data_json, :error,
+                           :updated_at, :attempted_at, :locked_at)
+                   ON CONFLICT(period, clan_tag) DO UPDATE SET
+                       roster_snapshot_id = excluded.roster_snapshot_id,
+                       team_index = excluded.team_index,
+                       team_alias = excluded.team_alias,
+                       team_name = excluded.team_name,
+                       category = excluded.category,
+                       status = excluded.status,
+                       data_json = excluded.data_json,
+                       error = excluded.error,
+                       updated_at = excluded.updated_at,
+                       attempted_at = excluded.attempted_at,
+                       locked_at = excluded.locked_at""",
+                {
+                    "period": period, "clan_tag": clan_tag,
+                    "snapshot_id": snapshot["id"],
+                    "team_index": team.get("team_index"),
+                    "team_alias": team.get("team_alias") or clan_tag,
+                    "team_name": team.get("team_name"),
+                    "category": team.get("category") or "combat",
+                    "status": status,
+                    "data_json": json.dumps(payload, ensure_ascii=False),
+                    "error": group_error, "updated_at": attempted_at,
+                    "attempted_at": attempted_at, "locked_at": locked_at,
+                },
+            )
         success += 1
 
-    db.close()
     if not success and failed:
         return {"status": "failed", "reason": f"全部 {failed} 个待检查部落同步失败"}
     suffix = f"，失败 {failed}" if failed else ""
@@ -1701,28 +2074,22 @@ def _run_cwl_assembly(force: bool = False, now: datetime | None = None) -> dict:
     return {"status": "success", "reason": f"检查 {success} 个联赛部落{suffix}"}
 
 
-def _run_cwl(force: bool = False) -> dict:
+def _run_cwl(force: bool = False, *, db=None) -> dict:
     """只从已完整的本地 CWL 原始档案重建 league_results。"""
     today = datetime.now(BUSINESS_TZ)
     if not force and today.day != 12:
         return {"status": "skipped", "reason": f"非12号（今天{today.day}号），跳过"}
     period = today.strftime("%Y-%m")
-    db = Database(config.DB_PATH)
-    teams = [dict(row) for row in db.conn.execute(
-        """SELECT period, team_index, team_alias, team_name, clan_tag,
-                  category, member_count, league_level
-           FROM league_teams WHERE period = ? AND category IN ('combat', 'shell')
-           ORDER BY team_index""",
-        (period,),
-    ).fetchall()]
-    if not teams:
-        db.close()
-        return {"status": "skipped", "reason": f"{period} 无 league_teams 联赛队伍"}
-    complete, written = _refresh_cwl_projections(
-        db, teams, period, today.astimezone(timezone.utc).isoformat(timespec="seconds"),
-    )
-    db.conn.commit()
-    db.close()
+    with _task_database(db) as active_db:
+        with active_db.transaction(write=False):
+            teams = _cwl_live_teams_for_period(active_db, period)
+        if not teams:
+            return {"status": "skipped", "reason": f"{period} 无 league_teams 联赛队伍"}
+        with active_db.transaction():
+            complete, written = _refresh_cwl_projections(
+                active_db, teams, period,
+                today.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            )
     if not complete:
         return {"status": "skipped", "reason": f"{period} 尚无完整 CWL 原始档案"}
     return {"status": "success", "reason": f"{period} 完整分组 {complete}，重建 {written} 条战绩投影"}
@@ -1759,7 +2126,7 @@ def _run_war_layout() -> dict:
     return {**result, "reason": reason}
 
 
-def _run_sync_shadow_plan() -> dict:
+def _run_sync_shadow_plan(db=None) -> dict:
     """Build M4 shadow tasks from local subscriptions without external I/O."""
     from modules.sync_queue.planner import ShadowSyncPlanner, format_planner_reason
 
@@ -1768,11 +2135,8 @@ def _run_sync_shadow_plan() -> dict:
             "status": "skipped",
             "reason": "已有 live 资源类型，请使用 sync_queue_plan 避免回滚目标模式",
         }
-    db = Database(config.DB_PATH)
-    try:
-        result = ShadowSyncPlanner(db.conn, db.transaction).run()
-    finally:
-        db.close()
+    with _task_database(db) as active_db:
+        result = ShadowSyncPlanner(active_db.conn, active_db.transaction).run()
     return {
         "status": "success",
         "reason": format_planner_reason(result),
@@ -1780,18 +2144,15 @@ def _run_sync_shadow_plan() -> dict:
     }
 
 
-def _run_sync_queue_plan() -> dict:
+def _run_sync_queue_plan(db=None) -> dict:
     """Reconcile all targets and create live/shadow tasks by cut-over type."""
     from modules.sync_queue.config import active_live_resource_types
     from modules.sync_queue.planner import SyncPlanner, format_planner_reason
 
-    db = Database(config.DB_PATH)
-    try:
-        result = SyncPlanner(db.conn, db.transaction).run(
+    with _task_database(db) as active_db:
+        result = SyncPlanner(active_db.conn, active_db.transaction).run(
             live_resource_types=active_live_resource_types(),
         )
-    finally:
-        db.close()
     return {
         "status": "success",
         "reason": format_planner_reason(result),
@@ -1808,64 +2169,76 @@ JOBS = {
         "name": "当前部落战",
         "interval": 2,
         "run": _run_current_wars,
+        "use_scheduler_db": True,
     },
     "cwl_live": {
         "name": "CWL实时看板",
         "interval": 2,
         "run": _run_cwl_live,
+        "use_scheduler_db": True,
     },
     "cwl_assembly": {
         "name": "CWL集结检查",
         "interval": 5,
         "run": _run_cwl_assembly,
+        "use_scheduler_db": True,
     },
     "farm_stats": {
         "name": "互刷部落统计",
         "interval": 30,
         "run": _run_farm_stats,
+        "use_scheduler_db": True,
     },
     "farm_monitor": {
         "name": "互刷部落监控",
         "interval": 1,
         "run": _run_farm_monitor,
+        "use_scheduler_db": True,
     },
     "coc_sync": {
         "name": "COC玩家档案",
         "interval": 360,
         "run": _run_coc_sync,
+        "use_scheduler_db": True,
     },
     "player_details": {
         "name": "COC玩家详情",
         "interval": 1440,
         "include_in_all": False,
         "run": _run_player_details,
+        "use_scheduler_db": True,
     },
     "member_combat_stats": {
         "name": "成员战斗摘要",
         "interval": 1440,
         "run": _run_member_combat_stats,
+        "use_scheduler_db": True,
     },
     "capital_raid_status": {
         "name": "都城突袭状态",
         "interval": 10,
         "run": _run_capital_raid_status,
+        "use_scheduler_db": True,
     },
     "capital_member_stats": {
         "name": "都城成员贡献",
         "interval": 360,
         "include_in_all": False,
         "run": _run_capital_member_stats,
+        "use_scheduler_db": True,
     },
     "clan_games_stats": {
         "name": "竞赛成员贡献",
         "interval": 360,
         "include_in_all": False,
         "run": _run_clan_games_stats,
+        "use_scheduler_db": True,
     },
     "cwl": {
         "name": "CWL联赛战绩",
         "interval": 1440,
         "run": _run_cwl,
+        "use_scheduler_db": True,
     },
     "sync_shadow_plan": {
         "name": "M4同步影子规划",
@@ -1874,6 +2247,7 @@ JOBS = {
         in ("1", "true", "yes", "on"),
         "include_in_all": False,
         "run": _run_sync_shadow_plan,
+        "use_scheduler_db": True,
     },
     "sync_queue_plan": {
         "name": "M4同步队列规划",
@@ -1882,6 +2256,7 @@ JOBS = {
         in ("1", "true", "yes", "on"),
         "include_in_all": False,
         "run": _run_sync_queue_plan,
+        "use_scheduler_db": True,
     },
     "war_layout": {
         "name": "公众号阵型更新",
@@ -1900,50 +2275,113 @@ JOBS = {
 # 状态读写
 # ═══════════════════════════════════════════════════════════════════════
 
-def _open_db() -> Database:
-    db = Database(config.DB_PATH)
-    db.init_schema()
-    return db
+def _open_db():
+    """Create the Core engine; bootstrap the existing SQLite schema during transition.
+
+    PostgreSQL schema creation remains an explicit Alembic deployment step.  This
+    process does not fall back to the configured SQLite file when DATABASE_URL points
+    elsewhere.
+    """
+    database = CoreDatabase()
+    if not database._is_sqlite:
+        return database
+
+    validate_legacy_sqlite_target(config.DB_PATH, component="Scheduler")
+    database_path = database.engine.url.database
+    if database_path in {None, "", ":memory:"}:
+        database.dispose()
+        legacy = Database(":memory:")
+        legacy.init_schema()
+        return legacy
+
+    legacy = Database(database_path)
+    try:
+        legacy.init_schema()
+    except Exception:
+        legacy.close()
+        database.dispose()
+        raise
+    legacy.close()
+    return database
 
 
-def _ensure_rows(db: Database) -> None:
+@contextmanager
+def _opened_scheduler_session():
+    """Open a scoped database session for a CLI command or the scheduler loop."""
+    database = _open_db()
+    if isinstance(database, CoreDatabase):
+        try:
+            with database.session() as session:
+                yield session
+        finally:
+            database.dispose()
+        return
+
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+def _ensure_rows(db) -> None:
     """确保每个任务在 sync_jobs 中有一行（首次运行时补入）。"""
-    for job_id, job in JOBS.items():
-        next_run_at = _next_run_iso(job) if job.get("daily_at") else None
-        db.conn.execute(
-            """INSERT OR IGNORE INTO sync_jobs
-               (job_id, job_name, interval_min, enabled, next_run_at, last_status)
-               VALUES (?, ?, ?, ?, ?, 'never')""",
-            (job_id, job["name"], job["interval"], int(job.get("enabled_default", True)), next_run_at),
-        )
-        db.conn.execute(
-            "UPDATE sync_jobs SET job_name = ? WHERE job_id = ?",
-            (job["name"], job_id),
-        )
-    db.conn.commit()
+    with db.transaction():
+        for job_id, job in JOBS.items():
+            next_run_at = _next_run_iso(job) if job.get("daily_at") else None
+            execute_sql(
+                db.conn,
+                """INSERT INTO sync_jobs
+                   (job_id, job_name, interval_min, enabled, next_run_at, last_status)
+                   VALUES (:job_id, :job_name, :interval_min, :enabled, :next_run_at, 'never')
+                   ON CONFLICT(job_id) DO NOTHING""",
+                {
+                    "job_id": job_id, "job_name": job["name"],
+                    "interval_min": job["interval"],
+                    "enabled": int(job.get("enabled_default", True)),
+                    "next_run_at": next_run_at,
+                },
+            )
+            execute_sql(
+                db.conn,
+                "UPDATE sync_jobs SET job_name = :job_name WHERE job_id = :job_id",
+                {"job_name": job["name"], "job_id": job_id},
+            )
 
 
-def _get_row(db: Database, job_id: str) -> dict:
-    row = db.conn.execute(
-        "SELECT * FROM sync_jobs WHERE job_id = ?", (job_id,)
-    ).fetchone()
-    return dict(row) if row else {}
+def _get_row(db, job_id: str) -> dict:
+    with db.transaction(write=False):
+        row = execute_sql(
+            db.conn,
+            "SELECT * FROM sync_jobs WHERE job_id = :job_id",
+            {"job_id": job_id},
+        ).fetchone()
+    return row_to_dict(row) or {}
 
 
-def _update(db: Database, job_id: str, **fields) -> None:
+def _update(db, job_id: str, **fields) -> None:
     if not fields:
         return
-    sets = ", ".join(f"{k} = ?" for k in fields)
-    vals = list(fields.values()) + [job_id]
-    db.conn.execute(f"UPDATE sync_jobs SET {sets} WHERE job_id = ?", vals)
-    db.conn.commit()
+    allowed_fields = {
+        "enabled", "interval_min", "last_run_at", "next_run_at", "last_status",
+        "last_error", "last_duration",
+    }
+    unknown_fields = set(fields) - allowed_fields
+    if unknown_fields:
+        raise ValueError(f"不支持更新 sync_jobs 字段：{', '.join(sorted(unknown_fields))}")
+    sets = ", ".join(f"{field} = :{field}" for field in fields)
+    with db.transaction():
+        execute_sql(
+            db.conn,
+            f"UPDATE sync_jobs SET {sets} WHERE job_id = :job_id",
+            {**fields, "job_id": job_id},
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════
 # 核心：run_one + 主循环
 # ═══════════════════════════════════════════════════════════════════════
 
-def run_one(db: Database, job_id: str, force: bool = False) -> dict:
+def run_one(db, job_id: str, force: bool = False) -> dict:
     """执行单个任务并更新状态。返回执行结果 dict。"""
     job = JOBS[job_id]
     _update(db, job_id, last_status="running", last_error="")
@@ -1961,10 +2399,16 @@ def run_one(db: Database, job_id: str, force: bool = False) -> dict:
     with capture_external_requests(job_id) as request_capture:
         try:
             run_fn = job["run"]
-            if job_id in {
+            accepts_force = job_id in {
                 "current_wars", "cwl", "cwl_live", "cwl_assembly",
                 "capital_raid_status", "capital_member_stats", "clan_games_stats",
-            }:
+            }
+            if job.get("use_scheduler_db"):
+                if accepts_force:
+                    result = run_fn(force=force, db=db)
+                else:
+                    result = run_fn(db)
+            elif accepts_force:
                 result = run_fn(force=force)
             else:
                 result = run_fn()
@@ -2019,7 +2463,7 @@ def run_one(db: Database, job_id: str, force: bool = False) -> dict:
     return result
 
 
-def _maybe_prune_observability(db: Database) -> None:
+def _maybe_prune_observability(db) -> None:
     """每天清理一次旧观测明细；清理失败不影响调度。"""
     global _last_observability_prune_date
     today = datetime.now(timezone.utc).date().isoformat()
@@ -2036,19 +2480,17 @@ def _maybe_prune_observability(db: Database) -> None:
     _last_observability_prune_date = today
 
 
-def _increment(db: Database, job_id: str, failed: bool) -> None:
+def _increment(db, job_id: str, failed: bool) -> None:
     """累计运行次数（失败额外累计失败次数）。"""
-    if failed:
-        db.conn.execute(
-            "UPDATE sync_jobs SET run_count = run_count + 1, fail_count = fail_count + 1 WHERE job_id = ?",
-            (job_id,),
+    with db.transaction():
+        execute_sql(
+            db.conn,
+            """UPDATE sync_jobs
+               SET run_count = run_count + 1,
+                   fail_count = fail_count + :failed
+               WHERE job_id = :job_id""",
+            {"failed": int(failed), "job_id": job_id},
         )
-    else:
-        db.conn.execute(
-            "UPDATE sync_jobs SET run_count = run_count + 1 WHERE job_id = ?",
-            (job_id,),
-        )
-    db.conn.commit()
 
 
 def _parse_next_run_at(row: dict) -> float | None:
@@ -2074,42 +2516,42 @@ def _next_run_iso(job: dict, now: datetime | None = None) -> str:
 
 def loop() -> None:
     """常驻主循环。"""
-    db = _open_db()
-    _ensure_rows(db)
-    runtime_identity = capture_runtime_identity("scheduler")
-    try:
-        interrupted = interrupt_running_job_runs(
-            db.conn, interrupted_at=runtime_identity.started_at,
-            exclude_job_prefixes=("sync_worker:",),
-            transaction=db.transaction,
+    with _opened_scheduler_session() as db:
+        _ensure_rows(db)
+        runtime_identity = capture_runtime_identity("scheduler")
+        try:
+            interrupted = interrupt_running_job_runs(
+                db.conn, interrupted_at=runtime_identity.started_at,
+                exclude_job_prefixes=("sync_worker:",),
+                transaction=db.transaction,
+            )
+            if interrupted:
+                print(f"[{now_iso()}] 已收口上一进程遗留任务 {interrupted} 条")
+        except Exception as exc:  # noqa: BLE001 - 观测恢复失败不能阻断调度
+            print(f"[warn] 无法收口上一进程遗留任务: {exc}", file=sys.stderr)
+        record_service_runtime(
+            db.conn, runtime_identity, transaction=db.transaction,
         )
-        if interrupted:
-            print(f"[{now_iso()}] 已收口上一进程遗留任务 {interrupted} 条")
-    except Exception as exc:  # noqa: BLE001 - 观测恢复失败不能阻断调度
-        print(f"[warn] 无法收口上一进程遗留任务: {exc}", file=sys.stderr)
-    record_service_runtime(
-        db.conn, runtime_identity, transaction=db.transaction,
-    )
-    print(
-        f"[{now_iso()}] 调度器启动，轮询间隔 {POLL_SECONDS}s，"
-        f"版本 {runtime_identity.release_version}，提交 {runtime_identity.git_commit[:12]}"
-    )
-    while True:
-        _maybe_prune_observability(db)
-        touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
-        now_ts = datetime.now(timezone.utc).timestamp()
-        for job_id, job in JOBS.items():
-            row = _get_row(db, job_id)
-            if not row.get("enabled", 1):
-                continue
-            next_ts = _parse_next_run_at(row)
-            if next_ts is not None and now_ts < next_ts:
-                continue
-            result = run_one(db, job_id)
+        print(
+            f"[{now_iso()}] 调度器启动，轮询间隔 {POLL_SECONDS}s，"
+            f"版本 {runtime_identity.release_version}，提交 {runtime_identity.git_commit[:12]}"
+        )
+        while True:
+            _maybe_prune_observability(db)
             touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
-            print(f"[{now_iso()}] {job['name']}({job_id}): {result.get('status')} {result.get('reason', '')}")
-        touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
-        time.sleep(POLL_SECONDS)
+            now_ts = datetime.now(timezone.utc).timestamp()
+            for job_id, job in JOBS.items():
+                row = _get_row(db, job_id)
+                if not row.get("enabled", 1):
+                    continue
+                next_ts = _parse_next_run_at(row)
+                if next_ts is not None and now_ts < next_ts:
+                    continue
+                result = run_one(db, job_id)
+                touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
+                print(f"[{now_iso()}] {job['name']}({job_id}): {result.get('status')} {result.get('reason', '')}")
+            touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
+            time.sleep(POLL_SECONDS)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2117,71 +2559,67 @@ def loop() -> None:
 # ═══════════════════════════════════════════════════════════════════════
 
 def cmd_once(job_id: str, force: bool) -> None:
-    db = _open_db()
-    _ensure_rows(db)
-    targets = [jid for jid, job in JOBS.items() if job.get("include_in_all", True)] if job_id == "all" else [job_id]
-    for jid in targets:
-        if jid not in JOBS:
-            print(f"未知任务: {jid}", file=sys.stderr)
-            continue
-        # 手动执行 current_wars 的语义是立即全量刷新，不受状态限频影响。
-        result = run_one(db, jid, force=(force or jid == "current_wars"))
-        print(f"{JOBS[jid]['name']}({jid}): {result.get('status')} {result.get('reason', '')}")
-    db.close()
+    with _opened_scheduler_session() as db:
+        _ensure_rows(db)
+        targets = [jid for jid, job in JOBS.items() if job.get("include_in_all", True)] if job_id == "all" else [job_id]
+        for jid in targets:
+            if jid not in JOBS:
+                print(f"未知任务: {jid}", file=sys.stderr)
+                continue
+            # 手动执行 current_wars 的语义是立即全量刷新，不受状态限频影响。
+            result = run_one(db, jid, force=(force or jid == "current_wars"))
+            print(f"{JOBS[jid]['name']}({jid}): {result.get('status')} {result.get('reason', '')}")
 
 
 def cmd_list() -> None:
-    db = _open_db()
-    _ensure_rows(db)
-    rows = db.conn.execute("SELECT * FROM sync_jobs ORDER BY job_id").fetchall()
-    if not rows:
-        print("（无任务记录）")
-        db.close()
-        return
-    header = f"{'job_id':<12} {'job_name':<14} {'interval':>8} {'enabled':>7} {'status':<8} {'run':>5} {'fail':>5} {'duration':>8}  last_run_at"
-    print(header)
-    print("-" * len(header))
-    for r in rows:
-        print(
-            f"{r['job_id']:<12} {r['job_name'] or '':<14} "
-            f"{r['interval_min']:>8} {r['enabled']:>7} {r['last_status'] or 'never':<8} "
-            f"{r['run_count']:>5} {r['fail_count']:>5} "
-            f"{r['last_duration'] if r['last_duration'] is not None else '-':>8}  "
-            f"{r['last_run_at'] or '-'}"
-        )
-        if r["last_error"]:
-            print(f"  └─ error: {r['last_error']}")
-    db.close()
+    with _opened_scheduler_session() as db:
+        _ensure_rows(db)
+        with db.transaction(write=False):
+            rows = [row_to_dict(row) for row in execute_sql(
+                db.conn, "SELECT * FROM sync_jobs ORDER BY job_id",
+            ).fetchall()]
+        if not rows:
+            print("（无任务记录）")
+            return
+        header = f"{'job_id':<12} {'job_name':<14} {'interval':>8} {'enabled':>7} {'status':<8} {'run':>5} {'fail':>5} {'duration':>8}  last_run_at"
+        print(header)
+        print("-" * len(header))
+        for r in rows:
+            print(
+                f"{r['job_id']:<12} {r['job_name'] or '':<14} "
+                f"{r['interval_min']:>8} {r['enabled']:>7} {r['last_status'] or 'never':<8} "
+                f"{r['run_count']:>5} {r['fail_count']:>5} "
+                f"{r['last_duration'] if r['last_duration'] is not None else '-':>8}  "
+                f"{r['last_run_at'] or '-'}"
+            )
+            if r["last_error"]:
+                print(f"  └─ error: {r['last_error']}")
 
 
 def cmd_enable(job_id: str, enabled: bool) -> None:
-    db = _open_db()
-    _ensure_rows(db)
-    if job_id not in JOBS:
-        print(f"未知任务: {job_id}", file=sys.stderr)
-        db.close()
-        return
-    fields = {"enabled": 1 if enabled else 0}
-    if enabled and JOBS[job_id].get("daily_at"):
-        fields["next_run_at"] = _next_run_iso(JOBS[job_id])
-    _update(db, job_id, **fields)
-    print(f"{JOBS[job_id]['name']}({job_id}): {'已启用' if enabled else '已停用'}")
-    db.close()
+    with _opened_scheduler_session() as db:
+        _ensure_rows(db)
+        if job_id not in JOBS:
+            print(f"未知任务: {job_id}", file=sys.stderr)
+            return
+        fields = {"enabled": 1 if enabled else 0}
+        if enabled and JOBS[job_id].get("daily_at"):
+            fields["next_run_at"] = _next_run_iso(JOBS[job_id])
+        _update(db, job_id, **fields)
+        print(f"{JOBS[job_id]['name']}({job_id}): {'已启用' if enabled else '已停用'}")
 
 
 def cmd_set_interval(job_id: str, minutes: int) -> None:
     if minutes <= 0:
         print("间隔必须为正整数（分钟）", file=sys.stderr)
         return
-    db = _open_db()
-    _ensure_rows(db)
-    if job_id not in JOBS:
-        print(f"未知任务: {job_id}", file=sys.stderr)
-        db.close()
-        return
-    _update(db, job_id, interval_min=minutes)
-    print(f"{JOBS[job_id]['name']}({job_id}): 间隔已设为 {minutes} 分钟")
-    db.close()
+    with _opened_scheduler_session() as db:
+        _ensure_rows(db)
+        if job_id not in JOBS:
+            print(f"未知任务: {job_id}", file=sys.stderr)
+            return
+        _update(db, job_id, interval_min=minutes)
+        print(f"{JOBS[job_id]['name']}({job_id}): 间隔已设为 {minutes} 分钟")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2203,7 +2641,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-
     if args.list:
         cmd_list()
         return 0

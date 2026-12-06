@@ -1,16 +1,27 @@
 from datetime import datetime, timezone
+import os
+import uuid
 from urllib.error import HTTPError
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 
 from scripts.observability_report import build_report
 from scripts.scheduler import JOBS, _ensure_rows, run_one
 from modules.sync_queue.repository import SyncQueueRepository
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase
 from shared.observability import (
     capture_external_requests,
     finish_job_run,
     interrupt_running_job_runs,
     observe_external_request,
     prune_observability_history,
+    start_job_run,
     start_job_run,
 )
 
@@ -398,3 +409,91 @@ def test_report_distinguishes_interrupted_and_running_runs():
         "last_started_at": "2026-10-08T00:02:00+00:00",
     }]
     db.close()
+
+
+def test_report_runs_on_core_database_connection(tmp_path):
+    path = tmp_path / "observability-core.sqlite"
+    legacy = Database(str(path))
+    legacy.init_schema()
+    legacy.conn.execute(
+        "INSERT INTO sync_jobs (job_id, job_name) VALUES ('core_report', 'Core 报告')"
+    )
+    legacy.conn.commit()
+    legacy.close()
+
+    database = CoreDatabase(f"sqlite+pysqlite:///{path}")
+    try:
+        with database.session() as session:
+            start_job_run(
+                session.conn,
+                "core_report",
+                "2026-10-08T00:00:00+00:00",
+                transaction=session.transaction,
+            )
+            report = build_report(
+                session.conn,
+                hours=24,
+                now=datetime(2026, 10, 8, 1, tzinfo=timezone.utc),
+            )
+    finally:
+        database.dispose()
+
+    assert report["sync_queue"]["available"] is True
+    assert report["jobs"][0]["job_id"] == "core_report"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_POSTGRES_URL"),
+    reason="set TEST_POSTGRES_URL to a disposable local PostgreSQL database",
+)
+def test_report_runs_on_postgres_core_connection(monkeypatch):
+    from shared.db.core import CoreDatabase
+
+    url = make_url(os.environ["TEST_POSTGRES_URL"])
+    if url.host not in {"localhost", "127.0.0.1", "::1"}:
+        pytest.skip("observability integration test is restricted to local PostgreSQL")
+    if not (url.database or "").startswith(("test", "skytest")):
+        pytest.skip("use a disposable test_*/skytest database for observability checks")
+
+    schema = f"observability_{uuid.uuid4().hex[:12]}"
+    quoted_schema = f'"{schema}"'
+    monkeypatch.setenv("DATABASE_URL", os.environ["TEST_POSTGRES_URL"])
+    engine = create_engine(
+        url,
+        connect_args={"options": f"-csearch_path={schema}"},
+    )
+    database = None
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql(f"CREATE SCHEMA {quoted_schema}")
+            connection.commit()
+            connection.exec_driver_sql(f"SET search_path TO {quoted_schema}")
+            connection.commit()
+            migration_config = AlembicConfig(
+                str(Path(__file__).resolve().parents[1] / "alembic.ini")
+            )
+            migration_config.attributes["connection"] = connection
+            command.upgrade(migration_config, "head")
+            connection.commit()
+
+        database = CoreDatabase(engine=engine)
+        with database.session() as session:
+            start_job_run(
+                session.conn,
+                "postgres_report",
+                "2026-10-08T00:00:00+00:00",
+                transaction=session.transaction,
+            )
+            report = build_report(
+                session.conn,
+                hours=24,
+                now=datetime(2026, 10, 8, 1, tzinfo=timezone.utc),
+            )
+        assert report["jobs"][0]["job_id"] == "postgres_report"
+        assert report["sync_queue"]["available"] is True
+    finally:
+        if database is not None:
+            database.dispose()
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+        engine.dispose()

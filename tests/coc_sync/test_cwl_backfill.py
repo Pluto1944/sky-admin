@@ -234,15 +234,10 @@ def test_stored_cwl_archive_can_select_documented_season(monkeypatch, db):
 
 
 def test_run_can_prefer_archive_and_finish_dry_run(monkeypatch, capsys):
+    from contextlib import nullcontext
+
     class FakeDatabase:
-        def __init__(self, _path):
-            self.conn = None
-
-        def init_schema(self):
-            return None
-
-        def close(self):
-            return None
+        conn = None
 
     summary = {
         "clan_tag": "#AAA",
@@ -254,7 +249,10 @@ def test_run_can_prefer_archive_and_finish_dry_run(monkeypatch, capsys):
         "dashboard_status": "ended",
         "archive_season": "2026-09-02",
     }
-    monkeypatch.setattr("scripts.backfill_cwl_live.Database", FakeDatabase)
+    monkeypatch.setattr(
+        "scripts.backfill_cwl_live._opened_scheduler_session",
+        lambda: nullcontext(FakeDatabase()),
+    )
     monkeypatch.setattr("scripts.backfill_cwl_live._load_teams", lambda _db, _period: [_team()])
     monkeypatch.setattr(
         "scripts.backfill_cwl_live._build_from_stored_groups",
@@ -271,6 +269,140 @@ def test_run_can_prefer_archive_and_finish_dry_run(monkeypatch, capsys):
 def test_run_rejects_archive_season_from_other_month(capsys):
     assert run("2026-06", archive_season="2026-07") == 2
     assert "必须属于 period" in capsys.readouterr().err
+
+
+def test_apply_backfill_uses_postgres_database_url(monkeypatch):
+    import os
+    import uuid
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    from shared.db.core import CoreDatabase
+    from shared.db.sql import execute_sql
+
+    database_url = os.environ.get("TEST_POSTGRES_URL")
+    if not database_url:
+        pytest.skip("set TEST_POSTGRES_URL to run the CWL backfill PostgreSQL integration test")
+
+    parsed_url = make_url(database_url)
+    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+        pytest.skip("CWL backfill PostgreSQL integration test is restricted to local PostgreSQL")
+    if not (parsed_url.database or "").startswith(("test", "skytest")):
+        pytest.skip("use a disposable test_*/skytest database for PostgreSQL integration")
+
+    schema_name = f"cwl_backfill_{uuid.uuid4().hex[:12]}"
+    quoted_schema = f'"{schema_name}"'
+    base_engine = create_engine(database_url)
+    scoped_query = dict(parsed_url.query)
+    search_path_option = f"-csearch_path={schema_name}"
+    existing_options = scoped_query.get("options")
+    scoped_query["options"] = (
+        f"{existing_options} {search_path_option}"
+        if existing_options
+        else search_path_option
+    )
+    scoped_url = parsed_url.set(query=scoped_query)
+    engine = create_engine(scoped_url)
+    database = CoreDatabase(engine=engine)
+    try:
+        monkeypatch.setenv(
+            "DATABASE_URL", scoped_url.render_as_string(hide_password=False)
+        )
+        with base_engine.begin() as connection:
+            connection.exec_driver_sql(f"CREATE SCHEMA {quoted_schema}")
+
+        with engine.connect() as connection:
+            alembic_config = Config(
+                str(Path(__file__).resolve().parents[2] / "alembic.ini")
+            )
+            alembic_config.attributes["connection"] = connection
+            command.upgrade(alembic_config, "head")
+            connection.commit()
+
+        history = _history()
+        raw_wars = {war["tag"]: war for wars in history.values() for war in wars}
+        stored = {
+            "season": "2026-09",
+            "clans": [{"tag": tag} for tag in history],
+            "rounds": [
+                {"warTags": [raw_wars["#W1"], raw_wars["#W2"]]},
+                {"warTags": [raw_wars["#W3"], raw_wars["#W4"]]},
+                {"warTags": [raw_wars["#W5"], raw_wars["#W6"]]},
+            ],
+        }
+        monkeypatch.setattr(
+            "scripts.backfill_cwl_live.fetch_historical_cwl_groups",
+            lambda _tag, _period: [stored],
+        )
+
+        with database.transaction() as connection:
+            execute_sql(
+                connection,
+                "INSERT INTO accounts (player_tag, account_name) VALUES (:tag, :name)",
+                {"tag": "#AAA1", "name": "AAA成员"},
+            )
+            execute_sql(
+                connection,
+                """INSERT INTO league_teams
+                   (period, team_index, team_alias, team_name, clan_tag, category,
+                    member_count, league_level)
+                   VALUES (:period, :team_index, :team_alias, :team_name, :clan_tag,
+                           :category, :member_count, :league_level)""",
+                _team(),
+            )
+            execute_sql(
+                connection,
+                """INSERT INTO league_results
+                   (period, team_index, team_alias, clan_tag, category, player_tag,
+                    account_name, total_stars, attacks)
+                   VALUES (:period, :team_index, :team_alias, :clan_tag, :category,
+                           :player_tag, :account_name, :total_stars, :attacks)""",
+                {
+                    "period": "2026-09",
+                    "team_index": 0,
+                    "team_alias": "测试队",
+                    "clan_tag": "#AAA",
+                    "category": "combat",
+                    "player_tag": "#AAA1",
+                    "account_name": "AAA成员",
+                    "total_stars": 0,
+                    "attacks": 0,
+                },
+            )
+
+        assert run("2026-09", apply=True, prefer_archive=True) == 0
+
+        with database.connect() as connection:
+            group_count = execute_sql(
+                connection,
+                "SELECT COUNT(*) AS count FROM cwl_live_group_cache WHERE period = :period",
+                {"period": "2026-09"},
+            ).mappings().one()["count"]
+            war_count = execute_sql(
+                connection,
+                "SELECT COUNT(*) AS count FROM cwl_live_war_cache WHERE season = :season",
+                {"season": "2026-09"},
+            ).mappings().one()["count"]
+            projection = execute_sql(
+                connection,
+                """SELECT total_stars, attacks FROM league_results
+                   WHERE period = :period AND clan_tag = :clan_tag""",
+                {"period": "2026-09", "clan_tag": "#AAA"},
+            ).mappings().one()
+
+        assert group_count == 1
+        assert war_count == 6
+        assert (projection["total_stars"], projection["attacks"]) == (0, 0)
+    finally:
+        database.dispose()
+        engine.dispose()
+        with base_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+        base_engine.dispose()
 
 
 def test_fetch_historical_cwl_groups_accepts_month_and_dated_seasons(monkeypatch):

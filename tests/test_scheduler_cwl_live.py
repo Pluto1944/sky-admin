@@ -7,6 +7,7 @@ import modules.coc_sync.service as service_module
 from modules.coc_sync.cwl_live import normalize_cwl_group, normalize_cwl_war
 from scripts.scheduler import _cwl_live_teams_for_period, _cwl_war_refresh_due, _run_cwl_live
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase
 from tests.coc_sync.cwl_live_fixtures import league_group, league_war_one, team
 
 
@@ -124,6 +125,56 @@ def test_cwl_live_scheduler_writes_group_and_war_cache_incrementally(tmp_path, m
     assert json.loads(cached["data_json"])["season"] == "2026-09"
     assert cached["error"] == "模拟联赛组失败"
     db.close()
+
+
+def test_cwl_live_uses_injected_core_session_and_releases_reads_before_coc_calls(
+    tmp_path, monkeypatch,
+):
+    db_path = str(tmp_path / "cwl-live-core.sqlite3")
+    legacy_db = Database(db_path)
+    legacy_db.init_schema()
+    _seed_team(legacy_db)
+    legacy_db.close()
+
+    core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")
+    calls = []
+
+    class FakeService:
+        def fetch_cwl_group(self, selected_team):
+            calls.append(("group", session.conn.in_transaction()))
+            raw_group = league_group()
+            raw_group["season"] = "2026-09-01"
+            return normalize_cwl_group(
+                raw_group, selected_team, "2026-09-03T00:00:00+00:00"
+            )
+
+        def fetch_cwl_war(self, war_tag):
+            calls.append((war_tag, session.conn.in_transaction()))
+            return normalize_cwl_war(
+                league_war_one(state="warEnded"), war_tag, "2026-09-03T00:00:00+00:00"
+            )
+
+    monkeypatch.setattr(service_module, "CocSyncService", FakeService)
+    now = datetime(2026, 9, 3, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    try:
+        with core.session() as session:
+            result = _run_cwl_live(now=now, db=session)
+            assert not session.conn.in_transaction()
+
+        assert result["status"] == "success"
+        assert calls and all(in_transaction is False for _, in_transaction in calls)
+        verify_db = Database(db_path)
+        try:
+            assert verify_db.conn.execute(
+                "SELECT COUNT(*) FROM cwl_live_group_cache"
+            ).fetchone()[0] == 1
+            assert verify_db.conn.execute(
+                "SELECT COUNT(*) FROM cwl_live_war_cache"
+            ).fetchone()[0] == 2
+        finally:
+            verify_db.close()
+    finally:
+        core.dispose()
 
 
 def test_cwl_live_scheduler_skips_outside_month_window(tmp_path, monkeypatch):

@@ -26,7 +26,8 @@ from modules.sync_queue.handlers import (  # noqa: E402
     execute_resource_task,
 )
 from modules.sync_queue.repository import SyncQueueRepository  # noqa: E402
-from shared.db.connection import Database  # noqa: E402
+from shared.db.core import CoreDatabase, validate_legacy_sqlite_target  # noqa: E402
+from sqlalchemy.exc import OperationalError as SqlAlchemyOperationalError  # noqa: E402
 from shared.observability import (  # noqa: E402
     capture_external_requests,
     finish_job_run,
@@ -45,11 +46,14 @@ class TaskOutcome:
     events: list
 
 
-def _execute(task: dict) -> TaskOutcome:
+def _execute(task: dict, database: CoreDatabase) -> TaskOutcome:
     job_id = f"sync_worker:{task['resource_type']}"
     with capture_external_requests(job_id) as captured:
         try:
-            result = execute_resource_task(task["resource_type"], task["resource_key"])
+            with database.session() as db:
+                result = execute_resource_task(
+                    task["resource_type"], task["resource_key"], db=db,
+                )
             return TaskOutcome(result=result, error=None, retryable=False, events=captured.events)
         except SyncTaskExecutionError as exc:
             return TaskOutcome(result=None, error=exc, retryable=exc.retryable, events=captured.events)
@@ -80,12 +84,12 @@ def _initialize_worker_database(
                 runtime_db.conn, identity, transaction=runtime_db.transaction,
             )
             return
-        except sqlite3.OperationalError as exc:
-            if str(exc).lower() not in {"database is locked", "database table is locked"}:
+        except (sqlite3.OperationalError, SqlAlchemyOperationalError) as exc:
+            if not _is_sqlite_busy_error(runtime_db, exc):
                 raise
             try:
                 runtime_db.conn.rollback()
-            except sqlite3.Error:
+            except Exception:  # noqa: BLE001 - 保留原始锁错误
                 pass
             if attempt + 1 >= max_attempts:
                 raise
@@ -97,6 +101,29 @@ def _initialize_worker_database(
                 flush=True,
             )
             sleep(delay)
+
+
+def _is_sqlite_busy_error(database, exc: BaseException) -> bool:
+    connection = getattr(database, "conn", None)
+    dialect = getattr(connection, "dialect", None)
+    is_sqlite = getattr(dialect, "name", "sqlite") == "sqlite"
+    message = str(exc).lower()
+    return is_sqlite and any(
+        marker in message
+        for marker in ("database is locked", "database table is locked")
+    )
+
+
+def _open_worker_database() -> CoreDatabase:
+    """Use DATABASE_URL for the worker and guard the transitional SQLite target."""
+    database = CoreDatabase()
+    if database._is_sqlite:
+        try:
+            validate_legacy_sqlite_target(config.DB_PATH, component="Sync Worker")
+        except Exception:
+            database.dispose()
+            raise
+    return database
 
 
 class SyncWorker:
@@ -118,7 +145,13 @@ class SyncWorker:
         self.heartbeat_seconds = max(10, min(self.lease_seconds // 2, int(heartbeat_seconds)))
         self.poll_seconds = max(0.2, float(poll_seconds))
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
-        self.db = Database(config.DB_PATH)
+        self.database = _open_worker_database()
+        self._session_context = self.database.session()
+        try:
+            self.db = self._session_context.__enter__()
+        except Exception:
+            self.database.dispose()
+            raise
         self.queue = SyncQueueRepository(self.db.conn, self.db.transaction)
         self.executor = ThreadPoolExecutor(
             max_workers=self.concurrency,
@@ -129,7 +162,10 @@ class SyncWorker:
 
     def close(self) -> None:
         self.executor.shutdown(wait=True)
-        self.db.close()
+        try:
+            self._session_context.__exit__(None, None, None)
+        finally:
+            self.database.dispose()
 
     def _claim(self) -> int:
         capacity = self.concurrency - len(self.active)
@@ -142,11 +178,11 @@ class SyncWorker:
                 lease_seconds=self.lease_seconds,
                 resource_types=self.resource_types,
             )
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, SqlAlchemyOperationalError) as exc:
             # claim_tasks is atomic and rolls back if its transaction started.
             # Do not restart the process (and interrupt active work) merely
             # because another writer outlived SQLite's busy timeout.
-            if str(exc) not in ("database is locked", "database table is locked"):
+            if not _is_sqlite_busy_error(self.db, exc):
                 raise
             print("sync worker: database busy; task claim deferred", file=sys.stderr, flush=True)
             return 0
@@ -158,7 +194,7 @@ class SyncWorker:
                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 transaction=self.db.transaction,
             )
-            future = self.executor.submit(_execute, task)
+            future = self.executor.submit(_execute, task, self.database)
             self.active[future] = {"task": task, "run_id": run_id, "started": time.monotonic()}
         return len(tasks)
 
@@ -247,23 +283,25 @@ def main() -> int:
         )
         return 2
     identity = capture_runtime_identity("sync_worker")
-    runtime_db = Database(config.DB_PATH)
+    database = _open_worker_database()
     # Schema bootstrap is owned by the API and Scheduler.  The Worker only
-    # consumes that schema; rerunning the large idempotent migration here
-    # creates avoidable SQLite writer contention during service restarts.
-    _initialize_worker_database(runtime_db, identity)
-    if not enabled or not types:
-        if args.once:
-            print("sync worker disabled or SYNC_QUEUE_LIVE_TYPES is empty")
-            return 0
-        # Keep the service visible and healthy while cut-over is empty.
-        while True:
-            touch_service_runtime(
-                runtime_db.conn, "sync_worker", transaction=runtime_db.transaction,
-            )
-            time.sleep(30)
+    # consumes that schema; rerunning schema migration here can contend with live writes.
+    try:
+        with database.session() as runtime_db:
+            _initialize_worker_database(runtime_db, identity)
+            if not enabled or not types:
+                if args.once:
+                    print("sync worker disabled or SYNC_QUEUE_LIVE_TYPES is empty")
+                    return 0
+                # Keep the service visible and healthy while cut-over is empty.
+                while True:
+                    touch_service_runtime(
+                        runtime_db.conn, "sync_worker", transaction=runtime_db.transaction,
+                    )
+                    time.sleep(30)
+    finally:
+        database.dispose()
 
-    runtime_db.close()
     worker = SyncWorker(
         resource_types=types,
         concurrency=int(os.getenv("SYNC_QUEUE_WORKER_CONCURRENCY", "3")),

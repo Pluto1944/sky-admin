@@ -23,6 +23,8 @@ import argparse
 import calendar
 import os
 import sys
+from contextlib import contextmanager
+from functools import wraps
 
 from modules.coc_sync.service import CocSyncService
 from modules.cwl_registration.importer import RegistrationImporter
@@ -33,6 +35,7 @@ from modules.player.exporter import PlayerExporter
 from modules.player.repository import PlayerRepository
 from modules.player.service import PlayerService
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase, resolve_database_url
 from shared.io_adapter.base import ExcelIO
 
 
@@ -52,10 +55,54 @@ def make_excel_io(adapter: str | None = None) -> ExcelIO:
     return LocalXlsxAdapter()
 
 
-def make_db() -> Database:
-    db = Database(config.DB_PATH)
-    db.init_schema()
-    return db
+@contextmanager
+def make_db():
+    """Open one CLI Unit of Work using the configured database backend.
+
+    The migration default remains the existing SQLite Database until DATABASE_URL is
+    explicitly set. An explicit URL opts the command into SQLAlchemy Core; file-based
+    SQLite still receives the legacy schema bootstrap during the transition, while
+    PostgreSQL schema changes remain an explicit Alembic deployment step.
+    """
+    raw_url = os.environ.get("DATABASE_URL")
+    if not raw_url:
+        db = Database(config.DB_PATH)
+        db.init_schema()
+        try:
+            yield db
+        finally:
+            db.close()
+        return
+
+    database = CoreDatabase(raw_url)
+    try:
+        if database.engine.dialect.name == "sqlite":
+            db_path = database.engine.url.database
+            if db_path in {None, "", ":memory:"}:
+                raise RuntimeError(
+                    "CLI 的 DATABASE_URL 不支持独立 SQLite 内存库；请使用默认 DB_PATH "
+                    "或持久化 SQLite 文件 URL。"
+                )
+            bootstrap = Database(db_path)
+            try:
+                bootstrap.init_schema()
+            finally:
+                bootstrap.close()
+        with database.session() as session:
+            yield session
+    finally:
+        database.dispose()
+
+
+def _with_db(function):
+    """Bind one request/task-scoped database session to a CLI command."""
+    @wraps(function)
+    def wrapped(args):
+        with make_db() as db:
+            args.db = db
+            return function(args)
+
+    return wrapped
 
 
 def _default_reg_sheet(league_period: str) -> str | None:
@@ -76,6 +123,7 @@ def _default_reg_sheet(league_period: str) -> str | None:
     return f"{y:04d}{m:02d}01-{y:04d}{m:02d}{last_day:02d}（收集结果）"
 
 
+@_with_db
 def cmd_import_reg(args) -> None:
     """导入报名表（本地 xlsx 或腾讯在线文档）。
 
@@ -98,7 +146,7 @@ def cmd_import_reg(args) -> None:
             raise SystemExit(1)
         source = args.file
 
-    db = make_db()
+    db = args.db
     player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     reg_repo = RegistrationRepository(db.conn)
     importer = RegistrationImporter(player_service, reg_repo, make_excel_io(to))
@@ -189,6 +237,7 @@ def _print_arrange_report(ordered: list[dict], team_results: list[dict],
     print()
 
 
+@_with_db
 def cmd_arrange(args) -> None:
     """生成联赛名单并写入表格（本地 xlsx 或腾讯在线文档）。
 
@@ -210,7 +259,7 @@ def cmd_arrange(args) -> None:
             raise SystemExit(1)
         target = args.output
 
-    db = make_db()
+    db = args.db
     player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     reg_repo = RegistrationRepository(db.conn)
     arranger = LeagueArranger(player_service, reg_repo, make_excel_io(to))
@@ -221,8 +270,9 @@ def cmd_arrange(args) -> None:
     _print_arrange_report(ordered, team_results, args.period, where)
 
 
+@_with_db
 def cmd_accounts(args) -> None:
-    db = make_db()
+    db = args.db
     player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     accounts = player_service.list_all(status=args.status)
     accounts.sort(key=lambda a: (a.get("status") or "", a.get("player_tag") or ""))
@@ -235,6 +285,7 @@ def cmd_accounts(args) -> None:
         )
 
 
+@_with_db
 def cmd_player_export(args) -> None:
     """把 player 数据库导出到表格（本地 xlsx 或腾讯在线文档），供人工检查。
 
@@ -256,7 +307,7 @@ def cmd_player_export(args) -> None:
             raise SystemExit(1)
         target = args.output
 
-    db = make_db()
+    db = args.db
     player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     exporter = PlayerExporter(player_service, make_excel_io(to))
     n, sheet_name = exporter.export(
@@ -271,8 +322,9 @@ def cmd_player_export(args) -> None:
     print(f"已导出 {n} 个账号 -> {where}[sheet: {sheet_name}]")
 
 
+@_with_db
 def cmd_coc_sync(args) -> None:
-    db = make_db()
+    db = args.db
     player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     svc = CocSyncService(player_service)
     if args.player:
@@ -297,6 +349,7 @@ def cmd_coc_sync(args) -> None:
             raise SystemExit(1)
 
 
+@_with_db
 def cmd_publish_results(args) -> None:
     """将编排结果（Part4 网格）发布到最终报名结果公示文档。
 
@@ -316,7 +369,7 @@ def cmd_publish_results(args) -> None:
         )
         raise SystemExit(1)
 
-    db = make_db()
+    db = args.db
     player_service = PlayerService(PlayerRepository(db.conn), db.transaction)
     reg_repo = RegistrationRepository(db.conn)
     arranger = LeagueArranger(player_service, reg_repo, make_excel_io(to))
@@ -333,8 +386,17 @@ def cmd_reset_db(args) -> None:
         if ans.strip().lower() != "yes":
             print("已取消。")
             return
-    db = make_db()
-    db.reset()
+    database_url = resolve_database_url()
+    if database_url.get_backend_name() != "sqlite":
+        raise SystemExit(
+            "reset-db 仅用于 SQLite 开发数据；PostgreSQL 请使用备份/迁移流程，避免误清空正式库。"
+        )
+    db_path = database_url.database if os.environ.get("DATABASE_URL") else config.DB_PATH
+    db = Database(db_path)
+    try:
+        db.reset()
+    finally:
+        db.close()
     print("已清空并重建数据库。")
 
 

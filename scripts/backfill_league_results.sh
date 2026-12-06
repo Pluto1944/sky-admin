@@ -18,6 +18,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source "$(dirname "$0")/load_env.sh"
 
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  echo "backfill_league_results.sh is SQLite-only and ignores DATABASE_URL; refusing to read a stale SQLite copy while another database is configured." >&2
+  exit 2
+fi
+
 PY="${PYTHON:-python3}"
 
 echo "========================================"

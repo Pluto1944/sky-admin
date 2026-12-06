@@ -19,8 +19,10 @@ import config  # noqa: E402
 from modules.coc_sync.clashking.client import fetch_war_log, is_cwl_war  # noqa: E402
 from modules.coc_sync.current_war import normalize_current_war  # noqa: E402
 from modules.coc_sync.war_history import is_archivable_war, war_history_key  # noqa: E402
-from scripts.scheduler import _archive_current_war  # noqa: E402
-from shared.db.connection import Database  # noqa: E402
+from scripts.scheduler import (  # noqa: E402
+    _archive_current_war,
+    _opened_scheduler_session,
+)
 
 
 def prepare_clan_history(raw_wars: list[dict], clan: dict, keep: int, synced_at: str) -> list[dict]:
@@ -81,24 +83,20 @@ def run(limit: int = 100, keep: int = 45, apply: bool = False) -> int:
         print(f"DRY-RUN 通过：{len(bundles)} 个部落、{total} 场；未写数据库。")
         return 0
 
-    db = Database(config.DB_PATH)
-    db.init_schema()
-    try:
-        db.conn.execute("BEGIN IMMEDIATE")
-        for _, wars in bundles:
-            for item in reversed(wars):
-                _archive_current_war(
-                    db,
-                    item,
-                    keep_ended=keep,
-                    cleanup_active=False,
-                )
-        db.conn.commit()
-    except Exception:
-        db.conn.rollback()
-        raise
-    finally:
-        db.close()
+    with _opened_scheduler_session() as db:
+        with db.transaction():
+            # Keep all clans in one short unit of work: a partial historical
+            # backfill is harder to reason about and should never be reported as
+            # successful. The shared session selects SQLite or PostgreSQL from
+            # DATABASE_URL and bootstraps only the transitional SQLite schema.
+            for _, wars in bundles:
+                for item in reversed(wars):
+                    _archive_current_war(
+                        db,
+                        item,
+                        keep_ended=keep,
+                        cleanup_active=False,
+                    )
     print(f"写入完成：{len(bundles)} 个部落、最多 {keep} 场/部落、共处理 {total} 场。")
     return 0
 

@@ -211,6 +211,12 @@ def backfill_period(
 
 def main():
     import argparse
+    from scripts.sqlite_only import sqlite_only_refusal
+
+    refusal = sqlite_only_refusal("backfill_league_teams.py")
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
 
     parser = argparse.ArgumentParser(
         description="从腾讯文档历史报名结果回填 league_teams 表"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -105,10 +106,19 @@ def _default_db_path() -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="只读检查互刷系统积分与匹配一致性")
-    parser.add_argument("--db-path", type=Path, default=_default_db_path())
+    parser.add_argument("--db-path", type=Path, default=None)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    path = args.db_path.resolve()
+    from shared.config.env_loader import load_env
+
+    load_env()
+    if os.environ.get("DATABASE_URL") and args.db_path is None:
+        print(
+            "audit_farm_system.py only reads SQLite; pass --db-path to inspect an explicit SQLite backup while DATABASE_URL is configured.",
+            file=sys.stderr,
+        )
+        return 2
+    path = (args.db_path or _default_db_path()).resolve()
     if not path.is_file():
         print(f"数据库不存在：{path}", file=sys.stderr)
         return 2

@@ -5,6 +5,7 @@ import config
 import modules.coc_sync.service as service_module
 from scripts.scheduler import _archive_current_war, _current_war_refresh_minutes, _run_current_wars
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase
 
 
 def test_scheduler_writes_success_and_error_cache(tmp_path, monkeypatch):
@@ -328,3 +329,144 @@ def test_only_ended_war_is_archived_and_current_war_stays_in_current_cache(tmp_p
     ).fetchall()
     assert [row["status"] for row in rows] == ["war_ended"]
     db.close()
+
+
+def test_current_wars_uses_injected_core_session_without_network_transaction(
+    tmp_path, monkeypatch,
+):
+    db_path = str(tmp_path / "core-current-war.sqlite3")
+    legacy_db = Database(db_path)
+    legacy_db.init_schema()
+    legacy_db.close()
+
+    core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")
+    observed_transaction_state = []
+    item = {
+        "clan_tag": "#CORE", "clan_name": "Core 部落", "category": "combat",
+        "status": "not_in_war", "rows": [], "error": None,
+        "synced_at": "2026-09-30T00:02:00+00:00",
+    }
+
+    class FakeService:
+        def fetch_current_wars(self, clans):
+            observed_transaction_state.append(session.conn.in_transaction())
+            assert [clan["tag"] for clan in clans] == ["#CORE"]
+            return [item]
+
+    monkeypatch.setattr(service_module, "CocSyncService", FakeService)
+    try:
+        with core.session() as session:
+            result = _run_current_wars(
+                force=True,
+                clans=[{"tag": "#CORE", "name": "Core 部落", "category": "combat"}],
+                db=session,
+            )
+            assert not session.conn.in_transaction()
+
+        assert observed_transaction_state == [False]
+        assert result == {"status": "success", "reason": "同步 1 个部落"}
+
+        verify_db = Database(db_path)
+        try:
+            row = verify_db.conn.execute(
+                "SELECT status FROM current_war_cache WHERE clan_tag = '#CORE'"
+            ).fetchone()
+            assert row["status"] == "not_in_war"
+        finally:
+            verify_db.close()
+    finally:
+        core.dispose()
+
+
+def test_postgres_archive_current_war_keeps_latest_forty_five_ended_wars(monkeypatch):
+    import os
+    import uuid
+    from datetime import timedelta
+    from pathlib import Path
+
+    import pytest
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    from shared.db.sql import execute_sql
+
+    database_url = os.environ.get("TEST_POSTGRES_URL")
+    if not database_url:
+        pytest.skip("set TEST_POSTGRES_URL to run the PostgreSQL scheduler integration test")
+
+    parsed_url = make_url(database_url)
+    if parsed_url.host not in {"localhost", "127.0.0.1", "::1"}:
+        pytest.skip("scheduler PostgreSQL integration test is restricted to local PostgreSQL")
+    if not (parsed_url.database or "").startswith(("test", "skytest")):
+        pytest.skip("use a disposable test_*/skytest database for scheduler integration")
+    monkeypatch.setenv("DATABASE_URL", database_url)
+
+    schema_name = f"current_war_scheduler_{uuid.uuid4().hex[:12]}"
+    quoted_schema = f'"{schema_name}"'
+    base_engine = create_engine(database_url)
+    scoped_query = dict(parsed_url.query)
+    search_path_option = f"-csearch_path={schema_name}"
+    existing_options = scoped_query.get("options")
+    scoped_query["options"] = (
+        f"{existing_options} {search_path_option}"
+        if existing_options
+        else search_path_option
+    )
+    scoped_url = parsed_url.set(query=scoped_query)
+    engine = create_engine(scoped_url)
+    database = CoreDatabase(engine=engine)
+    try:
+        with base_engine.begin() as connection:
+            connection.exec_driver_sql(f"CREATE SCHEMA {quoted_schema}")
+
+        with engine.connect() as connection:
+            alembic_config = Config(
+                str(Path(__file__).resolve().parents[1] / "alembic.ini")
+            )
+            alembic_config.attributes["connection"] = connection
+            command.upgrade(alembic_config, "head")
+            connection.commit()
+
+        first_end_time = None
+        with database.session() as session:
+            with session.transaction():
+                for day in range(48):
+                    start = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
+                    end = start + timedelta(days=1)
+                    item = {
+                        "clan_tag": "#PGCLAN", "clan_name": "PostgreSQL 部落",
+                        "category": "combat", "status": "war_ended",
+                        "state": "warEnded", "war_type": "random",
+                        "attacks_per_member": 2,
+                        "preparation_start_time": start.strftime("%Y%m%dT%H%M%S.000Z"),
+                        "start_time": (start + timedelta(hours=23)).strftime(
+                            "%Y%m%dT%H%M%S.000Z"
+                        ),
+                        "end_time": (end + timedelta(hours=23)).strftime(
+                            "%Y%m%dT%H%M%S.000Z"
+                        ),
+                        "result": "victory",
+                        "opponent": {"tag": f"#PG{day}", "name": f"对手{day}"},
+                        "rows": [], "synced_at": "2026-03-01T00:00:00+00:00",
+                    }
+                    if day == 3:
+                        first_end_time = item["end_time"]
+                    assert _archive_current_war(session, item)
+
+        with database.connect() as connection:
+            rows = execute_sql(
+                connection,
+                "SELECT end_time FROM war_history_cache WHERE clan_tag = :clan_tag "
+                "ORDER BY end_time",
+                {"clan_tag": "#PGCLAN"},
+            ).mappings().fetchall()
+        assert len(rows) == 45
+        assert rows[0]["end_time"] == first_end_time
+    finally:
+        database.dispose()
+        engine.dispose()
+        with base_engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+        base_engine.dispose()

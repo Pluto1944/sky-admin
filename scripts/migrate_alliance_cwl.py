@@ -84,6 +84,16 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    from shared.config.env_loader import load_env
+
+    load_env()
+    from scripts.sqlite_only import sqlite_only_refusal
+
+    refusal = sqlite_only_refusal("migrate_alliance_cwl.py")
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
+
     from modules.alliance.cwl_config import sync_sky_league_teams
     from shared.db.connection import Database
 

@@ -144,6 +144,94 @@ def create_context_archive(target: Path) -> None:
             archive.add(path, arcname=path.relative_to(PROJECT_ROOT), recursive=path.is_dir())
 
 
+def _postgres_environment(database_url) -> dict[str, str]:
+    """Build libpq connection settings without putting credentials in argv."""
+    environment = os.environ.copy()
+    direct_values = {
+        "PGHOST": database_url.host,
+        "PGPORT": str(database_url.port) if database_url.port else None,
+        "PGUSER": database_url.username,
+        "PGPASSWORD": database_url.password,
+        "PGDATABASE": database_url.database,
+    }
+    for key, value in direct_values.items():
+        if value is not None:
+            environment[key] = value
+
+    query_to_environment = {
+        "sslmode": "PGSSLMODE",
+        "sslrootcert": "PGSSLROOTCERT",
+        "sslcert": "PGSSLCERT",
+        "sslkey": "PGSSLKEY",
+        "connect_timeout": "PGCONNECT_TIMEOUT",
+        "application_name": "PGAPPNAME",
+        "gssencmode": "PGGSSENCMODE",
+        "target_session_attrs": "PGTARGETSESSIONATTRS",
+    }
+    for query_key, environment_key in query_to_environment.items():
+        value = database_url.query.get(query_key)
+        if value is not None:
+            environment[environment_key] = str(value)
+    environment.setdefault("PGCONNECT_TIMEOUT", "10")
+    return environment
+
+
+def create_postgres_dump(database_url, target_path: Path) -> str:
+    """Create and structurally verify a custom-format PostgreSQL archive."""
+    from shared.db.core import resolve_database_url
+
+    url = resolve_database_url(database_url)
+    if url.get_backend_name() != "postgresql":
+        raise ValueError("PostgreSQL dump requires a PostgreSQL DATABASE_URL")
+
+    pg_dump = shutil.which(os.getenv("PG_DUMP_BIN", "pg_dump"))
+    pg_restore = shutil.which(os.getenv("PG_RESTORE_BIN", "pg_restore"))
+    if not pg_dump or not pg_restore:
+        raise RuntimeError("PostgreSQL backups require pg_dump and pg_restore client tools")
+
+    environment = _postgres_environment(url)
+    version = subprocess.run(
+        [pg_dump, "--version"], check=False, capture_output=True, text=True,
+        env=environment,
+    )
+    if version.returncode != 0:
+        raise RuntimeError("could not determine pg_dump version")
+
+    result = subprocess.run(
+        [
+            pg_dump,
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+            "--no-password",
+            "--file",
+            str(target_path),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "pg_dump failed; verify PostgreSQL connectivity, backup-role privileges, "
+            "and client/server version compatibility"
+        )
+    if not target_path.is_file() or target_path.stat().st_size == 0:
+        raise RuntimeError("pg_dump did not produce a non-empty archive")
+
+    verification = subprocess.run(
+        [pg_restore, "--list", str(target_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    if verification.returncode != 0:
+        raise RuntimeError("pg_restore could not read the generated PostgreSQL archive")
+    return version.stdout.strip()
+
+
 def copy_and_verify(source: Path, destination: Path) -> str:
     """Copy a payload via a temporary name, then verify COS contents by SHA-256."""
     temporary = destination.with_name(f".{destination.name}.uploading")
@@ -172,21 +260,50 @@ def backup(
     load_env()
     import config
     from modules.war_layout.settings import WarLayoutSettings
+    from shared.db.core import resolve_database_url
 
     timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    configured_database_url = os.environ.get("DATABASE_URL")
+    database_url = resolve_database_url(configured_database_url)
+    database_backend = database_url.get_backend_name()
+    if database_backend not in {"sqlite", "postgresql"}:
+        raise RuntimeError(f"unsupported backup database backend: {database_backend}")
+
     main_db = (PROJECT_ROOT / config.DB_PATH).resolve()
+    if configured_database_url and database_backend == "sqlite":
+        configured_path = database_url.database
+        if configured_path in {None, "", ":memory:"}:
+            raise RuntimeError("daily backup requires a persistent SQLite database")
+        configured_path = Path(configured_path)
+        if not configured_path.is_absolute():
+            configured_path = (PROJECT_ROOT / configured_path).resolve()
+        else:
+            configured_path = configured_path.resolve()
+        if configured_path != main_db:
+            raise RuntimeError(
+                "DATABASE_URL points to a different SQLite file than config.DB_PATH; "
+                "refusing to back up an ambiguous database target"
+            )
+
     war_layout_db = WarLayoutSettings.from_env().db_path.resolve()
-    sources = [("league.db", main_db)]
-    if war_layout_db.is_file():
-        sources.append(("war_layout.db", war_layout_db))
 
     with tempfile.TemporaryDirectory(prefix="sky-admin-cos-backup-") as temporary_name:
         temporary = Path(temporary_name)
         payloads: list[tuple[str, Path]] = []
-        for filename, source in sources:
-            snapshot = temporary / filename
-            snapshot_sqlite(source, snapshot)
-            payloads.append((filename, snapshot))
+        database_metadata = {"engine": database_backend}
+        if database_backend == "postgresql":
+            snapshot = temporary / "league.pgdump"
+            database_metadata["dump_tool"] = create_postgres_dump(database_url, snapshot)
+            payloads.append((snapshot.name, snapshot))
+        else:
+            snapshot = temporary / "league.db"
+            snapshot_sqlite(main_db, snapshot)
+            payloads.append((snapshot.name, snapshot))
+
+        if war_layout_db.is_file():
+            snapshot = temporary / "war_layout.db"
+            snapshot_sqlite(war_layout_db, snapshot)
+            payloads.append((snapshot.name, snapshot))
 
         bundle = temporary / "sky-admin.bundle"
         create_git_bundle(bundle)
@@ -198,9 +315,10 @@ def backup(
 
         checksums = {filename: sha256_file(path) for filename, path in payloads}
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
             "created_at_utc": timestamp,
             "git_revision": git_revision(),
+            "database": database_metadata,
             "payloads": [
                 {"name": filename, "sha256": checksums[filename], "size_bytes": path.stat().st_size}
                 for filename, path in payloads

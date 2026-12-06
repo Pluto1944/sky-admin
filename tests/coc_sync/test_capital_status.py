@@ -8,6 +8,7 @@ from modules.coc_sync.capital_status import (
 )
 from scripts.scheduler import _run_capital_raid_status
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase
 
 
 def _season(state="ongoing"):
@@ -120,3 +121,39 @@ def test_capital_status_scheduler_finalizes_weekend(tmp_path, monkeypatch):
     }
     assert rows == {"#OPEN": "ended", "#WAIT": "missed"}
     db.close()
+
+
+def test_capital_status_job_uses_injected_core_session(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "capital-status-core.sqlite3")
+    legacy_db = Database(db_path)
+    legacy_db.init_schema()
+    legacy_db.close()
+    core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")
+    monkeypatch.setattr(config, "CLANS", [
+        {"tag": "#OPEN", "name": "已开启", "enabled": True},
+    ])
+    session_ref = []
+
+    class FakeService:
+        def fetch_capital_raid_seasons(self, clan_tag, limit=2):
+            assert not session_ref[0].conn.in_transaction()
+            assert clan_tag == "#OPEN"
+            return [_season()]
+
+    monkeypatch.setattr(service_module, "CocSyncService", FakeService)
+    try:
+        with core.session() as session:
+            session_ref.append(session)
+            result = _run_capital_raid_status(
+                now=datetime(2026, 10, 3, 0, 0, tzinfo=timezone.utc), db=session,
+            )
+        assert result["status"] == "success"
+
+        verify = Database(db_path)
+        row = verify.conn.execute(
+            "SELECT status FROM capital_raid_status_cache WHERE clan_tag='#OPEN'"
+        ).fetchone()
+        assert row["status"] == "ongoing"
+        verify.close()
+    finally:
+        core.dispose()

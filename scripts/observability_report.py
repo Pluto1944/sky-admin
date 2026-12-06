@@ -10,14 +10,17 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from sqlalchemy import inspect
+from sqlalchemy.engine import Connection
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from shared.config.env_loader import load_env  # noqa: E402
+from shared.db.core import CoreDatabase, resolve_database_url  # noqa: E402
 
 load_env()
 
-import config  # noqa: E402
+from shared.db.sql import execute_sql, row_to_dict  # noqa: E402
 
 
 def _percentile(values: list[int], percentile: float) -> int | None:
@@ -28,26 +31,29 @@ def _percentile(values: list[int], percentile: float) -> int | None:
     return ordered[index]
 
 
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+def _table_exists(conn, table: str) -> bool:
+    if isinstance(conn, Connection):
+        return inspect(conn).has_table(table)
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
         (table,),
     ).fetchone() is not None
 
 
-def _request_summary(conn: sqlite3.Connection, since: str) -> list[dict]:
+def _request_summary(conn, since: str) -> list[dict]:
     if not _table_exists(conn, "external_request_events"):
         return []
-    rows = conn.execute(
+    rows = execute_sql(conn,
         """SELECT provider, operation, outcome, http_status, duration_ms
            FROM external_request_events
-           WHERE started_at >= ?
+           WHERE started_at >= :since
            ORDER BY provider, operation""",
-        (since,),
+        {"since": since},
     ).fetchall()
-    grouped: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for row in rows:
-        grouped[(row["provider"], row["operation"])].append(row)
+        item = row_to_dict(row) or {}
+        grouped[(item["provider"], item["operation"])].append(item)
 
     result = []
     for (provider, operation), items in sorted(grouped.items()):
@@ -74,20 +80,21 @@ def _request_summary(conn: sqlite3.Connection, since: str) -> list[dict]:
     return result
 
 
-def _job_summary(conn: sqlite3.Connection, since: str) -> list[dict]:
+def _job_summary(conn, since: str) -> list[dict]:
     if not _table_exists(conn, "sync_job_runs"):
         return []
-    rows = conn.execute(
+    rows = execute_sql(conn,
         """SELECT job_id, status, duration_ms, external_request_count,
                   external_failure_count, rate_limited_count, started_at
            FROM sync_job_runs
-           WHERE started_at >= ?
+           WHERE started_at >= :since
            ORDER BY job_id, started_at""",
-        (since,),
+        {"since": since},
     ).fetchall()
-    grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    grouped: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
-        grouped[row["job_id"]].append(row)
+        item = row_to_dict(row) or {}
+        grouped[item["job_id"]].append(item)
 
     result = []
     for job_id, items in sorted(grouped.items()):
@@ -113,39 +120,43 @@ def _job_summary(conn: sqlite3.Connection, since: str) -> list[dict]:
     return result
 
 
-def _freshness(conn: sqlite3.Connection) -> dict[str, list[dict]]:
+def _rows(conn, query: str, parameters: dict | None = None) -> list[dict]:
+    return [row_to_dict(row) or {} for row in execute_sql(conn, query, parameters).fetchall()]
+
+
+def _freshness(conn) -> dict[str, list[dict]]:
     result: dict[str, list[dict]] = {}
     if _table_exists(conn, "current_war_cache"):
-        result["current_wars"] = [dict(row) for row in conn.execute(
+        result["current_wars"] = _rows(conn,
             """SELECT clan_tag, clan_name, status,
                       COALESCE(last_success_at, updated_at) AS last_success_at,
                       attempted_at, failure_count
-               FROM current_war_cache ORDER BY clan_tag"""
-        ).fetchall()]
+               FROM current_war_cache ORDER BY clan_tag""",
+        )
     if _table_exists(conn, "clan_profile_cache"):
-        result["clan_profiles"] = [dict(row) for row in conn.execute(
+        result["clan_profiles"] = _rows(conn,
             """SELECT clan_tag, clan_name, status, updated_at, attempted_at
-               FROM clan_profile_cache ORDER BY clan_tag"""
-        ).fetchall()]
+               FROM clan_profile_cache ORDER BY clan_tag""",
+        )
     if _table_exists(conn, "accounts"):
-        result["member_profiles"] = [dict(row) for row in conn.execute(
+        result["member_profiles"] = _rows(conn,
             """SELECT clan_tag, COUNT(*) AS members, MAX(last_synced_at) AS last_synced_at
                FROM accounts
                WHERE clan_tag IS NOT NULL AND membership_status = 'member'
-               GROUP BY clan_tag ORDER BY clan_tag"""
-        ).fetchall()]
+               GROUP BY clan_tag ORDER BY clan_tag""",
+        )
     if _table_exists(conn, "cwl_live_group_cache"):
-        result["cwl_groups"] = [dict(row) for row in conn.execute(
+        result["cwl_groups"] = _rows(conn,
             """SELECT period, clan_tag, status, raw_status, updated_at, attempted_at
                FROM cwl_live_group_cache
                WHERE period = (SELECT MAX(period) FROM cwl_live_group_cache)
-               ORDER BY clan_tag"""
-        ).fetchall()]
+               ORDER BY clan_tag""",
+        )
     return result
 
 
 def _sync_queue_summary(
-    conn: sqlite3.Connection,
+    conn,
     *,
     now: str,
     since: str,
@@ -155,42 +166,44 @@ def _sync_queue_summary(
         return {"available": False}
     interests = {
         row["status"]: int(row["count"])
-        for row in conn.execute(
+        for row in _rows(conn,
             "SELECT status, COUNT(*) AS count FROM sync_interests GROUP BY status"
-        ).fetchall()
+        )
     }
     targets = {
         f"{row['priority']}:{row['status']}": int(row["count"])
-        for row in conn.execute(
+        for row in _rows(conn,
             """SELECT priority, status, COUNT(*) AS count
                FROM sync_targets GROUP BY priority, status"""
-        ).fetchall()
+        )
     }
     tasks = {
         f"{row['mode']}:{row['status']}": int(row["count"])
-        for row in conn.execute(
+        for row in _rows(conn,
             """SELECT mode, status, COUNT(*) AS count
                FROM sync_tasks GROUP BY mode, status"""
-        ).fetchall()
+        )
     }
-    overdue_targets = conn.execute(
-        """SELECT COUNT(*) FROM sync_targets
-           WHERE status = 'active' AND (next_due_at IS NULL OR next_due_at <= ?)""",
-        (now,),
+    overdue_targets = execute_sql(
+        conn,
+        """SELECT COUNT(*) AS count FROM sync_targets
+           WHERE status = 'active' AND (next_due_at IS NULL OR next_due_at <= :now)""",
+        {"now": now},
     ).fetchone()[0]
-    expired_leases = conn.execute(
-        """SELECT COUNT(*) FROM sync_tasks
+    expired_leases = execute_sql(
+        conn,
+        """SELECT COUNT(*) AS count FROM sync_tasks
            WHERE mode = 'live' AND status = 'running'
-             AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?""",
-        (now,),
+             AND lease_expires_at IS NOT NULL AND lease_expires_at <= :now""",
+        {"now": now},
     ).fetchone()[0]
     recent_attempts = {
         row["status"]: int(row["count"])
-        for row in conn.execute(
+        for row in _rows(conn,
             """SELECT status, COUNT(*) AS count FROM sync_attempts
-               WHERE started_at >= ? GROUP BY status""",
-            (since,),
-        ).fetchall()
+               WHERE started_at >= :since GROUP BY status""",
+            {"since": since},
+        )
     }
     return {
         "available": True,
@@ -204,7 +217,7 @@ def _sync_queue_summary(
 
 
 def build_report(
-    conn: sqlite3.Connection,
+    conn,
     *,
     hours: int = 24,
     now: datetime | None = None,
@@ -285,20 +298,35 @@ def _print_text(report: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="只读输出调度与外部请求观测报告")
-    parser.add_argument("--db", default=config.DB_PATH, help="SQLite 数据库路径")
+    parser.add_argument("--db", default=None, help="指定 SQLite 数据库路径；不指定时使用 DATABASE_URL 或默认库")
     parser.add_argument("--hours", type=int, default=24, help="统计窗口小时数")
     parser.add_argument("--json", action="store_true", help="输出完整 JSON")
     args = parser.parse_args()
 
-    db_path = Path(args.db).resolve()
-    if not db_path.is_file():
-        raise SystemExit(f"数据库不存在：{db_path}")
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        report = build_report(conn, hours=args.hours)
-    finally:
-        conn.close()
+    if args.db and os.environ.get("DATABASE_URL"):
+        raise SystemExit("--db 与 DATABASE_URL 不能同时指定，避免报告读取错误数据库。")
+
+    database_url = resolve_database_url() if not args.db else None
+    if args.db or database_url.get_backend_name() == "sqlite":
+        raw_path = args.db or database_url.database
+        if raw_path in {None, "", ":memory:"}:
+            raise SystemExit("只读报告需要持久化 SQLite 文件路径。")
+        db_path = Path(raw_path).resolve()
+        if not db_path.is_file():
+            raise SystemExit(f"数据库不存在：{db_path}")
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            report = build_report(conn, hours=args.hours)
+        finally:
+            conn.close()
+    else:
+        database = CoreDatabase(database_url)
+        try:
+            with database.connect() as conn:
+                report = build_report(conn, hours=args.hours)
+        finally:
+            database.dispose()
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

@@ -16,14 +16,14 @@ from shared.config.env_loader import load_env  # noqa: E402
 
 load_env()
 
-import config  # noqa: E402
 from modules.player.farm_management import (  # noqa: E402
     canonical_tag,
     parse_fill_account_rows,
     upsert_fill_accounts,
 )
-from shared.db.connection import Database  # noqa: E402
 from shared.io_adapter.tencent_doc import TencentDocAdapter  # noqa: E402
+from scripts.scheduler import _opened_scheduler_session  # noqa: E402
+from shared.db.sql import execute_sql, row_to_dict  # noqa: E402
 
 
 def run(
@@ -33,8 +33,9 @@ def run(
     expected_rows: int | None = None,
     expected_unique_tags: int | None = None,
     apply: bool = False,
+    adapter: TencentDocAdapter | None = None,
 ) -> int:
-    adapter = TencentDocAdapter()
+    adapter = adapter or TencentDocAdapter()
     sheets = adapter._list_sheets(doc_id)
     selected = next((item for item in sheets if item.get("sheetId") == sheet_id), None)
     if not selected:
@@ -75,20 +76,15 @@ def run(
         print("DRY-RUN 通过；未写入数据库")
         return 0
 
-    db = Database(config.DB_PATH)
-    db.init_schema()
-    try:
-        db.conn.execute("BEGIN IMMEDIATE")
-        written = upsert_fill_accounts(db.conn, records)
-        db.conn.commit()
-        stored = db.conn.execute(
-            "SELECT COUNT(*) FROM farm_fill_accounts WHERE status = 'active'"
-        ).fetchone()[0]
-    except Exception:
-        db.conn.rollback()
-        raise
-    finally:
-        db.close()
+    with _opened_scheduler_session() as db:
+        with db.transaction(write=True):
+            written = upsert_fill_accounts(db.conn, records)
+            stored_row = row_to_dict(execute_sql(
+                db.conn,
+                """SELECT COUNT(*) AS active_count FROM farm_fill_accounts
+                   WHERE status = 'active'""",
+            ).fetchone())
+            stored = int(stored_row["active_count"])
     print(f"已写入 {written} 行；当前有效登记 {stored} 行")
     return 0
 

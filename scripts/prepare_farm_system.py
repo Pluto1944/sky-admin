@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -76,6 +77,10 @@ def ensure_farm_system_schema(path: Path) -> None:
 
 
 def prepare(path: Path, *, apply: bool, yes: bool, backup_dir: Path) -> dict:
+    if os.environ.get("DATABASE_URL"):
+        raise ValueError(
+            "prepare_farm_system.py 是 SQLite 旧库工具；PostgreSQL 的互刷表由 Alembic 管理，拒绝操作。"
+        )
     path = path.resolve()
     existing = _existing_tables(path)
     missing = [table for table in FARM_TABLES if table not in existing]
@@ -110,6 +115,9 @@ def prepare(path: Path, *, apply: bool, yes: bool, backup_dir: Path) -> dict:
 
 
 def main() -> int:
+    from shared.config.env_loader import load_env
+
+    load_env()
     parser = argparse.ArgumentParser(description="预览或应用互刷系统数据库表结构")
     parser.add_argument("--db-path", type=Path, default=_default_db_path())
     parser.add_argument("--backup-dir", type=Path, default=ROOT / "data" / "backups")

@@ -97,6 +97,13 @@ def main() -> int:
     from shared.config.env_loader import load_env
 
     load_env()
+    from scripts.sqlite_only import sqlite_only_refusal
+
+    refusal = sqlite_only_refusal("retire_legacy_results.py")
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
+
     import config
     from scripts.backup_to_cos import DEFAULT_MOUNT, DEFAULT_PREFIX, backup, safe_prefix
 

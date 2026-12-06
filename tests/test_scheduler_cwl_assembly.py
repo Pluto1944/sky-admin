@@ -6,6 +6,7 @@ import config
 from modules.coc_sync.service import CocSyncService
 from scripts.scheduler import _run_cwl_assembly
 from shared.db.connection import Database
+from shared.db.core import CoreDatabase
 from shared.io_adapter.tencent_doc import TencentDocAdapter
 
 
@@ -129,3 +130,68 @@ def test_assembly_scheduler_does_not_start_before_business_window(tmp_path, monk
     monkeypatch.setattr(config, "DB_PATH", str(db_path))
     result = _run_cwl_assembly(now=datetime(2026, 10, 1, 13, 59, tzinfo=TZ))
     assert result == {"status": "skipped", "reason": "2026-10 集结检查将在 1 日 14:00 开始"}
+
+
+def test_assembly_scheduler_uses_core_session_without_external_request_transactions(
+    tmp_path, monkeypatch,
+):
+    db_path = tmp_path / "assembly-core.sqlite3"
+    _seed_teams(db_path)
+    monkeypatch.setenv("PUBLISH_DOC_FILE_ID", "fake-file")
+
+    core = CoreDatabase(f"sqlite+pysqlite:///{db_path}")
+    transaction_states = []
+    session_ref = {}
+
+    def observe_request(name):
+        transaction_states.append((name, session_ref["session"].conn.in_transaction()))
+
+    def read_sheet(self, source, sheet):
+        observe_request("tencent_doc")
+        return _published_rows()
+
+    monkeypatch.setattr(TencentDocAdapter, "read_sheet", read_sheet)
+
+    def fetch_members(self, clan_tag, clan_name=None):
+        observe_request("members")
+        names = ["甲", "乙", "丙", "丁", "戊", "替补甲"] if clan_tag == "#AAA" else [
+            "己", "庚", "辛", "壬", "癸"
+        ]
+        return [
+            {
+                "account_name": name,
+                "player_tag": f"{clan_tag}-{index}",
+                "clan_role": "member",
+                "town_hall_level": 17,
+            }
+            for index, name in enumerate(names)
+        ]
+
+    def fetch_group(self, team):
+        observe_request("cwl_group")
+        return None
+
+    def fetch_profile(self, clan_tag):
+        observe_request("clan_profile")
+        return {"leader_name": "首领补充"}
+
+    monkeypatch.setattr(CocSyncService, "fetch_clan_members", fetch_members)
+    monkeypatch.setattr(CocSyncService, "fetch_cwl_group", fetch_group)
+    monkeypatch.setattr(CocSyncService, "fetch_clan_profile", fetch_profile)
+
+    try:
+        with core.session() as session:
+            session_ref["session"] = session
+            result = _run_cwl_assembly(
+                now=datetime(2026, 10, 2, 10, 0, tzinfo=TZ), db=session,
+            )
+            assert not session.conn.in_transaction()
+
+        assert result["status"] == "success"
+        assert transaction_states
+        assert all(not active for _, active in transaction_states)
+        assert {name for name, _ in transaction_states} == {
+            "tencent_doc", "members", "cwl_group",
+        }
+    finally:
+        core.dispose()
