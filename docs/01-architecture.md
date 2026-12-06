@@ -2,6 +2,10 @@
 
 > 联赛报名与名单编排管理系统 · 架构设计文档
 > 版本：v3.2（2026-10）
+>
+> 生产数据库状态更新（2026-12-06）：主库已迁移至本机 PostgreSQL 16.16（`sky_admin`，Unix socket）；
+> API、Scheduler、Sync Worker 通过 `shared/db/core.py` 与 Alembic 访问主库。SQLite `data/league.db` 仅保留为迁移前来源，
+> 不再是生产权威数据源；SQLite 仍用于隔离测试与明确指定的历史工具。
 
 ---
 
@@ -73,7 +77,7 @@ flowchart TD
     end
     subgraph INFRA["shared 基础设施"]
         IO[io_adapter<br/>ExcelIO/LocalXlsx/TencentDoc]
-        DB[db/connection<br/>单一SQLite连接]
+        DB[shared/db/core<br/>SQLAlchemy Core/会话工厂]
         CFG[config/common + columns]
     end
 
@@ -94,7 +98,7 @@ flowchart TD
 
 - **纯函数层**：`rank_score`（排序综合分）、`sorter`（分组排序）、`status_rule`（状态推断）、`mapper`（COC 字段映射）、`columns`（表头关键词解析），输入→输出无副作用
 - **IO 层**：`shared/io_adapter/ExcelIO` 抽象，支持 `LocalXlsxAdapter` 和腾讯文档双后端 `TencentDocAdapter`
-- **存储层**：领域 Repository 共享同一个 SQLite 连接
+- **存储层**：领域 Repository 通过注入的数据库会话访问主库；生产使用 PostgreSQL，SQLite 保留给隔离测试及兼容工具
 - **中枢**：`PlayerService` 是账号数据读写的唯一入口，其他模块不直接碰 `accounts` 表
 
 ### 核心原则
@@ -227,7 +231,7 @@ M2 后端访问控制和 M3 小程序联盟切换均已接入生产读取链路�
 
 - **Python 3.10+**
 - **pandas + openpyxl**：读写 Excel
-- **SQLite**（内置 `sqlite3`）：本地数据库，零配置、单文件、便于备份
+- **PostgreSQL 16**：生产主库，通过 SQLAlchemy Core 与 Alembic 管理连接和 schema；SQLite 仅用于隔离测试与受控迁移/兼容工具
 - **pytest + pytest-cov**：单元测试与覆盖率
 - **腾讯文档官方 MCP / OpenAPI v3**：MCP 主用，OpenAPI 保留为人工切换的故障回退
 
@@ -288,7 +292,11 @@ sky-admin/
 │   │   ├── base.py                     # ExcelIO 抽象接口
 │   │   ├── local_xlsx.py               # 本地 xlsx 实现
 │   │   └── tencent_doc.py              # 腾讯文档实现
-│   └── db/connection.py                # SQLite 连接 + 建表 + 迁移
+│   └── db/
+│       ├── core.py                     # 生产数据库工厂、SQLAlchemy 会话与事务边界
+│       ├── schema.py                   # 规范数据库 metadata
+│       ├── migrations/                 # Alembic schema 版本
+│       └── connection.py               # SQLite 兼容入口与历史 bootstrap
 ├── modules/
 │   ├── player/                         # ① 玩家中枢
 │   │   ├── service.py / repository.py / status_rule.py
@@ -306,7 +314,7 @@ sky-admin/
 │   ├── fetch_cwl_data.py / fetch_cwl_data.sh
 │   ├── publish_to_results.sh
 ├── docs/                               # 文档
-├── data/league.db                      # SQLite 数据库
+├── data/league.db                      # 迁移前 SQLite 数据库（非生产权威库）
 ├── .env.example
 ├── requirements.txt / requirements-dev.txt
 └── pytest.ini

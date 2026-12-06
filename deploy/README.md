@@ -7,7 +7,7 @@
 ## 一、架构总览（一句话版）
 
 ```
-小程序 → https://api.skycoc.cc → Nginx(:443) → FastAPI(:8000) → SQLite
+小程序 → https://api.skycoc.cc → Nginx(:443) → FastAPI(:8000) → PostgreSQL 16 (`sky_admin`)
 ```
 
 > 备案已通过，当前正式入口为 `https://api.skycoc.cc`。IP 直连方案仅作为历史应急方案保留在「三·五」。
@@ -448,7 +448,7 @@ sudo systemctl restart sky-admin
 ```bash
 # 查看错误日志找原因
 sudo journalctl -u sky-admin -n 100 --no-pager | tail -50
-# 常见原因：数据库被锁、内存不足、.env 配置错误
+# 常见原因：数据库连接失败、连接池耗尽、内存不足或 .env 配置错误
 ```
 
 ### 场景 5：SSL 证书过期
@@ -491,7 +491,7 @@ venv/bin/python scripts/scheduler.py --once farm_stats
 # 查看调度器日志找原因
 sudo journalctl -u sky-scheduler -n 100 --no-pager | tail -50
 sudo tail -f /var/log/sky-scheduler-error.log
-# 常见原因：.env 缺失、数据库被锁、依赖未安装
+# 常见原因：.env 缺失、数据库连接失败、依赖未安装
 ```
 
 ---
@@ -502,7 +502,8 @@ sudo tail -f /var/log/sky-scheduler-error.log
 |------|------|------|
 | 项目代码 | `/home/ubuntu/YANG/sky-admin/` | Python 后端代码 |
 | .env | `/home/ubuntu/YANG/sky-admin/.env` | 密钥、Token 等敏感配置 |
-| 数据库 | `/home/ubuntu/YANG/sky-admin/data/league.db` | SQLite 数据库 |
+| 数据库 | PostgreSQL 16.16：`sky_admin`，本机 Unix socket | 当前生产主库；由 `.env` 中的 `DATABASE_URL` 配置 |
+| 迁移前数据库 | `/home/ubuntu/YANG/sky-admin/data/league.db` | SQLite 迁移前来源，不是当前权威库；切换后不得直接切回 |
 | Nginx 配置 | `/etc/nginx/sites-available/sky-admin-domain` | 当前正式域名站点配置 |
 | systemd 服务 | `/etc/systemd/system/sky-admin.service` | 守护进程配置 |
 | systemd 调度器 | `/etc/systemd/system/sky-scheduler.service` | 周期调度器守护配置 |
@@ -565,7 +566,7 @@ PostgreSQL 模式要求兼容版本的 `pg_dump` / `pg_restore` 客户端，且�
 
 ### 7.2 存储分层与本地备份归档
 
-本地 ext4 是热层：活动 SQLite、Git worktree/镜像、运行目录、虚拟环境和近期回滚副本必须留在本地，
+本地 ext4 是热层：活动 PostgreSQL 数据目录、Git worktree/镜像、运行目录、虚拟环境和近期回滚副本必须留在本地，
 不得通过 COS FUSE 挂载直接运行。COS 是温/冷层：每日一致快照、Git bundle、恢复资料和不可变历史
 备份。构建产物、索引和缓存属于可重建层，应按需重建或清理，不能占用 COS 作为在线工作目录。
 
@@ -581,7 +582,7 @@ sudo systemctl start sky-admin-cos-backup.service
 sudo systemctl --no-pager --full status sky-admin-cos-backup.service sky-admin-cos-backup.timer
 ```
 
-恢复前先下载完整目录并执行 `sha256sum -c SHA256SUMS`。SQLite 使用对应快照恢复并核验：
+恢复前先下载完整目录并执行 `sha256sum -c SHA256SUMS`。SQLite 片段仅用于迁移前历史快照：
 
 ```bash
 venv/bin/python -c 'import sqlite3; db=sqlite3.connect("file:league.db?mode=ro", uri=True); print(db.execute("PRAGMA integrity_check").fetchone()[0])'
@@ -594,8 +595,9 @@ pg_restore --list league.pgdump
 pg_restore --exit-on-error --no-owner --no-acl --dbname=sky_admin_restore league.pgdump
 ```
 
-连接参数应通过受限环境变量或 `.pgpass` 提供，不要把密码放在命令参数、shell 历史或日志中。首次生产切换前，
-需从 COS 下载一份真实归档并在隔离环境完成恢复、Alembic 版本与关键业务数据抽查；归档列表可读不代表恢复验收完成。
+连接参数应通过受限环境变量或 `.pgpass` 提供，不要把密码放在命令参数、shell 历史或日志中。2026-12-06 首次生产 PostgreSQL
+切换已完成，切换前后的 PostgreSQL 归档均上传至 COS，校验和与 `pg_restore --list` 检查通过；更早的隔离恢复演练通过。
+归档列表可读不代表每一份新归档都已经完成隔离恢复，恢复验证仍应按维护计划持续执行。
 
 ### 7.3 微信小程序代码上传密钥
 
@@ -644,7 +646,7 @@ bash tools/miniprogram-ci/install.sh
 ## 八、从零重建（换服务器时用）
 
 本节适用于全新 Ubuntu 主机。旧服务器发生过安全事件时，不能复制 `/etc`、SSH 配置、旧 TLS
-私钥、虚拟环境或系统二进制；只迁移经过校验的源码、配置键名和 SQLite 数据，并轮换所有 Secret。
+私钥、虚拟环境或系统二进制；只迁移经过校验的源码、配置键名和 PostgreSQL 数据备份，并轮换所有 Secret。
 
 ### 8.1 重装前的最终备份
 

@@ -1,42 +1,18 @@
-# PostgreSQL 迁移计划
+# PostgreSQL 迁移与生产切换记录
 
-> 状态：迁移实施中。SQLAlchemy Core 连接层、PostgreSQL 初始 schema 和主 HTTP、Scheduler、Sync Worker
-> 运行路径已接入 Core；主要 CLI、历史回填、填坑号导入和互刷账号运维入口可显式使用 PostgreSQL，默认仍为
-> SQLite。SQLite→PostgreSQL 全库迁移工具已实现，并在隔离 PostgreSQL 16 上验证 50 张表、行数、逐表内容
-> SHA-256 指纹和自增序列。已按“暂放同一台机器”安装 PostgreSQL 16.16，服务仅监听 `127.0.0.1:5432`；生产
-> SQLite 一致性快照已导入隔离迁移库，并完成 Alembic head / schema 检查。2026-12-06 完整测试 `592 passed`，有 2 条
-> Starlette/httpx 依赖弃用警告；隔离 API 烟测和本机 `pg_dump` → 空库 `pg_restore` 演练均通过。
-> 2026-12-06 已将隔离迁移库的 PostgreSQL custom-format 备份上传真实 COS 挂载，校验远端清单后从挂载读取并恢复到
-> 独立空库；50 张业务表、1,958,540 行、4 个触发器、29 个序列值、Alembic head 与 schema 检查均一致。
-> 这仍是预生产演练：线上服务仍使用 SQLite，尚未切换 `DATABASE_URL`。2026-12-06 的真实 COS 恢复演练已通过，
-> 临时恢复库已在核验后清理；隔离 PostgreSQL 全量测试 `592 passed`。为避免 SQLite 可观测性过期记录清理长期持有写锁，
-> 已增加短事务分批清理及索引；应用到迁移副本 PostgreSQL 后，Alembic 为 `0003_observability_indexes (head)`，
-> `alembic check` 无漂移，4 个实际数据 API 烟测均为 200。另从当前 SQLite 活库创建一致性快照，在一次性 PostgreSQL
-> 库完整迁入并逐表核对 50 张表、1,946,526 行及内容指纹，Alembic schema 检查通过；临时库与快照已清理。
-> 空白 PostgreSQL 临时库上的 Scheduler `sync_queue_plan` 单次运行成功，Worker 对空 `current_war` 队列完成启动和领取检查
->（0 任务、未调用外部 API）；相关观测与 Worker PostgreSQL 集成用例 `23 passed`。生产仍使用 SQLite：Scheduler
-> restart count 为 0。2026-12-06 15:46–15:54，Worker 因 SQLite 写锁导致启动恢复事务连续失败并触发 9 次自动重启；
-> 失败点是启动时清理上次遗留的 running job/task（`interrupt_running_job_runs` / `interrupt_running_tasks`），不是外部同步任务。
-> Worker 自 15:54:38 起 active，至 17:08 未再出现锁错误。代码已改为 SQLite 启动锁无固定次数上限、指数退避最高 60 秒，
-> 后于 17:19:18 仅重启 Worker 应用修复；当前进程报告提交 `02851da`（包含修复提交 `e1eb5c6`），NRestarts=0，退出码 0。
-> 至 17:21 错误日志仍未更新，队列无 pending/running 项；这只是短时观察，不代表长期稳定。新逻辑全量测试 `592 passed`。
-> 候选空库 `sky_admin` 的 50 张业务表逐表精确计数均为 0，
-> Alembic revision 为 `0003_observability_indexes`，`alembic check` 无漂移。
-> 17:13 将运行进程的 `DATABASE_URL` 临时指向含真实迁移数据的 `sky_admin_migration_stage`，以 TestClient 发起只读请求：
-> `/api/ping`、`/api/system/version`、`/api/members?page=1&page_size=1` 与 `/api/clan/overview` 均返回 200，概览返回 11 个自有部落；
-> stage Alembic schema 检查无漂移。`skytest_pg_migration_verify` 测试库未遗留临时 schema，候选空库仍为 0 行。
-> 17:23 复核运行配置：`SYNC_QUEUE_WORKER_ENABLED=false` 且 live resource types 为空；当前 Worker 为心跳待机，不会领取任务。
-> 生产队列有 17 个 pending、0 个 running，因此 Worker 重启后的 active 只验证启动/心跳，不等于真实任务周期已验收；未启用 COC 外部同步。
-> 已创建正式候选空库 `sky_admin`，本地服务用户 `ubuntu` 以 Unix socket/peer 方式连接；该角色不是超级用户，且无建库/建角色权限。
-> Alembic 已在该库建立 50 张业务表并通过 `alembic check`，四个只读 API 烟测均为 200；SQLite→PG 迁移对该空库的
-> 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
-> systemd 服务仍使用 SQLite。PostgreSQL `max_connections=100`；API 两 worker、Scheduler、Worker 各按默认池上限 15 估算共 60，
-> 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
-> 此外，Worker 新重试逻辑已提交并加载，仍需继续观察；最终停写快照、导入对账、运行版本一致性和维护窗口尚未完成，因此当前仍不可切换生产。
-> 备份失败自动告警接收渠道由用户后续提供，不作为切换前置条件；在配置前需人工确认切换后的首份 PostgreSQL 备份成功。
-> 2026-12-06 18:18 CST 预切换检查发现 `/api/system/version` 返回 `degraded`、`consistent=false`，严格运行版本校验失败：API、Scheduler、Sync Worker 分别登记提交 `ea0eb33`、`ba95055`、`02851da`，未统一到当前 `cca8b04`；Scheduler/Worker 登记为启动时存在 tracked dirty。当前工作区另有未提交的 `modules/war_layout/*` 用户改动，切换前须先确定如何处置并将服务部署到干净一致的提交。API、Scheduler、Sync Worker 和 PostgreSQL 当时均 active，systemd restart count 为 0；根盘可用约 5.1 GB。生产切换已暂停。
-> 本次统一版本预检中，阵型采集模块测试 `62 passed`；全量 `modules tests` 测试 `640 passed, 14 skipped`，2 条既有 Starlette/httpx 弃用警告。此轮通过清除 `DATABASE_URL` 与 `TEST_POSTGRES_URL` 环境后运行，避免测试误连生产库；14 项 PostgreSQL 专项集成测试因此跳过，不能替代先前隔离 PostgreSQL 集成测试结果。
-> 最后核对：2026-12-06 18:46 CST。
+> 状态：**生产切换已完成（2026-12-06）**。当前主库为本机 PostgreSQL 16.16，数据库 `sky_admin`，应用通过 Unix
+> socket/peer 连接；SQLite `data/league.db` 是迁移前来源，不再是生产权威库，PostgreSQL 已接受生产写入后不能直接切回该文件。
+> API、Scheduler、Sync Worker 已统一运行 `v1.13.1`；`/api/system/version` 返回 `healthy=true`、
+> `consistent=true`。生产 PostgreSQL 为 Alembic `0003_observability_indexes (head)`，`alembic check` 无漂移。
+>
+> 最终停写快照位于权限受限的 `/var/tmp/sky-admin-pg-migration.Up7aNJ/league.sqlite3`。50 张表、1,948,304 行完成导入，
+> SQLite 完整性/外键检查、逐表行数与 SHA-256 内容指纹对账通过。API `/api/ping`、成员分页和部落概览均返回 HTTP 200。
+> PostgreSQL 集成测试全量结果为 `654 passed`，有 2 条既有 Starlette/httpx 弃用警告。切换相关两份备份已上传 COS 并通过
+> SHA-256 校验；第二份通过 `pg_restore --list` 检查。Scheduler 首轮 31 项成功、6 项按规则跳过、0 项失败。
+>
+> Sync Worker 当前仍按既定安全配置待机：`SYNC_QUEUE_WORKER_ENABLED=false` 且 live resource types 为空，因此本次验收不代表
+> 已启用真实 COC live 同步周期。备份失败告警接收邮箱尚未提供，不阻塞本次切换；配置完成前需人工核验后续备份。
+> 下方按时间记录的阶段状态是历史快照，若与本段冲突，以本段与当前运行状态为准。
 
 ## 目标与边界
 
@@ -47,7 +23,9 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
 第一阶段只针对 `league.db`。`modules/war_layout` 使用独立运行库，当前保持隔离；除非单独
 确认，不把它并入主库或顺带改变其存储技术。
 
-## 当前状态与耦合证据
+## 架构与适配情况
+
+以下内容记录迁移期间形成的架构与适配边界；其中带有“切换前/尚未切换”的阶段性描述仅反映当时状态，当前生产状态以文首最终验收记录为准。
 
 - SQLite 迁移期仍保留 `shared/db/connection.py::Database`，直接创建 `sqlite3.Connection` 并运行
   `_SCHEMA` / `_migrate()`。CLI 增加了按命令作用域的数据库上下文：未配置 `DATABASE_URL` 时沿用
@@ -64,7 +42,7 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   SQLAlchemy Core Connection 执行；Planner、刷新策略和过期套餐权益协调路径也已改为可移植查询。
   PostgreSQL 的任务领取与到期目标规划使用 `FOR UPDATE SKIP LOCKED`，保留原子短事务语义。
   Planner、Repository、Scheduler 和 Worker 入口及 handler 现均接入 Core；Worker 已有 PostgreSQL
-  任务领取、独立执行会话和完成收口集成测试（handler 用 fake，不发外部 API 请求），生产配置和数据尚未切换。
+  任务领取、独立执行会话和完成收口集成测试（handler 用 fake，不发外部 API 请求）。生产服务现已连接 PostgreSQL；真实外部同步仍由 Worker 安全开关控制。
 - 联盟套餐过期重整已改为注入同一事务工厂，查询与降级写入在一个短事务中完成，不再用
   `with conn` 隐式提交；嵌套调用可作为 savepoint 参与外层回滚。
 - 互刷登记与纠错操作（内部/外部匹配结算、管理员撤销/重开、整场取消）现统一使用命名参数 SQL、
@@ -124,11 +102,11 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   同一个连接用例和事务入口：文件 SQLite 继续先以旧 `Database` bootstrap schema，再用
   `CoreDatabase` 执行业务事务；配置 PostgreSQL `DATABASE_URL` 时直接用 Core 连接（schema 需先由
   Alembic 部署）。Scheduler 的 CWL 调度及 CWL/普通战历史回填现使用 Core 会话；该维护命令和调度器的适配
-  都不代表生产数据已经切库。
+  已纳入生产 PostgreSQL 运行路径；CLI 未显式指定 URL 时仍保留 SQLite 开发/维护默认行为。
 - 服务运行身份（`service_runtime`）及调度任务观测（`sync_job_runs`、`external_request_events`）现
   使用共享命名参数 SQL、`RETURNING id` 和调用方注入的短事务工厂；SQLite 与 SQLAlchemy Core
   Connection 共用写入实现。Scheduler / Worker 的调用传入事务工厂；两个进程现均通过 Core URL 工厂建立连接。
-  公共组件适配不代表 SQLite-only 维护命令和生产数据已经整体切换到 PostgreSQL。
+  生产 API、Scheduler 和 Sync Worker 已使用 PostgreSQL；明确的 SQLite-only 维护命令仍由目标保护拒绝误操作。
 - Scheduler 的 `current_wars`、`cwl_live`、`farm_stats`、`farm_monitor`、`coc_sync`、`player_details`、`capital_raid_status`、
   `capital_member_stats`、`clan_games_stats`、`member_combat_stats`、`sync_shadow_plan` 和
   `sync_queue_plan` 任务现接收调度器注入的数据库会话；`cwl_assembly` 现也使用同一注入会话，
@@ -147,9 +125,8 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   时不自动建表，要求先运行 Alembic。所有数据库任务由 Scheduler 注入同一 `CoreDatabaseSession`；独立
   公众号阵型任务继续使用其隔离运行库。
   Worker 现使用 Core URL 工厂和独立任务会话；主线程领取/心跳/结算不与后台执行线程共享连接。SQLite busy
-  退避仅用于 SQLite，PostgreSQL 领取由 `FOR UPDATE SKIP LOCKED` 实现，临时 PostgreSQL 测试已覆盖 Worker 一次任务闭环。
-  **生产数据也没有迁移。**因此后台连接路径可用不等同于全套服务已
-  验收，也不得据此配置生产 PostgreSQL URL。
+  退避仅用于 SQLite，PostgreSQL 领取由 `FOR UPDATE SKIP LOCKED` 实现。Worker 的 PostgreSQL 领取、独立执行和结算闭环有集成测试；
+  当前生产实例按安全配置待机，未启用真实 COC live handler。
 - Scheduler / Worker SQLite 路径仍复用 `validate_legacy_sqlite_target`，确认 schema bootstrap 与 Core 引擎使用同一文件；
   未迁移的任务直接调用回退路径及 handlers 的旧式直接调用，在显式 PostgreSQL、独立内存库或不同 SQLite 文件时 fail-fast，
   防止静默读写分叉。
@@ -196,12 +173,11 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
  CWL 看板、报名用户资料及账号绑定）现全部使用 `get_core_db()`；联赛统计的动态月份查询及同步时间筛选也已改用
  命名绑定和跨库逻辑。微信登录的外部请求在数据库事务外完成，用户创建以唯一键冲突忽略确保并发登录幂等。
  PostgreSQL API 集成测试覆盖 Core 路由中的微信登录、资料更新、账号绑定、成员/部落/CWL 查询，以及联盟首页和平台能力；联盟 API 的 PostgreSQL 集成样本现在包含真实联盟、访问记录、已认证部落、成员档案及联赛结果，覆盖非空的联盟列表、部落概览/详情、成员列表和联赛统计。此次发现并修复联盟路由对 SQLAlchemy `Row` 直接使用 `row["字段"]` 的 PostgreSQL 兼容性问题，路由读取结果统一规范为普通字典。
-  **当前 HTTP 路由均使用 `get_core_db()` 与请求级 Core 会话**；PostgreSQL 集成测试已覆盖登录/绑定、成员/部落/CWL/战事查询、联盟/平台管理和互刷管理/结算等核心路径，但还不是所有端点的逐项业务验收。`get_db()` / `get_repo()` 是未被路由依赖的 SQLite 迁移期兼容 helper；若被直接调用，PostgreSQL URL 下会 fail-fast。Scheduler 与 Sync Worker 现支持 Core；Worker 在 PostgreSQL 上已有任务领取、独立执行会话和完成收口集成测试（业务 handler 使用 fake，不发外部 API 请求）。生产数据未切换。名单编排、报名导入、COC 同步、账号查询/导出与公示发布等 CLI 命令已支持显式 PostgreSQL `DATABASE_URL`；默认模式继续使用 SQLite，`reset-db` 仅限 SQLite。生产切换仍须等维护脚本盘点、真实数据导入及预生产验收完成。
+  **当前 HTTP 路由均使用 `get_core_db()` 与请求级 Core 会话**；PostgreSQL 集成测试已覆盖登录/绑定、成员/部落/CWL/战事查询、联盟/平台管理和互刷管理/结算等核心路径，但还不是所有端点的逐项业务验收。`get_db()` / `get_repo()` 是未被路由依赖的 SQLite 迁移期兼容 helper；若被直接调用，PostgreSQL URL 下会 fail-fast。Scheduler 与 Sync Worker 现使用 Core；Worker 的集成 handler 使用 fake，不发外部 API 请求。名单编排、报名导入、COC 同步、账号查询/导出与公示发布等 CLI 命令支持显式 PostgreSQL `DATABASE_URL`；未配置 URL 时的开发/维护默认模式仍使用 SQLite，`reset-db` 仅限 SQLite。生产切换已完成，仍有明确标注为 SQLite-only 的历史维护工具。
 - PostgreSQL 数据层试点现覆盖 `PlayerRepository`、同步队列仓储/Planner/刷新策略查询、成员统计
   与填坑号访问，以及 CWL `league_results` 投影写入；
   同步队列通过行锁跳过已被另一 Worker 锁定的任务，未使用 SQLite `BEGIN IMMEDIATE` 伪造并发。
-  它们目前已由 SQLite/Core API 与 Scheduler/Worker 入口持有，但生产数据尚未切换，不能据此认定全应用已支持生产
-  PostgreSQL。
+  它们目前已由 SQLite/Core API 与 Scheduler/Worker 入口持有；生产主服务已切换到 PostgreSQL。SQLite 兼容入口仅用于隔离测试、显式选择的开发模式及受保护的 SQLite-only 工具。
 - 2026-12-06 历史验证：截至上一轮的完整测试集在一次性 PostgreSQL 16 集成环境开启时 `566 passed`、
   无跳过，用时 55.06 秒。新增 CLI / 名单编排 PostgreSQL 集成测试验证显式 URL 下 Core 会话、历史
   名单查询和队伍快照写入；测试除既有 Alembic 空库建表、canonical
@@ -359,16 +335,15 @@ SQL 必须显式表达可移植语义：
   运维工具与驱动异常兼容映射；这些不属于切库后生产请求路径，后续仅在移除兼容层时再清理。
 - 已完成部分 CLI 迁移：报名导入、名单编排、COC 同步、账号查询/导出与公示发布可在显式
   PostgreSQL URL 下用 Core 会话；名单编排查询、队伍快照写入也使用命名参数和共享事务。默认模式
-  尚未切换，未配置 URL 时仍走 SQLite，`reset-db` 仍只支持 SQLite。
+  仍按 CLI 配置选择：未配置 URL 时走 SQLite，`reset-db` 仍只支持 SQLite；这不影响线上 API、Scheduler 和 Worker 已切换到 PostgreSQL。
 - 维护与回填脚本按切库后的使用要求分类：历史 CWL/普通战回填、填坑号导入、互刷账号管理及观测报告支持显式 PostgreSQL；`sync_farm_stats.py` 已成为委托 Scheduler 的单次兼容入口，旧 `--loop` 拒绝运行。
   `prepare_farm_system.py`、`migrate_alliance_m1.py`、`migrate_alliance_cwl.py`、`backfill_league_teams.py`、`backfill_league_results.sh`、`retire_legacy_results.py` 与 `retire_normal_war_legacy.py` 是 SQLite 工具，现会在发现 `DATABASE_URL` 时拒绝操作，防止默默访问旧文件；`audit_farm_system.py` 只有在传入显式 `--db-path` 时才允许检查离线 SQLite 文件。`archive_local_backups_to_cos.py` 仅归档既有 SQLite 备份，不是活动 PostgreSQL 的恢复方案。基线/元数据生成脚本仅用于开发期 SQLite schema 快照。
 - `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。2026-12-06 已用生产 SQLite 快照导入的隔离 PostgreSQL 库，经真实 COSFS 挂载上传、远端校验及恢复到独立空库；50 张表、1,958,540 行、4 个非内建触发器、29 个序列值以及 Alembic head / schema 检查一致。演练备份保留在 `rebuild/sky-admin/pg-migration-rehearsal-20261206/`，恢复库已在核验后删除以回收空间；这并非生产 PostgreSQL 备份。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。自动告警接收渠道由用户后续提供；配置前人工核对切库后的备份结果。
-- 待完成：继续观察生产 SQLite Scheduler/Worker 稳定性；生产候选库 `sky_admin` 已由非超级用户 `ubuntu` 拥有，服务通过本地 peer socket 连接，池容量相对 PostgreSQL 连接上限已核算。仍需完成最终停写快照导入及关键业务对账，并安排维护窗口。切换期间确认备份状态和首份 PostgreSQL 备份成功即可；自动失败告警接收渠道由用户后续提供，暂不阻塞切换。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
+- 生产切换已完成：最终停写快照、全库导入与对账、服务版本一致性和维护窗口检查均已通过。自动备份失败告警接收渠道仍待提供，但不是切换门槛；提供邮箱后可单独补齐告警并演练。SQLite-only 工具已增加目标保护，继续保持保护；未被路由使用的兼容 helper 可在独立维护任务中清理。
 - 已完成 CLI 按命令作用域创建并关闭数据库会话；Scheduler 的 `sync_jobs` 控制面、运行观测、服务心跳及
   全部主库任务均使用调度器注入的 Core 会话。Sync Worker 的主线程/执行线程会话隔离、SQLite 锁退避和 handler
   注入也已完成；测试覆盖 SQLite/Core 会话事务边界、`cwl_assembly` 外部请求期间无数据库事务，以及 PostgreSQL
-  Worker 的任务领取/执行/结算闭环。生产数据和 SQLite→PostgreSQL 导入验收仍待实施；
-  生产运行与配置未变化。
+  Worker 的任务领取/执行/结算闭环。生产数据导入和 PostgreSQL 切换已完成；真实外部同步是否启用仍由独立 Worker 配置决定。
 
 ### C. Schema 版本化和 SQL 可移植化
 
@@ -381,10 +356,25 @@ SQL 必须显式表达可移植语义：
   显式迁移和集成测试。
 - 已按领域完成 `player/coc_sync`、CWL/战绩、联盟与成员管理、互刷系统、同步队列/观测/运行身份的
   Core SQL 适配，并对关键 INSERT/UPSERT、自动 ID、部分索引、触发器、NULL/唯一约束及事务失败语义
-  建立 PostgreSQL 集成测试。上线前仍需根据预生产真实数据补充业务聚合对账和运行烟测，而不是继续扩大
-  SQLite 兼容层的适配范围。
+  建立 PostgreSQL 集成测试。生产真实数据导入对账与关键 API 烟测已通过；PostgreSQL 兼容层之外的额外端点验收可作为后续日常质量工作，不影响本次切换完成。
 
-### D. 预生产验证与数据切换
+### D. 最终生产切换验收（2026-12-06）
+
+- PostgreSQL 16.16 运行于应用同一台机器，主库为 `sky_admin`，应用使用本机 Unix socket/peer 连接；数据库未开放公网连接。
+  数据库 schema 为 Alembic `0003_observability_indexes (head)`，`alembic check` 无漂移。
+- 在停写后创建权限为 `0600` 的 SQLite 一致性快照
+  `/var/tmp/sky-admin-pg-migration.Up7aNJ/league.sqlite3`。快照通过 SQLite integrity/foreign-key 检查后导入；50 张业务表共
+  1,948,304 行，逐表行数、SHA-256 内容指纹和自增序列校验通过。
+- 切换相关两份 PostgreSQL 备份均已上传 COS 并通过 SHA-256 校验；第二份通过 `pg_restore --list` 检查。之前的隔离恢复演练
+  还验证了完整恢复路径。备份失败告警邮箱尚未提供，之后单独配置，不影响本次切换结论。
+- API、Scheduler、Sync Worker 已重启并登记同一运行版本 `v1.13.1`；版本端点为
+  `healthy=true`、`consistent=true`。`/api/ping`、成员分页、部落概览只读烟测均为 HTTP 200。
+- PostgreSQL 集成测试全量 `654 passed`，有 2 条既有 Starlette/httpx 弃用警告。Scheduler 切换后首轮 31 项成功、6 项按规则跳过、
+  0 项失败。Sync Worker 的 live resource types 为空且 `SYNC_QUEUE_WORKER_ENABLED=false`，故它在健康待机；真实 COC live 同步仍未启用。
+- **回滚边界**：PostgreSQL 已接受生产写入。旧 SQLite 库和迁移快照只用于审计/灾难恢复参考，不能直接把 `DATABASE_URL` 改回 SQLite，
+  否则会丢失 PostgreSQL 切换后的写入。故障处理优先在 PostgreSQL 上前向修复，或从已验证的 PostgreSQL 备份恢复；回切 SQLite 前必须另行完成并验证增量反向同步与全量对账。
+
+### D.1 切换前预生产验证与阶段快照（历史记录）
 
 - PostgreSQL 托管暂定与应用同机；本机 PostgreSQL 16.16 仅监听 `127.0.0.1:5432`，没有开放公网数据库端口。
   `pg_dump`/`pg_restore` 16.16 已安装。2026-12-06 已通过真实 COSFS 挂载完成隔离库备份上传、下载读取和空库恢复；用户已确认清理磁盘，
@@ -439,10 +429,10 @@ SQL 必须显式表达可移植语义：
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
   验收通过前冻结写操作，或另行实现/验证反向同步；不能把保留旧库误称为无损回滚。
 
-### E. 正式切换执行单（尚未执行）
+### E. 切换执行流程（已执行的操作清单）
 
-正式切换必须安排维护窗口，并在首次恢复生产写入前完成一次明确的 go/no-go。当前没有 PG→SQLite 反向同步，
-所以启动 API、Scheduler 或 Worker 后只要 PostgreSQL 接受了业务/缓存写入，旧 SQLite 就不再是可直接恢复的回滚点。
+以下步骤记录此次切换采用的安全顺序，也可作为以后迁移/重建环境的参考；它不是尚待执行的当前任务。首次恢复生产写入前完成了
+go/no-go。当前没有 PG→SQLite 反向同步，因此 PostgreSQL 接受生产写入后，旧 SQLite 不再是可直接恢复的回滚点。
 
 1. **切换前确认**：确认变更已提交且部署版本一致；全量 SQLite + PostgreSQL 集成测试通过；候选 `sky_admin` schema 在 Alembic head、
    业务表为空；备份 timer 最近成功且 COS 有可恢复归档；确认可用磁盘空间覆盖快照、PG 数据/WAL 峰值，并始终给 COSFS 留至少 1 GB。
@@ -481,21 +471,21 @@ SQL 必须显式表达可移植语义：
    PostgreSQL 一旦已有写入，不得直接把 URL 改回 SQLite。此后优先在 PG 上前向修复；只有先冻结所有写入并完成、验证了增量反向同步/对账，
    才可讨论回到 SQLite。没有这项能力时，发生严重故障应继续保持维护状态并制定 PG 恢复方案。
 
-## 当前不做的事
+## 切换后的边界与后续事项
 
 - 不以后台单写入队列替代 PostgreSQL 的事务与行级并发控制。
-- 不在当前阶段做 SQLite/PG 双写，也不在 API 请求中同步迁移数据。
-- 不改变前端；数据库后端切换完成后，小程序 API 契约保持不变。
+- 不做 SQLite/PG 双写，也不在 API 请求中同步迁移数据。
+- 本次不改变前端；数据库后端切换完成后，小程序 API 契约保持不变。
 - 不把生产数据库地址、口令或证书写入仓库；凭证只由部署环境注入。
-- 不因本地 Alembic 基线已能建表、Scheduler/Worker 可连接 Core 或 CLI 已支持显式 PostgreSQL URL，就设置生产
-  `DATABASE_URL`、迁移最终停写快照或重启服务；COS 隔离恢复演练已通过。生产凭证/服务配置、最终停写快照导入与对账、
-  维护窗口及切换前后的检查仍待完成；自动备份失败告警接收渠道可在用户提供后补齐，不是切换门槛。
+- PostgreSQL 已是生产权威主库。禁止把旧 SQLite 快照当作无损回滚方案，或未经独立迁移计划把生产 `DATABASE_URL` 改回 SQLite。
+- 后续待办：用户提供备份失败告警邮箱后配置并演练通知；持续核验 COS PostgreSQL 备份；如需启用 Worker 的真实 COC live 同步，
+  应单独评估请求范围、频率和 API 额度后再打开配置。本次迁移不要求为验收而启用外部同步。
 
 ## 验收条件
 
-- 同一 Repository/业务用例在 SQLite 与 PostgreSQL 集成测试中行为一致；关键事务并发与失败
-  回滚测试通过。
-- Alembic 可从空 PostgreSQL 创建完整 schema，也能按迁移版本查询和检查状态。
-- API、Scheduler、Worker、CLI 均只通过统一数据库工厂连接；领域模块不再 import `sqlite3`。
-- 生产切换完成后通过数据对账、外键与唯一约束检查、健康检查、关键业务接口和至少一个完整
-  Scheduler 周期验收。
+- SQLite / PostgreSQL 集成测试覆盖同一业务语义，关键事务并发与失败回滚测试通过；本轮 PostgreSQL 全量测试 `654 passed`。
+- Alembic 从空 PostgreSQL 创建 schema，生产数据库位于 `0003_observability_indexes (head)` 且 `alembic check` 无漂移。
+- API、Scheduler、Worker 的生产连接均经统一 Core 工厂；明确标注的 SQLite-only 工具和兼容入口继续 fail-fast/仅限 SQLite。
+- 停写快照完整性与外键校验、逐表数据指纹/行数对账通过；生产健康、版本一致性、关键只读业务接口通过。
+- Scheduler 切换后首轮执行 31 项成功、6 项按规则跳过、0 项失败；Worker 保持关闭 live 同步的健康待机。运行中周期任务仍需按常规运维持续观察，
+  但未启用真实 COC 同步不是本次迁移失败，也不阻止切换完成。

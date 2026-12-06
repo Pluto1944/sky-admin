@@ -1,12 +1,13 @@
 # 02 — 数据库结构与数据所有权
 
-> 数据库：SQLite `data/league.db`。DDL 与幂等迁移的唯一位置是
-> `shared/db/connection.py`；本文件说明业务语义，而不是替代代码。
+> 生产主库：PostgreSQL 16.16，数据库 `sky_admin`，通过本机 Unix socket 连接。主库 schema 的规范 metadata 位于
+> `shared/db/schema.py`，Alembic 迁移位于 `shared/db/migrations/`；生产入口通过 `shared/db/core.py` 管理连接和事务。
+> `shared/db/connection.py` 与本文早期 SQLite bootstrap 说明仅用于兼容、隔离测试或历史迁移，不代表当前生产存储。
+> 本文件说明业务语义，而不是替代代码。
 
-API worker 和 Scheduler 启动时可能同时首次连接数据库。`Database.init_schema()` 会按规范化后的
-数据库路径使用本机 advisory lock 串行执行建表和迁移；对应的 `.schema.lock` 文件只用于互斥，不承载
-数据库数据，进程退出后内核会自动释放锁。正常启动时
-只校验联盟触发器定义，只有发现旧版或漂移定义才在一个短事务中替换，避免每次启动都重写 SQLite schema。
+2026-12-06 已完成主库生产切换：50 张业务表、1,948,304 行从停写 SQLite 快照导入 `sky_admin`，导入器逐表校验行数和
+SHA-256 内容指纹；Alembic 位于 `0003_observability_indexes (head)` 且 `alembic check` 无漂移。生产 API、Scheduler、Sync Worker
+通过统一的 Core 数据库工厂连接 PostgreSQL。SQLite schema/bootstrap 段落描述的是此前兼容路径，不应再用于生产恢复或运行状态判断。
 
 ## 表概览
 
@@ -76,7 +77,7 @@ CWL 配置作为范围与权限依据。公共 COC 事实仍按全局 Tag 保存
 - `wechat_users.role` 暂留给旧 API 兼容，不是新联盟权限依据；M1 按已确认的兼容策略，将迁移时已经存在的苍穹微信用户默认映射为联盟管理员，但不修改该遗留字段；
 - 固定配置迁入的 12 个苍穹自有部落作为内部可信存量标记为已认证，确保 M2 接入权限后现有用户可见范围不突然收窄；该规则不适用于以后新增的免费或付费联盟部落；
 - 所有用户通过普通入口最多创建一个有效免费联盟；超级管理员只有通过“超级管理”平台接口才可为运营和测试创建多个，因此不使用数据库唯一索引表达个人创建规则。免费、付费套餐的有效部落上限分别为 1、10，内部套餐为苍穹迁移保留更高上限；`alliances.clan_limit_override` 仅供平台超级管理自动扩容单个联盟，普通首领和管理员仍由服务层按套餐上限校验；
-- 部落数量约束由 SQLite trigger 执行，新增部落、重新启用部落、切换套餐或降低套餐配额都不能绕过；
+- 部落数量约束由数据库 trigger 执行，新增部落、重新启用部落、切换套餐或降低套餐配额都不能绕过；
 - `alliance_visits` 记录已登录用户最多 50 条浏览历史、最近访问和默认选择；它可以授权普通只读访问，但不能替代 `alliance_members`，也不能授权写操作或管理数据；
 - `alliance_audit_events.event_key` 用于让同一份迁移清单重复应用时不产生重复审计。
 - 部落认证以 `(alliance_id, clan_tag)` 为单位；同一部落可被多个联盟订阅。普通用户后续发起自助认证时，
@@ -215,7 +216,8 @@ F4 的 `farm_matches`、`farm_score_ledger` 和 `farm_registration_attempts` 分
 - 联盟名称不是业务键；角色必须按 `(alliance_id, user_id)` 查询。访问过联盟不等于加入联盟，
   未认证部落中的管理角色也不能仅凭角色字段取得管理数据。
 - 不在 API 请求路径访问 COC、ClashKing 或腾讯文档；先由任务或显式回填落本地。
-- SQLite schema 或批量写入前必须创建并验证一致性备份；生产备份使用 `scripts/backup_to_cos.py`。
+- PostgreSQL schema 或批量写入前必须创建并验证备份；生产备份由 `scripts/backup_to_cos.py` 生成 PostgreSQL custom-format dump，
+  上传后校验 SHA-256，并以 `pg_restore --list` 检查归档结构。
 
 ## 重建与恢复
 
@@ -231,5 +233,6 @@ F4 的 `farm_matches`、`farm_score_ledger` 和 `farm_registration_attempts` 分
 | `farm_auth_events` | 可丢弃认证观测记录；不作为账号或授权事实 |
 | `cwl_assembly_cache` 未冻结记录 | 由月初检查窗口重新核对；冻结结果不可用重算值替换 |
 
-恢复 COS SQLite 快照后须运行 `PRAGMA integrity_check`、重启 `sky-admin.service` 与
-`sky-scheduler.service`，再验证 `/api/ping` 与目标业务接口。
+生产恢复优先使用 COS 中的 PostgreSQL custom-format dump，并恢复到隔离空库后检查 Alembic、外键/唯一约束和关键业务数据；
+禁止将 dump 未经验证直接覆盖生产库。迁移前 SQLite 快照只用于迁移审计或人工恢复分析，不能在 PostgreSQL 已有新写入后直接切回。
+切换或恢复后，按维护流程重启 `sky-admin.service`、`sky-scheduler.service` 与 `sky-sync-worker.service`，再验证运行版本及目标业务接口。
