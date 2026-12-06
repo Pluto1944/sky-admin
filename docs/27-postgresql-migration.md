@@ -25,6 +25,8 @@
 > 17:13 将运行进程的 `DATABASE_URL` 临时指向含真实迁移数据的 `sky_admin_migration_stage`，以 TestClient 发起只读请求：
 > `/api/ping`、`/api/system/version`、`/api/members?page=1&page_size=1` 与 `/api/clan/overview` 均返回 200，概览返回 11 个自有部落；
 > stage Alembic schema 检查无漂移。`skytest_pg_migration_verify` 测试库未遗留临时 schema，候选空库仍为 0 行。
+> 17:23 复核运行配置：`SYNC_QUEUE_WORKER_ENABLED=false` 且 live resource types 为空；当前 Worker 为心跳待机，不会领取任务。
+> 生产队列有 17 个 pending、0 个 running，因此 Worker 重启后的 active 只验证启动/心跳，不等于真实任务周期已验收；未启用 COC 外部同步。
 > 已创建正式候选空库 `sky_admin`，本地服务用户 `ubuntu` 以 Unix socket/peer 方式连接；该角色不是超级用户，且无建库/建角色权限。
 > Alembic 已在该库建立 50 张业务表并通过 `alembic check`，四个只读 API 烟测均为 200；SQLite→PG 迁移对该空库的
 > 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
@@ -32,7 +34,7 @@
 > 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
 > 此外，Worker 新重试逻辑已提交并加载，仍需继续观察；备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
 > 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
-> 最后核对：2026-12-06 17:21 CST。
+> 最后核对：2026-12-06 17:23 CST。
 
 ## 目标与边界
 
@@ -427,6 +429,9 @@ SQL 必须显式表达可移植语义：
   SQLite 锁发生在旧版 schema bootstrap / 任务领取路径的记录，最近一轮则明确为 Worker 启动恢复写锁。最新修复已在 17:19:18 通过
   systemd 重启加载，登记版本为 `02851da`（包含 `e1eb5c6`），API 与 Scheduler 未重启。至 17:21 Worker active、NRestarts=0、退出码 0，
   错误日志仍停留在 15:54；队列短暂清空。新实例观察时间很短，仍需继续验证，不据此宣称锁问题已彻底消失。
+- 2026-12-06 17:23 CST 复核当前 Worker 配置：`SYNC_QUEUE_WORKER_ENABLED=false`、`SYNC_QUEUE_LIVE_TYPES` 为空，service 仅执行运行身份/心跳待机；
+  当前 SQLite 队列有 17 个 live pending、0 个 running。此次 worker 重启没有激活任何外部 COC 请求。PostgreSQL Worker 的领取、fake handler
+  执行和结算闭环由隔离集成测试覆盖；若要验收真实外部同步周期，需要单独安排受控范围，不应为测试而在生产打开 Worker 开关。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
