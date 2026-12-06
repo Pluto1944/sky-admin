@@ -9,10 +9,11 @@
 > 2026-12-06 已将隔离迁移库的 PostgreSQL custom-format 备份上传真实 COS 挂载，校验远端清单后从挂载读取并恢复到
 > 独立空库；50 张业务表、1,958,540 行、4 个触发器、29 个序列值、Alembic head 与 schema 检查均一致。
 > 这仍是预生产演练：线上服务仍使用 SQLite，尚未切换 `DATABASE_URL`。2026-12-06 的真实 COS 恢复演练已通过，
-> 临时恢复库已在核验后清理；本机隔离 PostgreSQL 全量测试 `588 passed`。当前生产 `sky-scheduler.service`
-> 仍因 SQLite schema bootstrap 遇到 `database is locked` 而自动重启；只读检查发现旧 `sky-sync-worker` 进程仍打开
-> `league.db-journal`。已提交 Worker 每轮关闭空闲运行会话的修复，但生产 Worker 尚未重启加载该改动，因此调度器稳定性
-> 仍未验收。用户已确认清理过磁盘；当前根盘可用约 5.1 GB，切换前仍需根据迁移后的空间增长复核余量。
+> 临时恢复库已在核验后清理；隔离 PostgreSQL 全量测试 `590 passed`。为避免 SQLite 可观测性过期记录清理长期持有写锁，
+> 已增加短事务分批清理及索引；应用到迁移副本 PostgreSQL 后，Alembic 为 `0003_observability_indexes (head)`，
+> `alembic check` 无漂移，4 个实际数据 API 烟测均为 200。生产仍使用 SQLite：Worker 已加载会话轮换修复，Scheduler
+> 已恢复运行，两轮 `sync_queue_plan` 成功，当前 systemd 未再重启；仍需观察更长运行周期及完成 PG 受控周期验收。
+> 用户已确认清理过磁盘；当前根盘可用约 5.2 GB，切换前仍需根据迁移后的空间增长复核余量。
 > 此外，生产最小权限连接凭证、备份失败告警、Scheduler/Worker 受控周期验收、最终业务聚合对账及
 > 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
 > 最后核对：2026-12-06。
@@ -237,11 +238,17 @@ Sync Worker 和 CLI 的连接、事务及 schema 迁移入口。迁移应保留�
   SQLite schema bootstrap 中 `sqlite3.OperationalError: database is locked`；API 与 Sync Worker 当时为运行状态。
   仅完成只读诊断，未重启服务、未调整 SQLite 数据或生产配置。恢复 Scheduler 稳定是 PostgreSQL 切换的前置条件。
 - 2026-12-06 SQLite 锁修复与复核：Scheduler schema bootstrap 增加有限退避重试；Sync Worker 主循环现在每轮关闭
-  并重建运行会话，确保偶发遗留事务不会跨轮次持有 SQLite 锁。新增两项回归测试，完整 PostgreSQL 集成套件
-  `588 passed`（2 条 Starlette/httpx 弃用警告，用时 59.72 秒）。代码已提交 `cf5601b`。重试不能替代锁源治理：
-  只读复核时生产 Worker 的 PID 732103 仍打开 `data/league.db-journal`，Scheduler 已累计自动重启 94 次且最近仍退出码 1；
-  Worker 会话轮换还未由线上进程加载，Scheduler 尚未恢复，切换前必须先完成受控 Worker 重启并观察调度器稳定。
-  当前根盘可用约 5.1 GB；用户已表示磁盘空间已清理。该轮没有重启生产服务、修改生产数据库配置或切换数据库。
+  并重建运行会话，确保偶发遗留事务不会跨轮次持有 SQLite 锁。修复分别提交为 `cf5601b` 与
+  `ba95055`；后者还为观测过期清理增加 `started_at` / `run_id` 索引，并将删除分为每批 250 条的短事务。
+  调整前，Scheduler 启动后的观测清理长时间占用 SQLite 写锁；一次只读统计看到 6,917 条过期运行记录，关联事件表
+  缺少外键索引。该清理最终完成，Scheduler 曾累计自动重启 98 次；之后受控重启 Worker，Worker 在无队列任务执行时
+  成功加载会话轮换修复；API 保持运行，SQLite 可读，过期观测记录为 0、清理后的当前队列无 running 任务。
+  新 schema 已由生产 Scheduler 的 SQLite bootstrap 创建并核实索引存在。隔离 PostgreSQL 全量测试 `590 passed`、
+  2 条既有 Starlette/httpx 弃用警告，用时 59.93 秒；修复后的 Scheduler 于 15:58:49 恢复，至 16:00:51
+  至少完成两轮 `sync_queue_plan` 成功与 Worker 心跳，systemd restart count 保持 0。数据库副本完成
+  `alembic upgrade head` 到 `0003_observability_indexes`、`alembic check` 无漂移；`/api/ping`、
+  `/api/system/version`、`/api/members?page=1&page_size=1`、`/api/clan/overview` 均返回 200。当前生产
+  `DATABASE_URL` 未改，未切换 PostgreSQL；仍需更长周期观察及 PostgreSQL Scheduler/Worker 受控验收。
 - 2026-12-06 迁移回归与启动烟测：完整 PostgreSQL 集成测试为 `586 passed`、2 条既有 Starlette/httpx 弃用警告，
   用时 58.78 秒。首次直接创建 API 实例时发现当前 FastAPI 0.141.1 已不提供 `add_event_handler`，导致新进程
   无法启动；应用资源释放已改用 FastAPI lifespan，并新增关闭时释放 Core Engine 的测试。另修复 6 处 PostgreSQL
@@ -336,7 +343,7 @@ SQL 必须显式表达可移植语义：
 - 维护与回填脚本按切库后的使用要求分类：历史 CWL/普通战回填、填坑号导入、互刷账号管理及观测报告支持显式 PostgreSQL；`sync_farm_stats.py` 已成为委托 Scheduler 的单次兼容入口，旧 `--loop` 拒绝运行。
   `prepare_farm_system.py`、`migrate_alliance_m1.py`、`migrate_alliance_cwl.py`、`backfill_league_teams.py`、`backfill_league_results.sh`、`retire_legacy_results.py` 与 `retire_normal_war_legacy.py` 是 SQLite 工具，现会在发现 `DATABASE_URL` 时拒绝操作，防止默默访问旧文件；`audit_farm_system.py` 只有在传入显式 `--db-path` 时才允许检查离线 SQLite 文件。`archive_local_backups_to_cos.py` 仅归档既有 SQLite 备份，不是活动 PostgreSQL 的恢复方案。基线/元数据生成脚本仅用于开发期 SQLite schema 快照。
 - `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。2026-12-06 已用生产 SQLite 快照导入的隔离 PostgreSQL 库，经真实 COSFS 挂载上传、远端校验及恢复到独立空库；50 张表、1,958,540 行、4 个非内建触发器、29 个序列值以及 Alembic head / schema 检查一致。演练备份保留在 `rebuild/sky-admin/pg-migration-rehearsal-20261206/`，恢复库已在核验后删除以回收空间；这并非生产 PostgreSQL 备份。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。切库后的备份成功率需进入服务告警。
-- 待完成：生产 Worker 会话轮换修复已提交，但尚未重启加载；需受控重启 `sky-sync-worker` 后确认 journal 锁释放，并观察 `sky-scheduler.service` 不再自动重启且调度任务可运行。随后建立 PostgreSQL 备份失败告警；配置并验证生产服务使用的最小权限 PostgreSQL 凭证与连接池容量；完成 Scheduler/Worker 的受控预生产周期、关键业务聚合对账以及切换/回滚操作演练。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
+- 待完成：生产 SQLite 的 Scheduler/Worker 刚恢复，仍需较长时间运行观察；PG 迁移副本已在 PostgreSQL `0003_observability_indexes` head，API 冒烟通过，但 Scheduler/Worker 尚未在 PG 副本上进行受控周期运行。还需建立 PostgreSQL 备份失败告警；配置并验证生产服务使用的最小权限 PostgreSQL 凭证与连接池容量；完成关键业务聚合对账以及切换/回滚操作演练。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
 - 已完成 CLI 按命令作用域创建并关闭数据库会话；Scheduler 的 `sync_jobs` 控制面、运行观测、服务心跳及
   全部主库任务均使用调度器注入的 Core 会话。Sync Worker 的主线程/执行线程会话隔离、SQLite 锁退避和 handler
   注入也已完成；测试覆盖 SQLite/Core 会话事务边界、`cwl_assembly` 外部请求期间无数据库事务，以及 PostgreSQL
@@ -361,15 +368,16 @@ SQL 必须显式表达可移植语义：
 
 - PostgreSQL 托管暂定与应用同机；本机 PostgreSQL 16.16 仅监听 `127.0.0.1:5432`，没有开放公网数据库端口。
   `pg_dump`/`pg_restore` 16.16 已安装。2026-12-06 已通过真实 COSFS 挂载完成隔离库备份上传、下载读取和空库恢复；用户已确认清理磁盘，
-  当前根盘可用约 5.1 GB。生产服务最小权限凭证、连接池容量及迁移后磁盘增长余量仍需在切换前复核。
+  当前根盘可用约 5.2 GB。生产服务最小权限凭证、连接池容量及迁移后磁盘增长余量仍需在切换前复核。
 - 已使用生产 SQLite 一致性快照在本机隔离迁移库完成一次 50 张表全量导入；工具核对源/目标逐表行数、内容
   SHA-256 和 serial 序列，SQLite 完整性/外键预检通过。Alembic revision 为 head 且无 schema 漂移；本机 custom-format
   dump 恢复到空库也已通过；真实 COS 恢复演练已通过。仍需依据该快照核对关键业务聚合。
-- API 单进程只读烟测和本机隔离 PostgreSQL 全量测试（`586 passed`）均通过。真实 COS 恢复演练将 50 张业务表的行数及序列、触发器
-  定义与源隔离库逐项比较，Alembic revision 为 head 且 schema 无漂移。Scheduler/Worker 的 PostgreSQL 集成测试覆盖会话、
+- API 单进程只读烟测和本机隔离 PostgreSQL 全量测试（`590 passed`）均通过。真实 COS 恢复演练将 50 张业务表的行数及序列、触发器
+  定义与源隔离库逐项比较，迁移副本 Alembic revision 为 `0003_observability_indexes (head)` 且 schema 无漂移。Scheduler/Worker 的 PostgreSQL 集成测试覆盖会话、
   领取/执行/结算等路径，但 Worker handler 使用 fake，没有访问外部服务；另已对一个部落单次运行 Scheduler `current_wars`
-  canary。尚未在隔离预生产配置中运行 Scheduler/Worker 受控周期（COC/腾讯文档调用需要单独限制）；生产 Scheduler
-  当前也未稳定运行，完成恢复及受控周期验收后再安排生产维护窗口。
+  canary。尚未在隔离预生产配置中运行 Scheduler/Worker 受控周期（COC/腾讯文档调用需要单独限制）。生产 SQLite
+  Scheduler/Worker 已恢复运行，2026-12-06 16:00 前核实 Scheduler restart count 为 0 且队列计划任务和 Worker 心跳成功；
+  仍需更长时间观察，再安排 PostgreSQL 受控周期与生产维护窗口。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
