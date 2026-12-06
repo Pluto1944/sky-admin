@@ -48,6 +48,39 @@ def resolve_database_url(value: str | URL | None = None) -> URL:
     return url
 
 
+def validate_legacy_sqlite_target(db_path: str, *, component: str) -> None:
+    """Prevent a legacy SQLite runtime from silently diverging from DATABASE_URL.
+
+    During staged migration, some entry points still use ``Database(db_path)``. If an
+    explicit URL points at PostgreSQL or another SQLite file, that entry point must fail
+    instead of quietly writing to a different database than Core-backed API paths.
+    """
+    raw_url = os.environ.get("DATABASE_URL")
+    if raw_url is None or raw_url.strip() == "":
+        return
+
+    configured_url = resolve_database_url(raw_url)
+    if configured_url.get_backend_name() != "sqlite":
+        raise RuntimeError(
+            f"DATABASE_URL 指向 {configured_url.get_backend_name()}，但 {component} 仍使用旧 SQLite Database；"
+            "为避免数据库读写分叉，当前拒绝启动。"
+        )
+
+    configured_path = configured_url.database
+    if db_path == ":memory:" or configured_path in {None, "", ":memory:"}:
+        raise RuntimeError(
+            f"{component} 的旧 SQLite 连接与 DATABASE_URL 使用不同的内存库；"
+            "为避免数据库读写分叉，当前拒绝启动。"
+        )
+    if os.path.realpath(os.path.abspath(configured_path)) != os.path.realpath(
+        os.path.abspath(db_path)
+    ):
+        raise RuntimeError(
+            f"DATABASE_URL 与 {component} 使用的 SQLite 数据路径不一致；"
+            "为避免数据库读写分叉，当前拒绝启动。"
+        )
+
+
 def create_database_engine(value: str | URL | None = None, **engine_options) -> Engine:
     """Create a SQLAlchemy 2.x engine with safe SQLite defaults and PG pre-ping."""
     url = resolve_database_url(value)
@@ -95,6 +128,23 @@ class CoreDatabase:
             yield connection
 
     @contextmanager
+    def session(self) -> Iterator["CoreDatabaseSession"]:
+        """Yield a request/task-scoped Core session on one checked-out connection.
+
+        Reads may autobegin a SQLAlchemy transaction before a service enters its write
+        boundary. ``CoreDatabaseSession.transaction`` then owns and commits that root
+        transaction; explicitly nested business scopes use savepoints. Uncommitted work
+        is rolled back when the session exits.
+        """
+        with self.engine.connect() as connection:
+            session = CoreDatabaseSession(self, connection)
+            connection.info["_core_database_session"] = session
+            try:
+                yield session
+            finally:
+                session.close()
+
+    @contextmanager
     def transaction(
         self,
         *,
@@ -110,6 +160,16 @@ class CoreDatabase:
         active_connection = (
             connection if connection is not None else self.engine.connect()
         )
+
+        session = active_connection.info.get("_core_database_session")
+        if session is not None:
+            try:
+                with session.transaction(write=write) as scoped_connection:
+                    yield scoped_connection
+            finally:
+                if owns_connection:
+                    active_connection.close()
+            return
 
         try:
             if not active_connection.in_transaction() and self._is_sqlite:
@@ -137,3 +197,57 @@ class CoreDatabase:
         """Dispose the engine if this object created it."""
         if self._owns_engine:
             self.engine.dispose()
+
+
+class CoreDatabaseSession:
+    """Connection and Unit-of-Work facade for one request or background task."""
+
+    def __init__(self, database: CoreDatabase, connection: Connection):
+        self.database = database
+        self.conn = connection
+        self._transaction_depth = 0
+        self._closed = False
+
+    @contextmanager
+    def transaction(self, *, write: bool = True) -> Iterator[Connection]:
+        """Commit one root unit of work and isolate nested scopes with savepoints."""
+        if self._closed:
+            raise RuntimeError("database session is closed")
+
+        root = self._transaction_depth == 0
+        if root:
+            active_transaction = self.conn.get_transaction()
+            if active_transaction is None:
+                if self.database._is_sqlite:
+                    self.conn = self.conn.execution_options(
+                        sqlite_begin_immediate=write,
+                    )
+                    self.conn.info["_core_database_session"] = self
+                transaction = self.conn.begin()
+            else:
+                transaction = active_transaction
+        else:
+            transaction = self.conn.begin_nested()
+
+        self._transaction_depth += 1
+        try:
+            yield self.conn
+        except BaseException:
+            transaction.rollback()
+            raise
+        else:
+            transaction.commit()
+        finally:
+            self._transaction_depth -= 1
+
+    def close(self) -> None:
+        """Discard unfinished read or write work before the connection is returned."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.conn.in_transaction():
+                self.conn.rollback()
+        finally:
+            if self.conn.info.get("_core_database_session") is self:
+                self.conn.info.pop("_core_database_session", None)
