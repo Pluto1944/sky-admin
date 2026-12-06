@@ -31,6 +31,14 @@ def test_local_prune_candidates_keep_newest(tmp_path: Path) -> None:
     assert [path.name for path in local_prune_candidates(files, 2)] == ["backup-0.db"]
 
 
+def test_local_prune_candidates_keep_zero_selects_every_file(tmp_path: Path) -> None:
+    files = [tmp_path / f"backup-{index}.db" for index in range(3)]
+    for path in files:
+        path.touch()
+
+    assert set(local_prune_candidates(files, 0)) == set(files)
+
+
 def test_backup_files_detects_sqlite_when_db_is_not_the_final_suffix(tmp_path: Path) -> None:
     sqlite_path = tmp_path / "league.db.before-migration"
     _backup(sqlite_path, "saved")

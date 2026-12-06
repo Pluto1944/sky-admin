@@ -133,7 +133,7 @@ venv/bin/python scripts/migrate_sqlite_to_postgres.py \
 | `retire_legacy_results.py` / `retire_normal_war_legacy.py` | SQLite 旧表退役工具；配置 `DATABASE_URL` 时拒绝运行 |
 | `audit_farm_system.py` | SQLite 只读一致性检查；若配置 `DATABASE_URL`，必须显式传入离线备份的 `--db-path` |
 | `backup_to_cos.py` | 按 `DATABASE_URL` 备份活动主库：SQLite 使用 Online Backup，PostgreSQL 使用经 `pg_restore --list` 校验的 custom-format `pg_dump`；另保留阵型库快照并上传到已挂载 COS；`.env` 永不进入备份 |
-| `archive_local_backups_to_cos.py` | 将 `data/backups` 的历史 SQLite 备份校验后归档 COS；默认 dry-run，显式清理时保留最新两份本地副本 |
+| `archive_local_backups_to_cos.py` | 将 `data/backups` 根目录的静态 SQLite 备份校验后归档 COS；生产定时任务在归档校验成功后清理本地副本 |
 
 ---
 
@@ -235,16 +235,16 @@ venv/bin/python scripts/backup_to_cos.py --dry-run
 ## `archive_local_backups_to_cos.py` — 本地历史备份归档
 
 `sky-admin-cos-archive.timer` 每天本机时间 03:35 执行，在 03:15 的恢复快照完成后，归档
-`data/backups/` 中的静态 SQLite 备份到
+`data/backups/` 根目录中的静态 SQLite 备份到
 `/sky_coc/archive/sky-admin/local-db-backups/<UTC 时间戳>/`。每个文件先执行
 `PRAGMA integrity_check`，上传后校验 SHA-256，最后写入 `manifest.json`；只有全部成功后才删除
-较旧的本地副本，并始终保留按修改时间最新的两份。
+本机副本，不保留本地热备。子目录和压缩备份文件不在自动归档范围内。
 
 它不会处理活动 `league.db`、`.env`、运行目录、任意用户目录或 `recovery-quarantine`。手工验证：
 
 ```bash
 venv/bin/python scripts/archive_local_backups_to_cos.py
-venv/bin/python scripts/archive_local_backups_to_cos.py --apply --prune-local --keep-local 2
+venv/bin/python scripts/archive_local_backups_to_cos.py --apply --prune-local --keep-local 0
 ```
 
 ---

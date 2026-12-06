@@ -13,6 +13,6 @@ WorkingDirectory=/home/ubuntu/YANG/sky-admin
 Environment="PATH=/home/ubuntu/YANG/sky-admin/venv/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="SKY_ADMIN_ENV=production"
 ExecStartPre=/usr/bin/mountpoint -q /sky_coc
-ExecStart=/home/ubuntu/YANG/sky-admin/venv/bin/python scripts/archive_local_backups_to_cos.py --apply --prune-local --keep-local 2
+ExecStart=/home/ubuntu/YANG/sky-admin/venv/bin/python scripts/archive_local_backups_to_cos.py --apply --prune-local --keep-local 0
 StandardOutput=append:/var/log/sky-admin-cos-archive.log
 StandardError=append:/var/log/sky-admin-cos-archive-error.log
