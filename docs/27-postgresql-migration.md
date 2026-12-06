@@ -6,8 +6,10 @@
 > SHA-256 指纹和自增序列。已按“暂放同一台机器”安装 PostgreSQL 16.16，服务仅监听 `127.0.0.1:5432`；生产
 > SQLite 一致性快照已导入隔离迁移库，并完成 Alembic head / schema 检查。当前完整测试 `586 passed`，有 2 条
 > Starlette/httpx 依赖弃用警告；隔离 API 烟测和本机 `pg_dump` → 空库 `pg_restore` 演练均通过。
-> 这只是预生产演练：线上服务仍使用 SQLite，尚未切换 `DATABASE_URL`；实际 COS 备份恢复、Scheduler/Worker
-> 预生产运行验收、切换窗口与回滚执行方案仍未完成，因此当前仍不可切换生产。
+> 2026-12-06 已将隔离迁移库的 PostgreSQL custom-format 备份上传真实 COS 挂载，校验远端清单后从挂载读取并恢复到
+> 独立空库；50 张业务表、1,958,540 行、4 个触发器、29 个序列值、Alembic head 与 schema 检查均一致。
+> 这仍是预生产演练：线上服务仍使用 SQLite，尚未切换 `DATABASE_URL`；生产最小权限连接凭证、备份失败告警、
+> Scheduler/Worker 受控周期验收、业务聚合对账及切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
 > 最后核对：2026-12-06。
 
 ## 目标与边界
@@ -310,8 +312,8 @@ SQL 必须显式表达可移植语义：
   尚未切换，未配置 URL 时仍走 SQLite，`reset-db` 仍只支持 SQLite。
 - 维护与回填脚本按切库后的使用要求分类：历史 CWL/普通战回填、填坑号导入、互刷账号管理及观测报告支持显式 PostgreSQL；`sync_farm_stats.py` 已成为委托 Scheduler 的单次兼容入口，旧 `--loop` 拒绝运行。
   `prepare_farm_system.py`、`migrate_alliance_m1.py`、`migrate_alliance_cwl.py`、`backfill_league_teams.py`、`backfill_league_results.sh`、`retire_legacy_results.py` 与 `retire_normal_war_legacy.py` 是 SQLite 工具，现会在发现 `DATABASE_URL` 时拒绝操作，防止默默访问旧文件；`audit_farm_system.py` 只有在传入显式 `--db-path` 时才允许检查离线 SQLite 文件。`archive_local_backups_to_cos.py` 仅归档既有 SQLite 备份，不是活动 PostgreSQL 的恢复方案。基线/元数据生成脚本仅用于开发期 SQLite schema 快照。
-- `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。本机 PostgreSQL 16.16 客户端和隔离副本的本地 dump/restore 已验证，但尚未通过真实 COS 挂载完成上传与空库恢复演练；恢复演练通过前仍不能切换生产。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。切库后的备份成功率需进入服务告警。
-- 待完成：验证真实 COS 上 PostgreSQL dump 的上传、下载和完整恢复；建立备份失败告警；配置生产服务所需的最小权限 PostgreSQL 凭证与连接环境。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
+- `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。2026-12-06 已用生产 SQLite 快照导入的隔离 PostgreSQL 库，经真实 COSFS 挂载上传、远端校验及恢复到独立空库；50 张表、1,958,540 行、4 个非内建触发器、29 个序列值以及 Alembic head / schema 检查一致。演练备份保留在 `rebuild/sky-admin/pg-migration-rehearsal-20261206/`，恢复目标库 `sky_admin_restore_rehearsal_20261206` 保留在本机供复核；这并非生产 PostgreSQL 备份。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。切库后的备份成功率需进入服务告警。
+- 待完成：建立 PostgreSQL 备份失败告警；配置并验证生产服务使用的最小权限 PostgreSQL 凭证与连接池容量；完成 Scheduler/Worker 的受控预生产周期、关键业务聚合对账以及切换/回滚操作演练。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
 - 已完成 CLI 按命令作用域创建并关闭数据库会话；Scheduler 的 `sync_jobs` 控制面、运行观测、服务心跳及
   全部主库任务均使用调度器注入的 Core 会话。Sync Worker 的主线程/执行线程会话隔离、SQLite 锁退避和 handler
   注入也已完成；测试覆盖 SQLite/Core 会话事务边界、`cwl_assembly` 外部请求期间无数据库事务，以及 PostgreSQL
@@ -335,14 +337,15 @@ SQL 必须显式表达可移植语义：
 ### D. 预生产验证与数据切换
 
 - PostgreSQL 托管暂定与应用同机；本机 PostgreSQL 16.16 仅监听 `127.0.0.1:5432`，没有开放公网数据库端口。
-  `pg_dump`/`pg_restore` 16.16 已安装。仍需在真实 COS 挂载和隔离目标库完成备份上传、下载及完整恢复，
-  并确定服务使用的最小权限凭证、连接池容量和磁盘空间余量。
+  `pg_dump`/`pg_restore` 16.16 已安装。2026-12-06 已通过真实 COSFS 挂载完成隔离库备份上传、下载读取和空库恢复，
+  并确认当前根盘剩余约 5.1 GB；生产服务最小权限凭证、连接池容量及迁移后磁盘增长余量仍需确定。
 - 已使用生产 SQLite 一致性快照在本机隔离迁移库完成一次 50 张表全量导入；工具核对源/目标逐表行数、内容
   SHA-256 和 serial 序列，SQLite 完整性/外键预检通过。Alembic revision 为 head 且无 schema 漂移；本机 custom-format
-  dump 恢复到空库也已通过。还需依据该快照核对关键业务聚合，并完成实际 COS 的恢复演练。
-- API 单进程只读烟测和 586 项 PostgreSQL 完整测试均通过；Scheduler/Worker 也已用隔离迁移库验证数据库工厂、
-  会话建立及关键队列表读取，但未启动任务执行器。Scheduler/Worker 的 PostgreSQL 集成测试使用 fake handler，
-  没有访问外部服务。尚未在预生产配置中运行受控周期（外部 COC/腾讯文档调用需要另行控制）；完成该项后再安排生产维护窗口。
+  dump 恢复到空库也已通过；真实 COS 恢复演练已通过。仍需依据该快照核对关键业务聚合。
+- API 单进程只读烟测和 586 项 PostgreSQL 完整测试均通过。真实 COS 恢复演练将 50 张业务表的行数及序列、触发器
+  定义与源隔离库逐项比较，Alembic revision 为 head 且 schema 无漂移。Scheduler/Worker 已用隔离迁移库验证数据库工厂、
+  会话建立及关键队列表读取，但未启动任务执行器；其 PostgreSQL 集成测试使用 fake handler，没有访问外部服务。
+  尚未在隔离预生产配置中运行受控周期（COC/腾讯文档调用需要单独限制）；完成该项后再安排生产维护窗口。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
