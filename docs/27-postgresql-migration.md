@@ -408,6 +408,48 @@ SQL 必须显式表达可移植语义：
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
   验收通过前冻结写操作，或另行实现/验证反向同步；不能把保留旧库误称为无损回滚。
 
+### E. 正式切换执行单（尚未执行）
+
+正式切换必须安排维护窗口，并在首次恢复生产写入前完成一次明确的 go/no-go。当前没有 PG→SQLite 反向同步，
+所以启动 API、Scheduler 或 Worker 后只要 PostgreSQL 接受了业务/缓存写入，旧 SQLite 就不再是可直接恢复的回滚点。
+
+1. **切换前确认**：确认变更已提交且部署版本一致；全量 SQLite + PostgreSQL 集成测试通过；候选 `sky_admin` schema 在 Alembic head、
+   业务表为空；备份 timer 最近成功且 COS 有可恢复归档；确认可用磁盘空间覆盖快照、PG 数据/WAL 峰值，并始终给 COSFS 留至少 1 GB。
+   备份失败告警接收渠道需先配置并演练。若告警渠道未定、备份不完整或磁盘余量不足，则不进入维护窗口。
+2. **冻结并留存源库**：停止 `sky-admin.service`、`sky-scheduler.service`、`sky-sync-worker.service`，确认无人工 CLI/导入脚本仍在写主库。
+   使用 `scripts/snapshot_sqlite_for_migration.py` 生成权限为 `0600` 的独立快照，并保存到受限本地目录；快照不要放进 Git 或 COS FUSE 工作目录。
+   快照自身必须通过 SQLite integrity 与 foreign-key 检查。例如：
+
+   ```bash
+   set -euo pipefail
+   snapshot_dir=$(mktemp -d /var/tmp/sky-admin-pg-migration.XXXXXX)
+   chmod 0700 "$snapshot_dir"
+   venv/bin/python scripts/snapshot_sqlite_for_migration.py \
+     --output "$snapshot_dir/league.sqlite3"
+   ```
+
+3. **导入候选库**：仅在命令进程临时指定 Unix socket URL，不提前修改生产 `.env`：
+
+   ```bash
+   export DATABASE_URL='postgresql+psycopg:///sky_admin?host=/var/run/postgresql'
+   venv/bin/alembic upgrade head
+   venv/bin/alembic check
+   venv/bin/python scripts/migrate_sqlite_to_postgres.py \
+     --source-sqlite "$snapshot_dir/league.sqlite3"
+   venv/bin/python scripts/migrate_sqlite_to_postgres.py \
+     --source-sqlite "$snapshot_dir/league.sqlite3" --apply --confirm-target sky_admin
+   ```
+
+   Dry-run 必须通过且目标仍为空后才可 `--apply`。导入器在单事务内校验 50 张表的行数/内容指纹并重置序列；失败即中止，
+   不要改用非空库或跳过校验。随后对候选库执行 `alembic check`、外键/唯一约束检查、关键业务聚合和只读 API 烟测。
+4. **go/no-go 与启动**：把 `.env` 的 `DATABASE_URL` 指向本机 PostgreSQL socket，确认权限仍是非超级用户且不把值输出到日志；
+   再由负责人确认开始生产写入。启动 API，检查 `/api/ping`、版本、成员和部落概览等只读接口及服务日志；通过后再启动 Scheduler 和 Worker，
+   核对运行记录/队列心跳、CWL/战争关键接口，并确认备份任务现在产出 PostgreSQL custom-format dump、远端 `manifest.json` 和校验值。
+   记录切换时间、快照路径、源行数指纹、PostgreSQL revision、服务重启计数与首次备份结果，不记录凭证。
+5. **故障处理边界**：首次生产服务启动前若验证失败，可保持服务停止，将 `.env` 恢复为 SQLite 并按顺序启动原服务；候选 PG 留作诊断，不覆盖源快照。
+   PostgreSQL 一旦已有写入，不得直接把 URL 改回 SQLite。此后优先在 PG 上前向修复；只有先冻结所有写入并完成、验证了增量反向同步/对账，
+   才可讨论回到 SQLite。没有这项能力时，发生严重故障应继续保持维护状态并制定 PG 恢复方案。
+
 ## 当前不做的事
 
 - 不以后台单写入队列替代 PostgreSQL 的事务与行级并发控制。
