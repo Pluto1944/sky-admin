@@ -17,8 +17,12 @@
 >（0 任务、未调用外部 API）；相关观测与 Worker PostgreSQL 集成用例 `23 passed`。生产仍使用 SQLite：Scheduler
 > 最近启动于 15:58:49，当前 restart count 为 0；Worker 在此前 SQLite 锁期间累计重启 9 次，最近启动于 15:54:38，
 > 之后持续 active 且心跳更新至 16:14。仍需更长运行观察及完成有业务数据的 PG 预生产验收。
-> 用户已确认清理过磁盘；临时数据清理后根盘可用约 5.1 GB，切换前仍需复核迁移空间余量。
-> 此外，生产最小权限连接凭证、备份失败告警、Scheduler/Worker 受控周期验收、最终业务聚合对账及
+> 已创建正式候选空库 `sky_admin`，本地服务用户 `ubuntu` 以 Unix socket/peer 方式连接；该角色不是超级用户，且无建库/建角色权限。
+> Alembic 已在该库建立 50 张业务表并通过 `alembic check`，四个只读 API 烟测均为 200；SQLite→PG 迁移对该空库的
+> 只读预检也通过。`pg_dump` 使用同一 socket URL 成功生成并通过 `pg_restore --list` 校验临时归档。当前生产 `.env` 和
+> systemd 服务仍使用 SQLite。PostgreSQL `max_connections=100`；API 两 worker、Scheduler、Worker 各按默认池上限 15 估算共 60，
+> 低于 97 个普通连接槽位。临时数据清理后根盘可用约 5.0 GB，切换前仍需复核迁移空间余量。
+> 此外，备份失败告警目标、Scheduler/Worker 有业务数据的受控周期验收、最终停写快照对账及
 > 切换窗口/回滚执行计划仍未完成，因此当前仍不可切换生产。
 > 最后核对：2026-12-06。
 
@@ -347,7 +351,7 @@ SQL 必须显式表达可移植语义：
 - 维护与回填脚本按切库后的使用要求分类：历史 CWL/普通战回填、填坑号导入、互刷账号管理及观测报告支持显式 PostgreSQL；`sync_farm_stats.py` 已成为委托 Scheduler 的单次兼容入口，旧 `--loop` 拒绝运行。
   `prepare_farm_system.py`、`migrate_alliance_m1.py`、`migrate_alliance_cwl.py`、`backfill_league_teams.py`、`backfill_league_results.sh`、`retire_legacy_results.py` 与 `retire_normal_war_legacy.py` 是 SQLite 工具，现会在发现 `DATABASE_URL` 时拒绝操作，防止默默访问旧文件；`audit_farm_system.py` 只有在传入显式 `--db-path` 时才允许检查离线 SQLite 文件。`archive_local_backups_to_cos.py` 仅归档既有 SQLite 备份，不是活动 PostgreSQL 的恢复方案。基线/元数据生成脚本仅用于开发期 SQLite schema 快照。
 - `backup_to_cos.py` 已支持在 `DATABASE_URL` 指向 PostgreSQL 时以不含凭证的 libpq 环境参数调用 `pg_dump`，生成 custom-format `league.pgdump`，并用 `pg_restore --list` 验证归档，再由现有 COS 上传流程校验 SHA-256、最后写 manifest；SQLite 模式仍创建 Online Backup 快照。2026-12-06 已用生产 SQLite 快照导入的隔离 PostgreSQL 库，经真实 COSFS 挂载上传、远端校验及恢复到独立空库；50 张表、1,958,540 行、4 个非内建触发器、29 个序列值以及 Alembic head / schema 检查一致。演练备份保留在 `rebuild/sky-admin/pg-migration-rehearsal-20261206/`，恢复库已在核验后删除以回收空间；这并非生产 PostgreSQL 备份。托管方 PITR 可作为额外保护，但不能替代可恢复备份验证。切库后的备份成功率需进入服务告警。
-- 待完成：继续观察生产 SQLite Scheduler/Worker 稳定性（Worker 曾在 SQLite 锁期间重启 9 次，之后心跳恢复）；在已迁入真实快照的 PG 副本上运行 Scheduler/Worker 受控周期，避免触发未授权的外部写入。还需建立 PostgreSQL 备份失败告警；确定并验证生产服务的最小权限连接角色与连接池容量；完成关键业务聚合/接口对账以及切换与回滚操作演练。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
+- 待完成：继续观察生产 SQLite Scheduler/Worker 稳定性（Worker 曾在 SQLite 锁期间重启 9 次，之后心跳恢复）；在真实快照 PG 副本上进行受控的 Worker 业务处理周期，确保不会触发未批准的外部调用。还需确定备份失败告警的接收渠道并演练告警；生产候选库 `sky_admin` 已由非超级用户 `ubuntu` 拥有，服务通过本地 peer socket 连接，池容量相对 PostgreSQL 连接上限已核算。仍需完成最终停写快照导入及业务接口对账，以及切换/回滚操作演练。SQLite-only 工具已增加目标保护，但仍应从切库后的生产运维入口停用。未被路由使用的旧依赖 helper 可在切换后单独清理，不是数据导入通过的依据。
 - 已完成 CLI 按命令作用域创建并关闭数据库会话；Scheduler 的 `sync_jobs` 控制面、运行观测、服务心跳及
   全部主库任务均使用调度器注入的 Core 会话。Sync Worker 的主线程/执行线程会话隔离、SQLite 锁退避和 handler
   注入也已完成；测试覆盖 SQLite/Core 会话事务边界、`cwl_assembly` 外部请求期间无数据库事务，以及 PostgreSQL
@@ -372,7 +376,11 @@ SQL 必须显式表达可移植语义：
 
 - PostgreSQL 托管暂定与应用同机；本机 PostgreSQL 16.16 仅监听 `127.0.0.1:5432`，没有开放公网数据库端口。
   `pg_dump`/`pg_restore` 16.16 已安装。2026-12-06 已通过真实 COSFS 挂载完成隔离库备份上传、下载读取和空库恢复；用户已确认清理磁盘，
-  临时数据清理后根盘可用约 5.1 GB。生产服务数据库角色、连接池容量及迁移后磁盘增长余量仍需在切换前复核。
+  临时数据清理后根盘可用约 5.0 GB。正式候选库 `sky_admin` 已创建且当前为空，Alembic revision 为
+  `0003_observability_indexes (head)`，50 张业务表已就绪；owner 是非超级用户 `ubuntu`，无服务器级建库/建角色权限。
+  应用 Unix socket/peer 连接、四个 API 只读 smoke、`pg_dump` 归档结构校验及迁移工具 dry-run 均已在该候选库验证。
+  PostgreSQL 最大连接数为 100；生产当前 2 个 API worker、Scheduler、Worker 的默认池理论上限约 60，仍保留 37 个非保留连接余量。
+  候选连接仅由命令行临时覆盖，未写入 `.env`，服务也未切换。
 - 已使用生产 SQLite 一致性快照在本机隔离迁移库完成一次 50 张表全量导入；工具核对源/目标逐表行数、内容
   SHA-256 和 serial 序列，SQLite 完整性/外键预检通过。Alembic revision 为 head 且无 schema 漂移；本机 custom-format
   dump 恢复到空库也已通过；真实 COS 恢复演练已通过。仍需依据该快照核对关键业务聚合。
@@ -384,6 +392,10 @@ SQL 必须显式表达可移植语义：
   这不覆盖真实数据上的完整业务周期，也没有触发外部 API。生产 SQLite Scheduler/Worker 现均 active，Scheduler restart count
   为 0；Worker 曾因 SQLite 锁累计重启 9 次，15:54:38 后心跳持续更新至 16:14，仍需更长时间观察，再安排有业务数据的
   PostgreSQL 受控周期与生产维护窗口。
+- 另在含生产快照的迁移副本上执行 `sync_queue_plan`，50 个有效目标均以 shadow 方式成功规划（0 个 live 任务、未调用外部 API）。
+  正式候选库 `sky_admin` 的空 schema 上，`/api/ping`、`/api/system/version`、`/api/members`、`/api/clan/overview` 均返回 200；
+  对 `2026-12-05` SQLite 备份执行迁移 dry-run 时核实 50 张表、1,939,147 行与候选 schema 匹配，未写入数据。
+  `pg_dump` 的 Unix socket 参数回归测试通过，且实际候选库归档 `pg_restore --list` 检查成功；这不是 COS 备份告警演练。
 - 切换时停止所有写入者，备份 SQLite，导入并校验 PostgreSQL，切换 `DATABASE_URL`，运行
   Alembic，启动服务并验证 API、调度、队列及业务数据。
 - 回滚边界必须明确：PostgreSQL 接受生产写入后，不能直接切回旧 SQLite 而丢失新数据。应在
