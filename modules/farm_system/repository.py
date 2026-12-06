@@ -5,7 +5,7 @@ import json
 from typing import Any
 
 from shared.db.connection import Database, now_iso
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .security import normalize_username
@@ -39,6 +39,7 @@ class FarmAccountRepository:
             "SELECT * FROM farm_auth_accounts ORDER BY id",
         ).fetchall()]
 
+    @retry_postgres_deadlock
     def create_account(
         self,
         *,
@@ -84,6 +85,7 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号创建后无法读取")
         return row
 
+    @retry_postgres_deadlock
     def mark_login(self, account_id: int) -> dict:
         now = now_iso()
         with transaction_scope(self.conn):
@@ -99,6 +101,7 @@ class FarmAccountRepository:
             raise LookupError("互刷账号不存在")
         return row
 
+    @retry_postgres_deadlock
     def change_password(
         self,
         account_id: int,
@@ -137,6 +140,7 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号更新后无法读取")
         return updated
 
+    @retry_postgres_deadlock
     def reset_password(
         self,
         account_id: int,
@@ -176,6 +180,7 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号更新后无法读取")
         return updated
 
+    @retry_postgres_deadlock
     def set_status(
         self,
         account_id: int,
@@ -219,6 +224,7 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号更新后无法读取")
         return updated
 
+    @retry_postgres_deadlock
     def update_account(
         self,
         account_id: int,
@@ -282,6 +288,7 @@ class FarmAccountRepository:
             raise RuntimeError("互刷账号更新后无法读取")
         return updated
 
+    @retry_postgres_deadlock
     def transfer_creator(self, from_account_id: int, to_account_id: int) -> tuple[dict, dict]:
         """原子转移唯一超级管理员；受控运维脚本专用。"""
         source = self.get_by_id(from_account_id)
@@ -327,6 +334,7 @@ class FarmAccountRepository:
             raise RuntimeError("超级管理员转移后无法读取账号")
         return old_creator, new_creator
 
+    @retry_postgres_deadlock
     def initialize_creator(self, account_id: int) -> dict:
         """Promote one active account when no active creator exists."""
         target = self.get_by_id(account_id)
@@ -444,6 +452,7 @@ class FarmClanRepository:
             )
         return [row_to_dict(row) or {} for row in result.fetchall()]
 
+    @retry_postgres_deadlock
     def create_clan(
         self,
         *,
@@ -483,6 +492,7 @@ class FarmClanRepository:
             raise RuntimeError("互刷部落创建后无法读取")
         return row
 
+    @retry_postgres_deadlock
     def update_clan(
         self,
         clan_tag: str,
@@ -530,6 +540,7 @@ class FarmClanRepository:
             )
         return self.get_by_id(int(row["id"]))
 
+    @retry_postgres_deadlock
     def transfer(
         self,
         clan_tag: str,

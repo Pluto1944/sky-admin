@@ -14,7 +14,14 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
-from shared.db.core import CoreDatabase, create_database_engine, resolve_database_url
+from shared.db.core import (
+    POSTGRES_LOCK_TIMEOUT_MS,
+    CoreDatabase,
+    _configure_postgres_connection,
+    create_database_engine,
+    resolve_database_url,
+    retry_postgres_deadlock,
+)
 from shared.db.schema import metadata
 from tests.postgres_test_utils import is_local_postgres_test_url
 from modules.player.repository import PlayerRepository
@@ -150,6 +157,128 @@ def test_sqlite_engine_applies_foreign_keys_and_busy_timeout():
         engine.dispose()
 
 
+def test_postgres_connect_hook_sets_and_commits_finite_lock_timeout():
+    class FakeCursor:
+        def __init__(self):
+            self.statements = []
+            self.closed = False
+
+        def execute(self, statement):
+            self.statements.append(statement)
+
+        def close(self):
+            self.closed = True
+
+    class FakeDbapiConnection:
+        def __init__(self):
+            self.fake_cursor = FakeCursor()
+            self.committed = False
+
+        def cursor(self):
+            return self.fake_cursor
+
+        def commit(self):
+            self.committed = True
+
+    connection = FakeDbapiConnection()
+    _configure_postgres_connection(connection, None)
+
+    assert connection.fake_cursor.statements == [
+        f"SET lock_timeout = '{POSTGRES_LOCK_TIMEOUT_MS}ms'"
+    ]
+    assert connection.committed
+    assert connection.fake_cursor.closed
+
+
+def test_postgres_deadlock_retry_replays_whole_transaction(monkeypatch):
+    class SimulatedPostgresDeadlock(Exception):
+        sqlstate = "40P01"
+
+    database = CoreDatabase("sqlite+pysqlite:///:memory:")
+    # Keep the test local while exercising the same transaction restart path used by PG.
+    database._is_postgresql = True
+    monkeypatch.setattr("shared.db.core.time.sleep", lambda _delay: None)
+    try:
+        with database.engine.begin() as connection:
+            connection.execute(text(
+                "CREATE TABLE deadlock_retry_probe (attempt INTEGER NOT NULL)"
+            ))
+
+        attempts = 0
+
+        @retry_postgres_deadlock
+        def insert_with_one_deadlock(connection):
+            nonlocal attempts
+            attempts += 1
+            connection.execute(
+                text("INSERT INTO deadlock_retry_probe (attempt) VALUES (:attempt)"),
+                {"attempt": attempts},
+            )
+            if attempts == 1:
+                raise SimulatedPostgresDeadlock("synthetic 40P01")
+            return attempts
+
+        with database.session() as session:
+            assert insert_with_one_deadlock(session.conn) == 2
+            assert not session.conn.in_transaction()
+
+        with database.connect() as connection:
+            rows = connection.execute(text(
+                "SELECT attempt FROM deadlock_retry_probe ORDER BY attempt"
+            )).scalars().all()
+        assert attempts == 2
+        assert rows == [2]
+    finally:
+        database.dispose()
+
+
+def test_postgres_deadlock_retry_has_a_strict_three_attempt_limit(monkeypatch):
+    class SimulatedPostgresDeadlock(Exception):
+        pgcode = "40P01"
+
+    database = CoreDatabase("sqlite+pysqlite:///:memory:")
+    database._is_postgresql = True
+    monkeypatch.setattr("shared.db.core.time.sleep", lambda _delay: None)
+    attempts = 0
+
+    def always_deadlock(_connection):
+        nonlocal attempts
+        attempts += 1
+        raise SimulatedPostgresDeadlock("synthetic deadlock")
+
+    try:
+        with database.session() as session:
+            with pytest.raises(SimulatedPostgresDeadlock):
+                session.run_transaction(always_deadlock)
+        assert attempts == 3  # initial attempt plus exactly two retries
+    finally:
+        database.dispose()
+
+
+def test_postgres_lock_timeout_is_not_retried_as_a_deadlock(monkeypatch):
+    class SimulatedPostgresLockTimeout(Exception):
+        sqlstate = "55P03"
+
+    database = CoreDatabase("sqlite+pysqlite:///:memory:")
+    database._is_postgresql = True
+    monkeypatch.setattr("shared.db.core.time.sleep", lambda _delay: None)
+    attempts = 0
+
+    @retry_postgres_deadlock
+    def operation(_connection):
+        nonlocal attempts
+        attempts += 1
+        raise SimulatedPostgresLockTimeout("synthetic lock timeout")
+
+    try:
+        with database.session() as session:
+            with pytest.raises(SimulatedPostgresLockTimeout):
+                operation(session.conn)
+        assert attempts == 1
+    finally:
+        database.dispose()
+
+
 def test_transaction_scope_keeps_sqlite_root_and_nested_rollback_boundaries():
     import sqlite3
 
@@ -243,6 +372,10 @@ def test_postgres_core_database_supports_named_parameters_and_nested_rollback():
     database = CoreDatabase(os.environ["TEST_POSTGRES_URL"])
     try:
         with database.transaction() as connection:
+            lock_timeout_ms = connection.execute(text(
+                "SELECT setting::integer FROM pg_settings WHERE name='lock_timeout'"
+            )).scalar_one()
+            assert lock_timeout_ms == POSTGRES_LOCK_TIMEOUT_MS
             connection.execute(text(
                 "CREATE TEMP TABLE core_db_sample "
                 "(id INTEGER PRIMARY KEY, value TEXT) ON COMMIT DROP"

@@ -32,7 +32,7 @@ from modules.coc_sync.official.mapper import normalize_tag
 from modules.coc_sync.war_history import war_history_summary
 from .deps import get_core_db
 from .auth import create_token, require_user
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 from shared.service_runtime import build_system_version, get_service_runtime
 from config import CLANS, CLAN_CATEGORY_LABELS, DB_PATH, LEAGUE_COMBAT, get_farm_clans
@@ -1599,6 +1599,24 @@ def wechat_login(payload: dict, db: CoreDatabaseSession = Depends(get_core_db)):
     # 微信网络请求在事务外完成；账号读取/幂等创建使用同一个短事务。
     from shared.db.connection import now_iso
     now = now_iso()
+    row = _get_or_create_wechat_user(db, openid, now)
+
+    token = create_token(openid, row["role"])
+    return {
+        "token": token,
+        "user": {
+            "openid": row["openid"],
+            "nickname": row["nickname"],
+            "role": row["role"],
+            "account_name": row["account_name"],
+            "player_tag": row["player_tag"],
+        },
+    }
+
+
+@retry_postgres_deadlock
+def _get_or_create_wechat_user(db: CoreDatabaseSession, openid: str, now: str) -> dict:
+    """Retry only the short local DB unit, never the preceding WeChat network call."""
     with transaction_scope(db.conn):
         row = _fetchone_dict(
             db.conn,
@@ -1619,18 +1637,7 @@ def wechat_login(payload: dict, db: CoreDatabaseSession = Depends(get_core_db)):
                 "SELECT * FROM wechat_users WHERE openid = :openid",
                 {"openid": openid},
             )
-
-    token = create_token(openid, row["role"])
-    return {
-        "token": token,
-        "user": {
-            "openid": row["openid"],
-            "nickname": row["nickname"],
-            "role": row["role"],
-            "account_name": row["account_name"],
-            "player_tag": row["player_tag"],
-        },
-    }
+    return row
 
 
 @router.get("/wechat/me")
@@ -1659,6 +1666,7 @@ def wechat_me(user: dict = Depends(require_user), db: CoreDatabaseSession = Depe
 
 
 @router.patch("/wechat/profile")
+@retry_postgres_deadlock
 def update_wechat_profile(
     payload: dict,
     user: dict = Depends(require_user),
@@ -1714,6 +1722,7 @@ def update_wechat_profile(
 
 
 @router.post("/wechat/bind")
+@retry_postgres_deadlock
 def wechat_bind(
     payload: dict,
     user: dict = Depends(require_user),

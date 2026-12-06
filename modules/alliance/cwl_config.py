@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
 
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .access import AllianceContext
@@ -24,6 +25,7 @@ EDITABLE_STATUSES = {"draft", "active"}
 
 
 def _write_operation(function):
+    @retry_postgres_deadlock
     @wraps(function)
     def wrapped(conn, *args, **kwargs):
         with transaction_scope(conn, write=True):

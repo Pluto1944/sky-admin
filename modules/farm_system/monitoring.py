@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from modules.coc_sync.current_war import normalize_current_war
 from shared.db.connection import Database, now_iso
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .management import FarmPermissionError, _assert_manager
@@ -39,6 +39,7 @@ def _next_check_at(round_scheduled_at: str, status: str, checked_at: datetime) -
     return (checked_at + timedelta(minutes=delay)).isoformat(timespec="seconds")
 
 
+@retry_postgres_deadlock
 def save_monitor_snapshot(
     db: Database | CoreDatabaseSession,
     *,
@@ -159,6 +160,7 @@ class FarmMonitoringService:
             raise LookupError("当前没有可监控的互刷场次")
         return row
 
+    @retry_postgres_deadlock
     def ensure_round_rows(self, round_row) -> None:
         scheduled = _parse_iso(round_row["scheduled_at"]) or datetime.now(timezone.utc)
         first_check = (scheduled + timedelta(minutes=5)).isoformat(timespec="seconds")
@@ -445,6 +447,7 @@ class FarmMonitoringService:
             "clans": items[start:start + size],
         }
 
+    @retry_postgres_deadlock
     def request_refresh(self, actor: dict, round_id: int | None = None) -> dict:
         if actor.get("role") != "creator":
             raise FarmPermissionError("只有超级管理员可以刷新部落监控")

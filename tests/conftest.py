@@ -6,6 +6,13 @@ PlayerService，既贴近真实行为（含外键与唯一约束），又无需�
 """
 from __future__ import annotations
 
+import os
+
+# Tests must never inherit the production DATABASE_URL from the repository's .env.
+# Integration tests opt in explicitly with TEST_POSTGRES_URL and set DATABASE_URL
+# themselves only for the duration of the relevant test.
+os.environ["DATABASE_URL"] = ""
+
 import pytest
 
 from modules.cwl_registration.repository import RegistrationRepository

@@ -16,6 +16,7 @@ from sqlalchemy import inspect
 from sqlalchemy.engine import Connection
 
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .plans import ensure_plan_catalog
@@ -27,6 +28,7 @@ _VALID_ROLES = {"member", "admin", "leader"}
 
 
 def _transactional(function):
+    @retry_postgres_deadlock
     @wraps(function)
     def wrapped(conn, *args, **kwargs):
         with transaction_scope(conn, write=True):

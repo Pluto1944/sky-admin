@@ -27,6 +27,7 @@ from modules.sync_queue.refresh_policy import (
     paid_current_war_interval_seconds,
 )
 from modules.sync_queue.repository import SyncQueueError, SyncQueueRepository
+from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .operations import free_registration_policy
@@ -261,6 +262,7 @@ def _owner(conn, openid: str, alliance_id: int) -> dict:
     return _free_member(conn, openid, alliance_id, leader_required=True)
 
 
+@retry_postgres_deadlock
 def create_free_alliance(
     conn,
     openid: str,
@@ -349,6 +351,7 @@ def create_free_alliance(
     return alliance_id
 
 
+@retry_postgres_deadlock
 def rename_free_alliance(
     conn,
     openid: str,
@@ -375,6 +378,7 @@ def rename_free_alliance(
         )
 
 
+@retry_postgres_deadlock
 def subscribe_free_clan(
     conn,
     openid: str,
@@ -470,6 +474,7 @@ def subscribe_free_clan(
     }
 
 
+@retry_postgres_deadlock
 def archive_free_alliance(
     conn,
     openid: str,
@@ -599,6 +604,7 @@ def _active_live_types(conn) -> tuple[str, ...]:
     )
 
 
+@retry_postgres_deadlock
 def reconcile_sync_targets(
     conn,
     *,
@@ -727,6 +733,7 @@ def _validate_page_refresh_scope(
     return tag, selected, None
 
 
+@retry_postgres_deadlock
 def request_page_refresh(
     conn,
     alliance_id: int,
@@ -926,6 +933,7 @@ def _war_cooldown(conn, clan_tag: str, current: datetime) -> int:
     return paid_current_war_interval_seconds(row, current)
 
 
+@retry_postgres_deadlock
 def request_manual_refresh(
     conn,
     openid: str,

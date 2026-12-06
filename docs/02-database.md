@@ -9,6 +9,12 @@
 SHA-256 内容指纹；Alembic 位于 `0003_observability_indexes (head)` 且 `alembic check` 无漂移。生产 API、Scheduler、Sync Worker
 通过统一的 Core 数据库工厂连接 PostgreSQL。SQLite schema/bootstrap 段落描述的是此前兼容路径，不应再用于生产恢复或运行状态判断。
 
+PostgreSQL 连接建立时由 `shared/db/core.py` 为会话设置 `lock_timeout=3000ms`，避免应用操作无限等待锁。
+带 `@retry_postgres_deadlock` 的完整数据库单元遇到 PostgreSQL 死锁 SQLSTATE `40P01` 时，会回滚并重跑整个单元，最多重试 2 次
+（总共最多 3 次尝试，退避 50ms、100ms）。该机制只可用于无外部副作用的完整读写事务；新增此类操作时，应通过该装饰器或
+`CoreDatabaseSession.run_transaction()` 明确设置重试边界。锁等待超时（通常为 `55P03`）、序列化失败、网络/连接错误不自动重试，
+避免把普通锁竞争或不确定提交错误当作死锁反复执行。SQLite 路径不受上述 PostgreSQL 重试策略影响。
+
 ## 表概览
 
 | 类别 | 表 | 键 / 身份 | 责任 |

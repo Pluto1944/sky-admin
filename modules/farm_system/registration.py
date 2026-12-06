@@ -12,7 +12,7 @@ from typing import Callable
 from modules.coc_sync.current_war import normalize_current_war
 from modules.coc_sync.official.api_client import CocApiError
 from shared.db.connection import Database, now_iso
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, executemany_sql, row_to_dict, transaction_scope
 
 from .rounds import FINAL_REGISTRATION_STATUSES, NON_REGISTERABLE_STATUSES
@@ -208,6 +208,7 @@ class FarmRegistrationService:
             official_time_kind=selected_field, official_time=official_time.isoformat(),
         )
 
+    @retry_postgres_deadlock
     def _settle_internal(
         self, actor, round_row, source, target, *, duration_ms, summary,
         official_time_kind, official_time,
@@ -347,6 +348,7 @@ class FarmRegistrationService:
                 self._audit_match(actor, match_id, pair_key, decision, now)
         return self._result_payload(int(round_row["id"]), int(source["clan_id"]), reused=False)
 
+    @retry_postgres_deadlock
     def _settle_external(
         self, actor, round_row, source, opponent_tag, opponent_name, *, duration_ms,
         summary, official_time_kind, official_time,
@@ -408,6 +410,7 @@ class FarmRegistrationService:
                 self._finalize_round(int(fresh_round["id"]), now)
         return self._result_payload(int(round_row["id"]), int(source["clan_id"]), reused=False)
 
+    @retry_postgres_deadlock
     def _record_retry(
         self, actor, source, status, error_code, message, *, duration_ms,
         summary=None, official_time_kind=None, official_time=None,
@@ -484,6 +487,7 @@ class FarmRegistrationService:
             },
         )
 
+    @retry_postgres_deadlock
     def _set_retry_state(self, source, status, error) -> bool:
         now = now_iso()
         with transaction_scope(self.conn):

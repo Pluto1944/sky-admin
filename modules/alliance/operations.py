@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .plans import (
@@ -201,6 +202,7 @@ def require_platform_admin(conn, openid: str) -> dict:
     return user
 
 
+@retry_postgres_deadlock
 def create_platform_alliance(
     conn,
     openid: str,
@@ -297,6 +299,7 @@ def free_registration_policy(conn) -> dict:
     }
 
 
+@retry_postgres_deadlock
 def update_platform_settings(
     conn,
     openid: str,
@@ -355,6 +358,7 @@ def verification_entry(conn, openid: str, alliance_id: int) -> dict:
     }
 
 
+@retry_postgres_deadlock
 def rename_alliance(
     conn,
     openid: str,
@@ -516,6 +520,7 @@ def list_managed_clans(
     }
 
 
+@retry_postgres_deadlock
 def add_managed_clan(
     conn,
     openid: str,
@@ -644,6 +649,7 @@ def add_managed_clan(
     }
 
 
+@retry_postgres_deadlock
 def update_managed_clan(
     conn,
     openid: str,
@@ -710,6 +716,7 @@ def update_managed_clan(
     }
 
 
+@retry_postgres_deadlock
 def reorder_managed_clans(
     conn,
     openid: str,
@@ -758,6 +765,7 @@ def reorder_managed_clans(
     return {"clan_tags": tags}
 
 
+@retry_postgres_deadlock
 def remove_managed_clan(
     conn,
     openid: str,
@@ -804,6 +812,7 @@ def remove_managed_clan(
     return {"clan_tag": tag, "status": "removed"}
 
 
+@retry_postgres_deadlock
 def manual_set_clan_verification(
     conn,
     openid: str,
@@ -884,6 +893,7 @@ def manual_set_clan_verification(
     }
 
 
+@retry_postgres_deadlock
 def create_share_link(
     conn,
     openid: str,
@@ -1008,6 +1018,7 @@ def share_alliance_id(
     return int(_share_row(conn, token, _now(now))["alliance_id"])
 
 
+@retry_postgres_deadlock
 def record_share_visit(
     conn,
     openid: str,
@@ -1074,6 +1085,7 @@ def record_share_visit(
     }
 
 
+@retry_postgres_deadlock
 def join_from_share(
     conn,
     openid: str,
@@ -1168,6 +1180,7 @@ def join_from_share(
     return {"alliance_id": alliance_id, "joined": joined, "role": "member"}
 
 
+@retry_postgres_deadlock
 def request_alliance_join(
     conn,
     openid: str,
@@ -1265,6 +1278,7 @@ def list_join_requests(
     }
 
 
+@retry_postgres_deadlock
 def review_join_request(
     conn,
     openid: str,
@@ -1338,6 +1352,7 @@ def review_join_request(
     return {"id": int(request_id), "status": status}
 
 
+@retry_postgres_deadlock
 def delete_browsing_history(
     conn,
     openid: str,
@@ -1363,6 +1378,7 @@ def delete_browsing_history(
     return {"alliance_id": int(alliance_id), "removed": True}
 
 
+@retry_postgres_deadlock
 def revoke_share_link(
     conn,
     openid: str,
@@ -1480,6 +1496,7 @@ def _platform_member_target(
     return row
 
 
+@retry_postgres_deadlock
 def platform_add_alliance_member(
     conn,
     openid: str,
@@ -1568,6 +1585,7 @@ def platform_add_alliance_member(
     return {"member_id": member_id, "role": selected, "status": "active"}
 
 
+@retry_postgres_deadlock
 def platform_set_alliance_member_role(
     conn,
     openid: str,
@@ -1619,6 +1637,7 @@ def platform_set_alliance_member_role(
     return {"member_id": int(member_id), "role": selected, "status": "active"}
 
 
+@retry_postgres_deadlock
 def platform_remove_alliance_member(
     conn,
     openid: str,
@@ -1654,6 +1673,7 @@ def platform_remove_alliance_member(
     return {"member_id": int(member_id), "status": "removed"}
 
 
+@retry_postgres_deadlock
 def add_alliance_member_by_openid(
     conn,
     openid: str,
@@ -1738,6 +1758,7 @@ def add_alliance_member_by_openid(
     return {"member_id": member_id, "role": selected_role, "status": "active"}
 
 
+@retry_postgres_deadlock
 def set_alliance_member_role(
     conn,
     openid: str,
@@ -1793,6 +1814,7 @@ def set_alliance_member_role(
     return {"member_id": int(member_id), "role": selected}
 
 
+@retry_postgres_deadlock
 def remove_alliance_member(
     conn,
     openid: str,
@@ -1837,6 +1859,7 @@ def remove_alliance_member(
     return {"member_id": int(member_id), "status": selected}
 
 
+@retry_postgres_deadlock
 def leave_alliance(
     conn,
     openid: str,
@@ -1868,6 +1891,7 @@ def leave_alliance(
     return {"alliance_id": int(alliance_id), "status": "left"}
 
 
+@retry_postgres_deadlock
 def archive_alliance(
     conn,
     openid: str,
@@ -1912,6 +1936,7 @@ def archive_alliance(
     return {"alliance_id": int(alliance_id), "status": "archived"}
 
 
+@retry_postgres_deadlock
 def grant_alliance_plan(
     conn,
     openid: str,
@@ -1999,6 +2024,7 @@ def grant_alliance_plan(
     return {"alliance_id": int(alliance_id), "plan_code": plan_code, "expires_at": _iso(expiry) if expiry else None}
 
 
+@retry_postgres_deadlock
 def reconcile_expired_plan_grants(
     conn: Any,
     *,
@@ -2085,6 +2111,7 @@ def reconcile_expired_plan_grants(
     return {"expired_grants": expired, "deactivated_clans": deactivated}
 
 
+@retry_postgres_deadlock
 def set_alliance_status(
     conn,
     openid: str,
@@ -2119,6 +2146,7 @@ def set_alliance_status(
     return {"alliance_id": int(alliance_id), "status": selected}
 
 
+@retry_postgres_deadlock
 def archive_suspended_alliance(
     conn,
     openid: str,
@@ -2331,6 +2359,7 @@ def platform_alliance_detail(
     return {"alliance": alliance, "clans": clans, "members": members, "audit": audits}
 
 
+@retry_postgres_deadlock
 def platform_rename_alliance(
     conn,
     openid: str,

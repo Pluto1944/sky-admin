@@ -25,6 +25,7 @@ from modules.player.activity import activity_reasons
 from modules.player.repository import PlayerRepository
 from modules.player.status_rule import infer_status
 from shared.db.connection import now_iso
+from shared.db.core import retry_postgres_deadlock
 
 
 class PlayerService:
@@ -75,6 +76,7 @@ class PlayerService:
         acc = self.repo.get(player_tag) if player_tag else None
         return acc["account_name"] if acc else None
 
+    @retry_postgres_deadlock
     def refresh_status(self, current_period: str, registered_names: set[str]) -> None:
         """按"本月是否报名"重新推断全体账号状态（报名维度）。
 
@@ -101,11 +103,13 @@ class PlayerService:
                     self.repo.update_status(player_tag, status)
 
     # ---- 账号历史分维护入口（当前没有自动写入方） ----
+    @retry_postgres_deadlock
     def update_history_score(self, player_tag: str, score: float) -> None:
         with self.transaction():
             self.repo.update_history_score(player_tag, score)
 
     # ---- coc_sync 模块更新入口 ----
+    @retry_postgres_deadlock
     def update_from_coc(self, coc_fields: dict) -> None:
         """由 coc_sync 用 COC 官方 API 查得的信息更新账号（COC 为权威建档源）。
 
@@ -127,6 +131,7 @@ class PlayerService:
         with self.transaction():
             self.repo.upsert(fields)
 
+    @retry_postgres_deadlock
     def mark_activity(self, player_tag: str, at: str, reason: str) -> None:
         account = self.repo.get(player_tag)
         if not account:
@@ -145,6 +150,7 @@ class PlayerService:
         with self.transaction(write=False):
             return self.repo.list_by_clan_tags(clan_tags)
 
+    @retry_postgres_deadlock
     def mark_left_alliance(
         self, player_tag: str, new_clan_tag: str | None = None,
         new_clan_role: str | None = None,
@@ -159,6 +165,7 @@ class PlayerService:
                 player_tag, new_clan_tag, new_clan_role, MEMBERSHIP_LEFT
             )
 
+    @retry_postgres_deadlock
     def relocate_within_alliance(
         self, player_tag: str, clan_tag: str | None, clan_role: str | None = None
     ) -> None:

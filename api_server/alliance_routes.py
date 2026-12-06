@@ -59,7 +59,7 @@ from modules.alliance.operations import (
 from modules.coc_sync.current_war import current_war_summary
 from modules.coc_sync.official.mapper import normalize_tag
 from modules.player.member_stats import member_summary_map
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 from config import CLAN_CATEGORY_LABELS
 
@@ -558,6 +558,7 @@ def alliance_detail(
 
 
 @router.post("/me/alliances/{alliance_id}/visit")
+@retry_postgres_deadlock
 def visit_alliance(
     alliance_id: int,
     user: dict = Depends(require_user),
@@ -609,6 +610,7 @@ def visit_alliance(
 
 
 @router.patch("/me/alliances/{alliance_id}/visibility")
+@retry_postgres_deadlock
 def set_alliance_visibility(
     alliance_id: int,
     payload: AllianceVisibilityInput,

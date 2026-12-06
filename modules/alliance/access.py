@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from modules.coc_sync.official.mapper import normalize_tag
+from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .migration import SKY_ALLIANCE_KEY
@@ -27,6 +28,7 @@ ROLE_LABELS = {
 
 
 def _transactional(function):
+    @retry_postgres_deadlock
     @wraps(function)
     def wrapped(conn, *args, **kwargs):
         with transaction_scope(conn, write=True):

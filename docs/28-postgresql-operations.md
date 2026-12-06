@@ -155,6 +155,18 @@ curl --fail --show-error http://127.0.0.1:8000/api/system/version
 PostgreSQL 使用事务和行级锁；与 SQLite 的整库写锁不同。短暂锁等待可能是正常并发，不要仅凭一个等待就杀会话。查看当前数据库中的会话与阻塞 PID，
 查询不包含 SQL 正文，避免把业务数据意外打印到终端：
 
+应用连接池的新 PostgreSQL 会话由 `shared/db/core.py` 设置 `lock_timeout=3000ms`。达到上限后，PostgreSQL 通常返回 SQLSTATE `55P03`，
+应用会让当前操作失败并记录到服务日志，不会把锁超时当作死锁自动重试；排查时应先确认阻塞事务及其持续时间。可在应用连接中检查实际设置：
+
+```sql
+SELECT name, setting, unit FROM pg_settings WHERE name = 'lock_timeout';
+```
+
+对 SQLSTATE `40P01`（deadlock detected），应用只在明确标记的、完整且没有外部副作用的数据库事务单元中，先回滚再最多重跑 2 次；
+总尝试数最多 3 次，重试间隔为 50ms、100ms。每次重试会输出一条不含 SQL 或业务参数的 warning 日志。锁超时、序列化失败、连接错误和
+不确定提交结果都不会复用这一重试策略。不要给包含 COC/腾讯文档/微信等网络调用或不可回滚副作用的整个操作添加死锁重试装饰器；
+应只包住其本地数据库事务单元。以上运行参数在新建连接时生效；部署该代码后，需按发布流程重启相应应用进程，使连接池重新建立会话。
+
 ```bash
 psql -h /var/run/postgresql -U ubuntu -d sky_admin -X -c \
   "SELECT pid, usename, application_name, state, wait_event_type, wait_event, \

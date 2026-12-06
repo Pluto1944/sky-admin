@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict
 
 
@@ -95,6 +96,7 @@ class SyncQueueRepository:
     def _uses_row_locks(self) -> bool:
         return getattr(getattr(self.conn, "dialect", None), "name", None) == "postgresql"
 
+    @retry_postgres_deadlock
     def upsert_interest(
         self,
         *,
@@ -154,6 +156,7 @@ class SyncQueueRepository:
             result = row
         return result
 
+    @retry_postgres_deadlock
     def reconcile_interests(
         self,
         interests: Iterable[Mapping[str, object]],
@@ -270,6 +273,7 @@ class SyncQueueRepository:
             "active": len(desired),
         }
 
+    @retry_postgres_deadlock
     def rebuild_targets(self, *, now: datetime | None = None) -> dict[str, int]:
         """Aggregate active interests into one target per public resource."""
         current = _as_utc(now)
@@ -387,6 +391,7 @@ class SyncQueueRepository:
             "active": len(grouped),
         }
 
+    @retry_postgres_deadlock
     def plan_due_tasks(
         self,
         *,
@@ -480,6 +485,7 @@ class SyncQueueRepository:
                         created.append(task)
         return created
 
+    @retry_postgres_deadlock
     def enqueue_interactive_task(
         self,
         resource_type: str,
@@ -592,6 +598,7 @@ class SyncQueueRepository:
                 "task": row,
             }
 
+    @retry_postgres_deadlock
     def set_target_modes(
         self,
         live_resource_types: Sequence[str],
@@ -647,6 +654,7 @@ class SyncQueueRepository:
             "unchanged": unchanged,
         }
 
+    @retry_postgres_deadlock
     def prune_shadow_tasks(
         self,
         *,
@@ -699,12 +707,14 @@ class SyncQueueRepository:
             )
         return len(rows)
 
+    @retry_postgres_deadlock
     def recover_expired_leases(self, *, now: datetime | None = None) -> int:
         timestamp = _iso(now)
         with self.transaction(write=True):
             recovered = self._recover_expired_leases_locked(timestamp)
             return recovered
 
+    @retry_postgres_deadlock
     def interrupt_running_tasks(
         self,
         *,
@@ -747,6 +757,7 @@ class SyncQueueRepository:
                 )
             return len(rows)
 
+    @retry_postgres_deadlock
     def claim_tasks(
         self,
         worker_id: str,
@@ -831,6 +842,7 @@ class SyncQueueRepository:
                     claimed.append(claimed_row)
             return claimed
 
+    @retry_postgres_deadlock
     def heartbeat(
         self,
         task_id: int,
@@ -859,6 +871,7 @@ class SyncQueueRepository:
             raise SyncQueueError("task is not leased by this worker")
         return expires
 
+    @retry_postgres_deadlock
     def complete_task(
         self,
         task_id: int,
@@ -912,6 +925,7 @@ class SyncQueueRepository:
                 },
             )
 
+    @retry_postgres_deadlock
     def fail_task(
         self,
         task_id: int,

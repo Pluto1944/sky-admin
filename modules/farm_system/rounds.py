@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from shared.db.connection import Database, now_iso
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, executemany_sql, row_to_dict, transaction_scope
 
 from .management import FarmPermissionError, _assert_manager
@@ -122,6 +122,7 @@ class FarmRoundService:
             {"round_id": int(round_id)},
         ).fetchone())
 
+    @retry_postgres_deadlock
     def create_round(self, actor: dict, payload: dict) -> dict:
         _assert_manager(actor)
         scheduled_at = normalize_scheduled_at(payload.get("scheduled_at"))
@@ -202,6 +203,7 @@ class FarmRoundService:
             )
         return self.get_round(round_id)
 
+    @retry_postgres_deadlock
     def update_round(self, actor: dict, round_id: int, payload: dict) -> dict:
         _assert_manager(actor)
         row = self.get_round(round_id)

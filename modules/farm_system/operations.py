@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from shared.db.connection import Database, now_iso
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .registration import _SETTLEMENT_LOCK
@@ -31,6 +31,7 @@ class FarmCreatorOperations:
         self.conn = db.conn
         self.before_match_revoke = before_match_revoke
 
+    @retry_postgres_deadlock
     def revoke_match(self, actor: dict, match_id: int, reason: str) -> dict:
         _assert_creator(actor)
         clean_reason = _reason(reason)
@@ -48,6 +49,7 @@ class FarmCreatorOperations:
                 )
         return self._public_match(self._match(match_id), reused=False)
 
+    @retry_postgres_deadlock
     def cancel_round(self, actor: dict, round_id: int, reason: str) -> dict:
         _assert_creator(actor)
         clean_reason = _reason(reason)
@@ -90,6 +92,7 @@ class FarmCreatorOperations:
                 )
         return {"round_id": int(round_id), "status": "cancelled", "reused": False}
 
+    @retry_postgres_deadlock
     def reopen_match(self, actor: dict, match_id: int) -> dict:
         """Explicitly make both sides of a revoked match registerable again."""
         _assert_creator(actor)

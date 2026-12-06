@@ -9,7 +9,7 @@ from modules.sync_queue.planner import SyncPlanner
 from modules.sync_queue.refresh_policy import PROFILE_INTERVAL_SECONDS, as_utc, parse_time
 from modules.sync_queue.repository import SyncQueueError, SyncQueueRepository
 from shared.db.connection import Database
-from shared.db.core import CoreDatabaseSession
+from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
 from .management import _assert_manager
@@ -344,6 +344,7 @@ class FarmClanSyncService:
             "error": error,
         }
 
+    @retry_postgres_deadlock
     def _audit(self, actor, tag, account, queued) -> None:
         from shared.db.connection import now_iso
 

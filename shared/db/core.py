@@ -1,23 +1,109 @@
-"""SQLAlchemy Core connection and transaction lifecycle for the PostgreSQL migration.
+"""SQLAlchemy Core connection and transaction lifecycle.
 
 This is the database-neutral path for repositories as they are migrated. It deliberately
 does not emulate ``sqlite3.Connection``: callers use SQLAlchemy ``text()`` with named
 parameters and consume SQLAlchemy result rows.
 
-The legacy ``shared.db.connection.Database`` remains the application default until the
-schema and repositories have been migrated. ``DATABASE_URL`` opts this new path into a
-database URL without changing the existing runtime implicitly.
+Production uses this path with PostgreSQL; SQLite remains available for tests and
+backward-compatible local tooling.
 """
 from __future__ import annotations
 
+import logging
 import os
+import time
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator, TypeVar
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Connection, Engine, URL, make_url
 from sqlalchemy.pool import StaticPool
+
+
+POSTGRES_LOCK_TIMEOUT_MS = 3_000
+POSTGRES_DEADLOCK_MAX_RETRIES = 2
+POSTGRES_DEADLOCK_RETRY_BASE_SECONDS = 0.05
+_logger = logging.getLogger(__name__)
+_Result = TypeVar("_Result")
+
+
+def _configure_postgres_connection(dbapi_connection, _connection_record) -> None:
+    """Bound row/table lock waits on every pooled PostgreSQL connection."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(f"SET lock_timeout = '{POSTGRES_LOCK_TIMEOUT_MS}ms'")
+        # The connect hook runs before SQLAlchemy has transaction state. Commit the
+        # session-level setting so the pool's first rollback does not discard it.
+        dbapi_connection.commit()
+    finally:
+        cursor.close()
+
+
+def _is_postgres_deadlock(error: BaseException) -> bool:
+    """Match PostgreSQL deadlocks by SQLSTATE only (40P01), not message text."""
+    pending = [error]
+    visited: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if (
+            getattr(current, "sqlstate", None) == "40P01"
+            or getattr(current, "pgcode", None) == "40P01"
+        ):
+            return True
+        for nested in (
+            getattr(current, "orig", None),
+            getattr(current, "__cause__", None),
+            getattr(current, "__context__", None),
+        ):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+    return False
+
+
+def _core_session_for_operation(args, kwargs):
+    """Find the Core session behind a connection or a database-backed service."""
+    candidates = [*args, *kwargs.values()]
+    for candidate in candidates:
+        connection = candidate if isinstance(candidate, Connection) else None
+        if connection is None:
+            connection = getattr(candidate, "conn", None)
+        if connection is None:
+            repository = getattr(candidate, "repo", None)
+            connection = getattr(repository, "conn", None)
+        if connection is None:
+            continue
+        info = getattr(connection, "info", None)
+        if info is not None:
+            session = info.get("_core_database_session")
+            if session is not None:
+                return session
+    return None
+
+
+def retry_postgres_deadlock(function: Callable[..., _Result]) -> Callable[..., _Result]:
+    """Retry a complete DB-only operation on PostgreSQL deadlock, at most twice.
+
+    The operation must include its full read/modify/write unit and must not perform
+    external side effects. Nested operations inherit the outer retry boundary.
+    SQLite and legacy connections retain their existing behavior.
+    """
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        session = _core_session_for_operation(args, kwargs)
+        if (
+            session is None
+            or not session.database._is_postgresql
+            or session._transaction_depth > 0
+        ):
+            return function(*args, **kwargs)
+        return session.run_transaction(lambda _connection: function(*args, **kwargs))
+
+    return wrapped
 
 
 def _default_sqlite_url() -> URL:
@@ -110,6 +196,9 @@ def create_database_engine(value: str | URL | None = None, **engine_options) -> 
             else:
                 connection.exec_driver_sql("BEGIN")
 
+    elif url.get_backend_name() == "postgresql":
+        event.listen(engine, "connect", _configure_postgres_connection)
+
     return engine
 
 
@@ -120,6 +209,7 @@ class CoreDatabase:
         self.engine = engine or create_database_engine(value)
         self._owns_engine = engine is None
         self._is_sqlite = self.engine.dialect.name == "sqlite"
+        self._is_postgresql = self.engine.dialect.name == "postgresql"
 
     @contextmanager
     def connect(self) -> Iterator[Connection]:
@@ -239,6 +329,50 @@ class CoreDatabaseSession:
             transaction.commit()
         finally:
             self._transaction_depth -= 1
+
+    def run_transaction(
+        self,
+        operation: Callable[[Connection], _Result],
+        *,
+        write: bool = True,
+    ) -> _Result:
+        """Execute a complete transaction and retry PostgreSQL deadlocks twice.
+
+        ``operation`` must contain all database reads and writes needed for the unit,
+        and must not call external services or perform other non-transactional effects.
+        The whole root transaction is rolled back before every retry. A transaction
+        already managed by a caller cannot be replayed independently.
+        """
+        if self._closed:
+            raise RuntimeError("database session is closed")
+        if self._transaction_depth:
+            raise RuntimeError("run_transaction cannot be nested in a managed transaction")
+
+        for attempt in range(POSTGRES_DEADLOCK_MAX_RETRIES + 1):
+            try:
+                with self.transaction(write=write) as connection:
+                    return operation(connection)
+            except BaseException as exc:
+                if (
+                    not self.database._is_postgresql
+                    or not _is_postgres_deadlock(exc)
+                    or attempt >= POSTGRES_DEADLOCK_MAX_RETRIES
+                ):
+                    raise
+
+                if self.conn.in_transaction():
+                    self.conn.rollback()
+                retry_number = attempt + 1
+                delay = POSTGRES_DEADLOCK_RETRY_BASE_SECONDS * (2 ** attempt)
+                _logger.warning(
+                    "PostgreSQL deadlock; retrying database operation (%s/%s) after %.2fs",
+                    retry_number,
+                    POSTGRES_DEADLOCK_MAX_RETRIES,
+                    delay,
+                )
+                time.sleep(delay)
+
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def close(self) -> None:
         """Discard unfinished read or write work before the connection is returned."""
