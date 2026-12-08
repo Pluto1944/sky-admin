@@ -95,6 +95,7 @@
 | 2026-10-28 | 封面被微信以 `53402` 拒绝时尝试同批其他阵型图片 | 仅对该明确校验错误切换封面，不重试权限或结果不确定的错误 |
 | 2026-11-30 | 同一帖子内的重复阵型链接只展示一次 | SocialData 的正文与 URL 实体中的同一展开链接只保留正文的一份 |
 | 2026-12-06 | 按作者隔离采集失败 | 单作者普通请求失败时继续生成其他作者的审核草稿，保留全局水位并标记部分失败；账单、认证和限流阻断仍立即停止，部分草稿不得群发 |
+| 2026-12-09 | 扩充阵型采集作者名单 | 新增 `Dima_CoC`、`ManishMeen18034`、`COCBASES100`、`Lucas019s`；已通过 SocialData 用户资料接口核验账号名和数字 ID，单轮请求上限同步至 9 |
 
 ## 6. 当前实现状态
 
@@ -108,7 +109,7 @@
 
 ### 当前运行配置约定
 
-- X 作者列表：根目录 `.env` 的 `WAR_LAYOUT_X_AUTHORS`，当前配置为 3 位指定作者。
+- X 作者列表：根目录 `.env` 的 `WAR_LAYOUT_X_AUTHORS` 维护；SocialData 启用时，新增作者还需在 `WAR_LAYOUT_X_USER_IDS` 中提供数字 ID，并同步 `SOCIALDATA_MAX_REQUESTS_PER_RUN`。
 - X Token：根目录 `.env` 的 `X_BEARER_TOKEN`；不得写入代码或提交 Git。
 - 数据源：`WAR_LAYOUT_SOURCE=official`（默认）或 `socialdata`；启用 SocialData 时使用 `SOCIALDATA_API_KEY`，仅走 `SocialDataSource` 的 Data API 安全限制。
 - SocialData 作者 ID：使用 `WAR_LAYOUT_X_USER_IDS=name=id,name2=id2` 持久化映射；启用 SocialData 时必须为所有作者配置，避免每轮额外消耗用户资料请求。
