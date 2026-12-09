@@ -48,6 +48,18 @@ def test_socialdata_source_rejects_pagination_and_budget():
     with pytest.raises(SocialDataBudgetExceeded): source.guard.check_and_record()
 
 
+def test_max_requests_per_run_is_separate_from_rolling_rate_budget():
+    session = Session()
+    source = SocialDataSource(
+        "key", session=session, user_ids={"alice": "42", "bob": "43"},
+        max_requests_per_run=1,
+    )
+    source("alice", None)
+    with pytest.raises(SocialDataBudgetExceeded, match="per-run"):
+        source("bob", None)
+    assert len(session.calls) == 1
+
+
 @pytest.mark.parametrize(
     ("status_code", "stops_all_fetching"),
     [(500, False), (402, True), (429, True)],

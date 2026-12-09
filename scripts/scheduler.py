@@ -2095,7 +2095,11 @@ def _run_cwl(force: bool = False, *, db=None) -> dict:
     return {"status": "success", "reason": f"{period} 完整分组 {complete}，重建 {written} 条战绩投影"}
 
 
-def _run_war_layout() -> dict:
+def _run_war_layout(
+    *,
+    collection_batch_id: str | None = None,
+    defer_partial_draft: bool = False,
+) -> dict:
     """增量采集阵型，创建草稿并按配置决定是否群发。"""
     from modules.war_layout.scheduler_job import build_http_service, run_job
     from modules.war_layout.settings import WarLayoutSettings
@@ -2112,7 +2116,13 @@ def _run_war_layout() -> dict:
         service = build_http_service(connection, settings)
         # Keep the scheduler in draft-only mode unless the explicit
         # WAR_LAYOUT_AUTO_MASS_SEND switch is enabled.
-        result = run_job(service, settings, dry_run=False)
+        result = run_job(
+            service,
+            settings,
+            dry_run=False,
+            collection_batch_id=collection_batch_id,
+            defer_partial_draft=defer_partial_draft,
+        )
     finally:
         connection.close()
     if result["status"] != "success":
@@ -2262,6 +2272,8 @@ JOBS = {
         "name": "公众号阵型更新",
         "interval": 1440,
         "daily_at": os.getenv("WAR_LAYOUT_DAILY_TIME", "09:00").strip(),
+        "daily_retry_limit": 2,
+        "retry_delay_minutes": 60,
         "enabled_default": os.getenv("WAR_LAYOUT_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"),
         # `--once all` is commonly used for data refreshes. Never make that
         # broad command publish an external message.
@@ -2414,12 +2426,19 @@ def _update(db, job_id: str, **fields) -> None:
 # 核心：run_one + 主循环
 # ═══════════════════════════════════════════════════════════════════════
 
-def run_one(db, job_id: str, force: bool = False) -> dict:
+def run_one(db, job_id: str, force: bool = False, *, scheduled: bool = False) -> dict:
     """执行单个任务并更新状态。返回执行结果 dict。"""
     job = JOBS[job_id]
     _update(db, job_id, last_status="running", last_error="")
 
     started_at = now_iso()
+    attempt_started_at = datetime.fromisoformat(started_at)
+    war_layout_attempts_before = 0
+    if scheduled and job_id == "war_layout":
+        war_layout_attempts_before = _count_job_runs_today(db, job_id, attempt_started_at)
+        # If the process stops mid-run, don't immediately repeat a possibly
+        # submitted draft when the scheduler restarts.
+        _update(db, job_id, next_run_at=_next_run_iso(job, attempt_started_at))
     run_id: int | None = None
     try:
         run_id = start_job_run(
@@ -2443,6 +2462,15 @@ def run_one(db, job_id: str, force: bool = False) -> dict:
                     result = run_fn(db)
             elif accepts_force:
                 result = run_fn(force=force)
+            elif scheduled and job_id == "war_layout":
+                retry_limit = int(job.get("daily_retry_limit", 0))
+                local_run_date = attempt_started_at.astimezone(BUSINESS_TZ).date().isoformat()
+                # Keep same-day discoveries together; on the last allowed
+                # attempt the service flushes even if some authors still fail.
+                result = run_fn(
+                    collection_batch_id=f"scheduled:{local_run_date}",
+                    defer_partial_draft=war_layout_attempts_before < retry_limit,
+                )
             else:
                 result = run_fn()
             duration = time.monotonic() - start
@@ -2484,9 +2512,32 @@ def run_one(db, job_id: str, force: bool = False) -> dict:
         except Exception as exc:  # noqa: BLE001 - 观测失败不能改变业务结果
             print(f"[warn] 无法完成任务观测记录 {job_id}: {exc}", file=sys.stderr)
 
-    # 无论成败都推进 next_run_at，避免失败任务每轮被高频重试
+    # 无论成败都推进 next_run_at，避免失败任务每轮被高频重试。
+    # 阵型任务仅在 X/SocialData 的临时网络错误或 5xx 时，于当天延迟重试。
     if job.get("daily_at"):
         next_iso = _next_run_iso(job)
+        if (
+            scheduled
+            and job_id == "war_layout"
+            and _war_layout_failure_is_retryable(status, request_capture.events)
+        ):
+            attempts_today = _count_job_runs_today(db, job_id, attempt_started_at)
+            if run_id is None:
+                # Run history is best-effort; include this unrecorded attempt.
+                attempts_today += 1
+            retry_now = datetime.now(timezone.utc)
+            if (
+                attempts_today <= int(job.get("daily_retry_limit", 0))
+                and retry_now.astimezone(BUSINESS_TZ).date()
+                == attempt_started_at.astimezone(BUSINESS_TZ).date()
+            ):
+                retry_at = _next_daily_retry_at(
+                    job,
+                    retry_now,
+                    int(job.get("retry_delay_minutes", 60)),
+                )
+                if retry_at is not None:
+                    next_iso = retry_at
     else:
         interval = int(_get_row(db, job_id).get("interval_min") or JOBS[job_id]["interval"])
         next_at = datetime.now(timezone.utc).timestamp() + interval * 60
@@ -2547,6 +2598,126 @@ def _next_run_iso(job: dict, now: datetime | None = None) -> str:
     return target.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def _next_daily_retry_at(
+    job: dict,
+    now: datetime,
+    delay_minutes: int,
+) -> str | None:
+    """Return a same-day retry time, or None when the next daily run should win."""
+    local_now = now.astimezone(BUSINESS_TZ)
+    candidate = local_now + timedelta(minutes=delay_minutes)
+    hour, minute = (int(part) for part in job["daily_at"].split(":"))
+    next_daily = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if next_daily <= local_now:
+        next_daily += timedelta(days=1)
+    if candidate.date() != local_now.date() or candidate >= next_daily:
+        return None
+    return candidate.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _count_job_runs_today(db, job_id: str, now: datetime | None = None) -> int:
+    """Count persisted attempts in the current Beijing calendar day."""
+    local_now = (now or datetime.now(timezone.utc)).astimezone(BUSINESS_TZ)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)
+    with db.transaction(write=False):
+        row = execute_sql(
+            db.conn,
+            """SELECT COUNT(*) FROM sync_job_runs
+               WHERE job_id = :job_id
+                 AND started_at >= :day_start
+                 AND started_at < :day_end""",
+            {
+                "job_id": job_id,
+                "day_start": day_start.astimezone(timezone.utc).isoformat(timespec="seconds"),
+                "day_end": day_end.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            },
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def _war_layout_failure_is_retryable(status: str, events: list) -> bool:
+    """Retry only transient failures raised while reading X/SocialData sources."""
+    if status != "failed":
+        return False
+    source_providers = {"socialdata", "x_api"}
+    transient_outcomes = {"timeout", "network_error", "invalid_response", "error"}
+
+    def field(event, name):
+        return event.get(name) if isinstance(event, dict) else getattr(event, name, None)
+
+    return any(
+        field(event, "provider") in source_providers
+        and (
+            field(event, "outcome") in transient_outcomes
+            or (
+                field(event, "http_status") is not None
+                and 500 <= field(event, "http_status") <= 599
+            )
+        )
+        for event in events
+    )
+
+
+def _resume_war_layout_retry_for_today(db, now: datetime | None = None) -> bool:
+    """Restore today's pending transient retry after a scheduler deployment/restart."""
+    job = JOBS["war_layout"]
+    current_now = now or datetime.now(timezone.utc)
+    retry_limit = int(job.get("daily_retry_limit", 0))
+    attempts_today = _count_job_runs_today(db, "war_layout", current_now)
+    if attempts_today < 1 or attempts_today >= 1 + retry_limit:
+        return False
+
+    local_now = current_now.astimezone(BUSINESS_TZ)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)
+    with db.transaction(write=False):
+        last_run = execute_sql(
+            db.conn,
+            """SELECT id, started_at, finished_at, status FROM sync_job_runs
+               WHERE job_id = :job_id
+                 AND started_at >= :day_start
+                 AND started_at < :day_end
+               ORDER BY started_at DESC, id DESC
+               LIMIT 1""",
+            {
+                "job_id": "war_layout",
+                "day_start": day_start.astimezone(timezone.utc).isoformat(timespec="seconds"),
+                "day_end": day_end.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            },
+        ).fetchone()
+        if not last_run:
+            return False
+        last_run = row_to_dict(last_run) or {}
+        if last_run.get("status") != "failed" or not last_run.get("finished_at"):
+            return False
+        event_rows = execute_sql(
+            db.conn,
+            """SELECT provider, outcome, http_status
+               FROM external_request_events WHERE run_id = :run_id""",
+            {"run_id": last_run["id"]},
+        ).fetchall()
+        events = [row_to_dict(event) or {} for event in event_rows]
+
+    if not _war_layout_failure_is_retryable("failed", events):
+        return False
+    finished_at = datetime.fromisoformat(last_run["finished_at"])
+    if finished_at.astimezone(BUSINESS_TZ).date() != local_now.date():
+        return False
+    retry_at = _next_daily_retry_at(
+        job, finished_at, int(job.get("retry_delay_minutes", 60)),
+    )
+    if retry_at is None:
+        return False
+
+    scheduled_at = _parse_next_run_at(_get_row(db, "war_layout"))
+    retry_timestamp = datetime.fromisoformat(retry_at).timestamp()
+    if scheduled_at is None or scheduled_at > retry_timestamp:
+        _update(db, "war_layout", next_run_at=retry_at)
+        return True
+    return False
+
+
 def loop() -> None:
     """常驻主循环。"""
     with _opened_scheduler_session() as db:
@@ -2565,6 +2736,11 @@ def loop() -> None:
         record_service_runtime(
             db.conn, runtime_identity, transaction=db.transaction,
         )
+        try:
+            if _resume_war_layout_retry_for_today(db):
+                print(f"[{now_iso()}] 已恢复今天的阵型采集重试计划")
+        except Exception as exc:  # noqa: BLE001 - retry recovery is best-effort
+            print(f"[warn] 无法恢复阵型采集重试计划: {exc}", file=sys.stderr)
         print(
             f"[{now_iso()}] 调度器启动，轮询间隔 {POLL_SECONDS}s，"
             f"版本 {runtime_identity.release_version}，提交 {runtime_identity.git_commit[:12]}"
@@ -2580,7 +2756,15 @@ def loop() -> None:
                 next_ts = _parse_next_run_at(row)
                 if next_ts is not None and now_ts < next_ts:
                     continue
-                result = run_one(db, job_id)
+                retry_limit = job.get("daily_retry_limit")
+                if (
+                    retry_limit is not None
+                    and _count_job_runs_today(db, job_id) >= 1 + int(retry_limit)
+                ):
+                    # Recover safely if next_run_at was left due after a crash.
+                    _update(db, job_id, next_run_at=_next_run_iso(job))
+                    continue
+                result = run_one(db, job_id, scheduled=True)
                 touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)
                 print(f"[{now_iso()}] {job['name']}({job_id}): {result.get('status')} {result.get('reason', '')}")
             touch_service_runtime(db.conn, "scheduler", transaction=db.transaction)

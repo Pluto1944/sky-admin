@@ -1,5 +1,5 @@
-import sqlite3
 import json
+import sqlite3
 from datetime import datetime, timezone
 
 
@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS war_layout_items (
     error_message TEXT,
     layout_urls_json TEXT,
     image_urls_json TEXT,
+    collection_batch_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -59,10 +60,16 @@ class WarLayoutRepository:
     def initialize(self) -> None:
         self.connection.executescript(SCHEMA)
         cols = {row[1] for row in self.connection.execute("PRAGMA table_info(war_layout_items)")}
-        if "layout_urls_json" not in cols:
-            self.connection.execute("ALTER TABLE war_layout_items ADD COLUMN layout_urls_json TEXT")
-        if "image_urls_json" not in cols:
-            self.connection.execute("ALTER TABLE war_layout_items ADD COLUMN image_urls_json TEXT")
+        additions = {
+            "layout_urls_json": "TEXT",
+            "image_urls_json": "TEXT",
+            "collection_batch_id": "TEXT",
+        }
+        for name, declaration in additions.items():
+            if name not in cols:
+                self.connection.execute(
+                    f"ALTER TABLE war_layout_items ADD COLUMN {name} {declaration}"
+                )
         for name in ("mass_send_client_msg_id", "mass_send_msg_id", "mass_send_msg_data_id", "mass_send_status"):
             if name not in cols:
                 self.connection.execute(f"ALTER TABLE war_layout_items ADD COLUMN {name} TEXT")
@@ -163,16 +170,74 @@ class WarLayoutRepository:
             )
         self.connection.commit()
 
-    def add_discovered(self, *, post_id: str, author: str, fingerprint: str, layout_url: str, image_url: str, layout_urls: tuple[str, ...] = (), image_urls: tuple[str, ...] = ()) -> bool:
+    def add_discovered(
+        self,
+        *,
+        post_id: str,
+        author: str,
+        fingerprint: str,
+        layout_url: str,
+        image_url: str,
+        layout_urls: tuple[str, ...] = (),
+        image_urls: tuple[str, ...] = (),
+        collection_batch_id: str | None = None,
+    ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
         cursor = self.connection.execute(
             """INSERT OR IGNORE INTO war_layout_items
-               (post_id, author, layout_fingerprint, layout_url, image_url, layout_urls_json, image_urls_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (post_id, author, fingerprint, layout_url, image_url, json.dumps(layout_urls or (layout_url,), ensure_ascii=False), json.dumps(image_urls or (image_url,), ensure_ascii=False), now, now),
+               (post_id, author, layout_fingerprint, layout_url, image_url,
+                layout_urls_json, image_urls_json, collection_batch_id,
+                created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                post_id,
+                author,
+                fingerprint,
+                layout_url,
+                image_url,
+                json.dumps(layout_urls or (layout_url,), ensure_ascii=False),
+                json.dumps(image_urls or (image_url,), ensure_ascii=False),
+                collection_batch_id,
+                now,
+                now,
+            ),
         )
         self.connection.commit()
         return cursor.rowcount == 1
+
+    def assign_to_collection_batch(self, fingerprint: str, batch_id: str) -> None:
+        self.connection.execute(
+            """UPDATE war_layout_items
+               SET collection_batch_id = ?, updated_at = ?
+               WHERE layout_fingerprint = ?""",
+            (batch_id, datetime.now(timezone.utc).isoformat(), fingerprint),
+        )
+        self.connection.commit()
+
+    def collection_batch_fingerprints(self, batch_id: str) -> set[str]:
+        rows = self.connection.execute(
+            "SELECT layout_fingerprint FROM war_layout_items WHERE collection_batch_id = ?",
+            (batch_id,),
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def collection_batch_author_counts(self, batch_id: str) -> dict[str, int]:
+        rows = self.connection.execute(
+            """SELECT author, COUNT(*) FROM war_layout_items
+               WHERE collection_batch_id = ? GROUP BY author""",
+            (batch_id,),
+        ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
+
+    def list_collection_batch_pending(self, batch_id: str) -> list[dict]:
+        cursor = self.connection.execute(
+            """SELECT * FROM war_layout_items
+               WHERE collection_batch_id = ? AND status IN ('discovered', 'failed')
+               ORDER BY created_at, id""",
+            (batch_id,),
+        )
+        columns = [column[0] for column in cursor.description]
+        return [dict(row) if hasattr(row, "keys") else dict(zip(columns, row)) for row in cursor.fetchall()]
 
     def update_status(self, fingerprint: str, status: str, *, draft_media_id: str | None = None, error_message: str | None = None, mass_send_client_msg_id: str | None = None, mass_send_msg_id: str | None = None, mass_send_msg_data_id: str | None = None, mass_send_status: str | None = None) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -212,10 +277,15 @@ class WarLayoutRepository:
         )
         self.connection.commit()
 
-    def get(self, fingerprint: str) -> sqlite3.Row | None:
-        return self.connection.execute(
+    def get(self, fingerprint: str) -> dict | None:
+        cursor = self.connection.execute(
             "SELECT * FROM war_layout_items WHERE layout_fingerprint = ?", (fingerprint,)
-        ).fetchone()
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        columns = [column[0] for column in cursor.description]
+        return dict(row) if hasattr(row, "keys") else dict(zip(columns, row))
 
     def list_pending(self, limit: int = 5) -> list[sqlite3.Row]:
         return self.connection.execute(

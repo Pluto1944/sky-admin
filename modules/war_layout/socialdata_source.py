@@ -9,7 +9,7 @@ import requests
 from shared.observability import observe_external_request
 
 from .models import PostPayload
-from .socialdata_guard import SocialDataBudgetGuard
+from .socialdata_guard import SocialDataBudgetExceeded, SocialDataBudgetGuard
 from .source_x import XPage
 
 
@@ -31,13 +31,17 @@ class SocialDataSource:
 
     BASE_URL = "https://api.socialdata.tools/twitter"
 
-    def __init__(self, api_key: str, session: Any = None, guard: SocialDataBudgetGuard | None = None, timeout: float = 20, user_ids: dict[str, str] | None = None):
+    def __init__(self, api_key: str, session: Any = None, guard: SocialDataBudgetGuard | None = None, timeout: float = 20, user_ids: dict[str, str] | None = None, max_requests_per_run: int = 8):
         if not api_key:
             raise ValueError("SOCIALDATA_API_KEY is required")
+        if max_requests_per_run < 1:
+            raise ValueError("max_requests_per_run must be positive")
         self.session = session or requests.Session()
         self.timeout = timeout
         self.headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
         self.guard = guard or SocialDataBudgetGuard()
+        self.max_requests_per_run = max_requests_per_run
+        self._requests_made = 0
         self._user_ids: dict[str, str] = dict(user_ids or {})
 
     def __call__(self, author: str, pagination_token: str | None) -> XPage:
@@ -76,7 +80,12 @@ class SocialDataSource:
         return XPage(tuple(posts), None)
 
     def _get(self, path: str) -> dict:
-        self.guard.check_and_record()
+        if self._requests_made >= self.max_requests_per_run:
+            raise SocialDataBudgetExceeded(
+                "SocialData per-run request cap reached; refusing additional request"
+            )
+        self.guard.wait_and_record()
+        self._requests_made += 1
         try:
             with observe_external_request("socialdata", "search") as observation:
                 response = self.session.get(f"{self.BASE_URL}{path}", headers=self.headers, timeout=self.timeout)

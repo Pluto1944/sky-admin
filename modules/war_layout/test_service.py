@@ -99,6 +99,168 @@ def test_partial_fetch_creates_draft_without_advancing_watermark_or_mass_sending
     ).fetchone()[0] == "success"
 
 
+def test_scheduled_partial_retries_accumulate_into_one_draft():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    repo = WarLayoutRepository(db)
+    broken = True
+
+    def transport(author, _token):
+        if author == "broken" and broken:
+            raise RuntimeError("upstream failure")
+        return XPage((PostPayload(
+            f"post-{author}",
+            author,
+            f"https://link.clashofclans.com/{author}",
+            (f"https://img/{author}",),
+        ),))
+
+    drafts = []
+    publisher = WeChatPublisher(
+        lambda image: f"media:{image}",
+        lambda payload: drafts.append(payload) or f"draft-{len(drafts)}",
+    )
+    service = WarLayoutService(XSource(transport), repo, publisher)
+    batch_id = "scheduled:2026-12-09"
+
+    first = service.run_once(
+        ["first", "broken", "last"],
+        dry_run=False,
+        collection_batch_id=batch_id,
+        defer_partial_draft=True,
+    )
+
+    assert first.draft is None
+    assert first.layouts == 2
+    assert first.fetch_failures
+    assert drafts == []
+    staged = db.execute(
+        "SELECT status, collection_batch_id FROM war_layout_items ORDER BY id"
+    ).fetchall()
+    assert [tuple(row) for row in staged] == [
+        ("discovered", batch_id),
+        ("discovered", batch_id),
+    ]
+
+    broken = False
+    retry = service.run_once(
+        ["first", "broken", "last"],
+        dry_run=False,
+        collection_batch_id=batch_id,
+        defer_partial_draft=True,
+    )
+
+    assert retry.fetch_failures == ()
+    assert retry.layouts == 3
+    assert retry.draft.media_id == "draft-1"
+    assert len(drafts) == 1
+    assert drafts[0]["content"].count("阵型链接") == 3
+    assert db.execute(
+        "SELECT COUNT(*) FROM war_layout_items WHERE status='draft_created' AND collection_batch_id=?",
+        (batch_id,),
+    ).fetchone()[0] == 3
+
+
+def test_final_partial_attempt_creates_one_draft_from_accumulated_layouts():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    broken = True
+
+    def transport(author, _token):
+        if author == "broken" and broken:
+            raise RuntimeError("upstream failure")
+        return XPage((PostPayload(
+            f"post-{author}",
+            author,
+            f"https://link.clashofclans.com/{author}",
+            (f"https://img/{author}",),
+        ),))
+
+    drafts = []
+    service = WarLayoutService(
+        XSource(transport),
+        WarLayoutRepository(db),
+        WeChatPublisher(lambda image: image, lambda payload: drafts.append(payload) or "draft-1"),
+    )
+    batch_id = "scheduled:2026-12-09"
+    service.run_once(
+        ["first", "broken"],
+        dry_run=False,
+        collection_batch_id=batch_id,
+        defer_partial_draft=True,
+    )
+
+    final = service.run_once(
+        ["first", "broken"],
+        dry_run=False,
+        collection_batch_id=batch_id,
+        defer_partial_draft=False,
+    )
+
+    assert final.fetch_failures
+    assert final.draft.media_id == "draft-1"
+    assert len(drafts) == 1
+    assert drafts[0]["content"].count("阵型链接") == 1
+    assert db.execute(
+        "SELECT COUNT(*) FROM war_layout_items WHERE status='draft_created' AND collection_batch_id=?",
+        (batch_id,),
+    ).fetchone()[0] == 1
+
+
+def test_scheduled_batch_keeps_five_layout_per_author_limit_across_retries():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    include_sixth = False
+    broken = True
+
+    def transport(author, _token):
+        if author == "broken":
+            if broken:
+                raise RuntimeError("upstream failure")
+            return XPage(())
+        posts = [
+            PostPayload(
+                f"post-{index}", "author-a",
+                f"https://link.clashofclans.com/{index}",
+                (f"https://img/{index}",),
+            )
+            for index in range(6 if include_sixth else 5)
+        ]
+        return XPage(tuple(posts))
+
+    drafts = []
+    service = WarLayoutService(
+        XSource(transport),
+        WarLayoutRepository(db),
+        WeChatPublisher(lambda image: image, lambda payload: drafts.append(payload) or "draft-1"),
+    )
+    batch_id = "scheduled:2026-12-09"
+    service.run_once(
+        ["author-a", "broken"],
+        dry_run=False,
+        collection_batch_id=batch_id,
+        defer_partial_draft=True,
+    )
+
+    include_sixth = True
+    broken = False
+    final = service.run_once(
+        ["author-a", "broken"],
+        dry_run=False,
+        collection_batch_id=batch_id,
+        defer_partial_draft=True,
+    )
+
+    assert final.fetch_failures == ()
+    assert final.layouts == 5
+    assert len(drafts) == 1
+    assert drafts[0]["content"].count("阵型链接") == 5
+    assert db.execute(
+        "SELECT COUNT(*) FROM war_layout_items WHERE collection_batch_id=? AND author='author-a'",
+        (batch_id,),
+    ).fetchone()[0] == 5
+
+
 def test_daily_limit_is_five_per_author():
     db = sqlite3.connect(":memory:")
     posts = tuple(

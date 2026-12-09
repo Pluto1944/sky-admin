@@ -58,6 +58,40 @@ def test_scheduler_wrapper_reports_partial_draft_as_incomplete():
     assert result["fetch_failures"] == [{"author": "broken", "error_type": "SocialDataError"}]
 
 
+def test_scheduler_wrapper_reports_deferred_partial_batch():
+    class _PartialService:
+        def run_once(self, *args, **kwargs):
+            assert kwargs["collection_batch_id"] == "scheduled:2026-12-09"
+            assert kwargs["defer_partial_draft"] is True
+            return SimpleNamespace(
+                posts=2,
+                layouts=4,
+                discovered=2,
+                skipped=0,
+                draft=None,
+                mass_send=None,
+                fetch_failures=(AuthorFetchFailure("broken", "SocialDataError"),),
+            )
+
+    settings = WarLayoutSettings(
+        ("first", "broken"), "token",
+        wechat_app_id="app",
+        wechat_app_secret="secret",
+    )
+    result = run_job(
+        _PartialService(),
+        settings,
+        dry_run=False,
+        collection_batch_id="scheduled:2026-12-09",
+        defer_partial_draft=True,
+    )
+
+    assert result["status"] == "failed"
+    assert result["layouts"] == 4
+    assert result["draft_media_id"] is None
+    assert "已暂存 4 个阵型" in result["reason"]
+
+
 def test_scheduler_wrapper_reports_safe_image_failure_stage():
     class _FailingService:
         def run_once(self, *args, **kwargs):

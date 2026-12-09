@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from datetime import date
 from datetime import datetime, timedelta, timezone
@@ -5,8 +6,8 @@ from hashlib import sha256
 
 from .composer import compose_article
 from .extractor import extract_layouts, layout_fingerprint
-from .models import PostPayload, LayoutCandidate
 from .media import ImageMaterializer
+from .models import LayoutCandidate, PostPayload
 from .repository import WarLayoutRepository
 from .source_x import AuthorFetchFailure, XSource
 from .wechat_publisher import WeChatDraft, WeChatMassSend, WeChatPublisher
@@ -44,7 +45,19 @@ class WarLayoutService:
             return None
         return "; ".join(f"{failure.author}: {failure.error_type}" for failure in failures)
 
-    def run_once(self, authors: list[str], *, since_id: str | None = None, dry_run: bool = True, published_on: date | None = None, force: bool = False, publish_limit: int | None = None, auto_mass_send: bool = False) -> RunResult:
+    def run_once(
+        self,
+        authors: list[str],
+        *,
+        since_id: str | None = None,
+        dry_run: bool = True,
+        published_on: date | None = None,
+        force: bool = False,
+        publish_limit: int | None = None,
+        auto_mass_send: bool = False,
+        collection_batch_id: str | None = None,
+        defer_partial_draft: bool = False,
+    ) -> RunResult:
         if publish_limit is not None and publish_limit < 1:
             raise ValueError("publish_limit must be positive")
         run_started_at = datetime.now(timezone.utc)
@@ -63,14 +76,27 @@ class WarLayoutService:
             posts.sort(key=lambda post: self._post_time(post) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
         # Discover candidates first, then apply the per-author daily quota.
         all_layouts = extract_layouts(posts, limit=max(1, len(posts) * 10))
-        author_counts: dict[str, int] = {}
-        layouts = []
+        author_counts = (
+            self.repository.collection_batch_author_counts(collection_batch_id)
+            if collection_batch_id and not dry_run
+            else {}
+        )
+        batch_fingerprints = (
+            self.repository.collection_batch_fingerprints(collection_batch_id)
+            if collection_batch_id and not dry_run
+            else set()
+        )
+        layouts: list[LayoutCandidate] = []
         for layout in all_layouts:
-            count = author_counts.get(layout.author, 0)
-            if count >= 5:
-                continue
+            fingerprint = layout_fingerprint(layout.layout_url)
+            # Already staged layouts remain eligible for this batch even when
+            # their author's five-layout daily quota has been reached.
+            if fingerprint not in batch_fingerprints:
+                count = author_counts.get(layout.author, 0)
+                if count >= 5:
+                    continue
+                author_counts[layout.author] = count + 1
             layouts.append(layout)
-            author_counts[layout.author] = count + 1
         if dry_run:
             return RunResult(len(posts), len(layouts), 0, 0, fetch_failures=fetch_failures)
         discovered = skipped = 0
@@ -84,22 +110,58 @@ class WarLayoutService:
                 image_url=layout.image_url,
                 layout_urls=layout.layout_urls,
                 image_urls=layout.image_urls,
+                collection_batch_id=collection_batch_id,
             )
             existing = self.repository.get(layout_fingerprint(layout.layout_url))
             if existing is None:
                 retryable = False
             else:
-                status = existing["status"] if hasattr(existing, "keys") else existing[6]
-                # In daily no-buffer mode, only failed records are retried;
-                # old discovered rows from the former queue are left as
-                # historical backlog and must not be republished implicitly.
-                retryable = status == "failed" or (force and status in ("discovered", "draft_created"))
+                status = existing["status"]
+                # Without an active batch, only failed records are retried;
+                # old discovered rows from the former queue stay historical.
+                same_pending_batch = (
+                    collection_batch_id is not None
+                    and existing["collection_batch_id"] == collection_batch_id
+                    and status in ("discovered", "failed")
+                )
+                retryable = (
+                    status == "failed"
+                    or same_pending_batch
+                    or (force and status in ("discovered", "draft_created"))
+                )
             if inserted or retryable:
                 discovered += 1
                 new_layouts.append(layout)
+                if collection_batch_id and not inserted:
+                    self.repository.assign_to_collection_batch(
+                        layout_fingerprint(layout.layout_url), collection_batch_id,
+                    )
             else:
                 skipped += 1
-        if not new_layouts:
+
+        if collection_batch_id:
+            pending_layouts = [
+                self._layout_from_row(row)
+                for row in self.repository.list_collection_batch_pending(collection_batch_id)
+            ]
+        else:
+            pending_layouts = new_layouts
+
+        if defer_partial_draft and collection_batch_id and fetch_failures:
+            self.repository.record_global_sync(
+                window_start=watermark,
+                window_end=run_started_at,
+                status="partial" if fetch_failures else "success",
+                posts=len(posts),
+                layouts=len(pending_layouts),
+                error_message=fetch_failure_summary,
+            )
+            return RunResult(
+                len(posts), len(pending_layouts), discovered, skipped,
+                fetch_failures=fetch_failures,
+            )
+
+        if not pending_layouts:
             self.repository.record_global_sync(
                 window_start=watermark,
                 window_end=run_started_at,
@@ -109,7 +171,8 @@ class WarLayoutService:
                 error_message=fetch_failure_summary,
             )
             return RunResult(len(posts), 0, discovered, skipped, fetch_failures=fetch_failures)
-        publish_layouts = new_layouts if publish_limit is None else new_layouts[:publish_limit]
+
+        publish_layouts = pending_layouts if publish_limit is None else pending_layouts[:publish_limit]
         try:
             if self.materializer:
                 publish_layouts = [self._materialize(layout) for layout in publish_layouts]
@@ -202,6 +265,19 @@ class WarLayoutService:
             author=layout.author,
             image_urls=image_paths,
             layout_urls=layout.layout_urls,
+        )
+
+    @staticmethod
+    def _layout_from_row(row) -> LayoutCandidate:
+        image_urls = tuple(json.loads(row["image_urls_json"] or "[]"))
+        layout_urls = tuple(json.loads(row["layout_urls_json"] or "[]"))
+        return LayoutCandidate(
+            image_url=row["image_url"],
+            layout_url=row["layout_url"],
+            post_id=row["post_id"],
+            author=row["author"],
+            image_urls=image_urls or (row["image_url"],),
+            layout_urls=layout_urls or (row["layout_url"],),
         )
 
     def refresh_mass_send_statuses(self) -> dict[str, str]:

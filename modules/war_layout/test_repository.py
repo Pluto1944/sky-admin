@@ -21,6 +21,20 @@ def test_duplicate_fingerprint_is_idempotent_and_status_can_retry():
     assert row["error_message"] is None
 
 
+def test_initialize_adds_collection_batch_column_to_existing_runtime_database():
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        "CREATE TABLE war_layout_items (id INTEGER PRIMARY KEY, created_at TEXT, updated_at TEXT)"
+    )
+
+    WarLayoutRepository(db).initialize()
+
+    columns = {
+        row[1] for row in db.execute("PRAGMA table_info(war_layout_items)")
+    }
+    assert "collection_batch_id" in columns
+
+
 def test_sync_watermark_is_persisted_per_author():
     repo = WarLayoutRepository(sqlite3.connect(":memory:"))
     repo.initialize()

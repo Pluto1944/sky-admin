@@ -13,7 +13,15 @@ from .x_http import XHttpTransport
 from .socialdata_source import SocialDataSource
 
 
-def run_job(service: WarLayoutService, settings: WarLayoutSettings, *, dry_run: bool = True, auto_mass_send: bool | None = None) -> dict[str, Any]:
+def run_job(
+    service: WarLayoutService,
+    settings: WarLayoutSettings,
+    *,
+    dry_run: bool = True,
+    auto_mass_send: bool | None = None,
+    collection_batch_id: str | None = None,
+    defer_partial_draft: bool = False,
+) -> dict[str, Any]:
     """Scheduler-safe wrapper returning a serializable status dictionary."""
     try:
         settings.validate_x()
@@ -23,7 +31,15 @@ def run_job(service: WarLayoutService, settings: WarLayoutSettings, *, dry_run: 
         # argument may suppress a send, but must never enable one while
         # WAR_LAYOUT_AUTO_MASS_SEND is disabled.
         should_mass_send = settings.auto_mass_send and auto_mass_send is not False
-        result = service.run_once(list(settings.authors), dry_run=dry_run, auto_mass_send=should_mass_send and not dry_run)
+        run_options = {
+            "dry_run": dry_run,
+            "auto_mass_send": should_mass_send and not dry_run,
+        }
+        if collection_batch_id is not None:
+            run_options["collection_batch_id"] = collection_batch_id
+        if defer_partial_draft:
+            run_options["defer_partial_draft"] = True
+        result = service.run_once(list(settings.authors), **run_options)
         fetch_failures = tuple(getattr(result, "fetch_failures", ()))
         response = {
             "status": "failed" if fetch_failures else "success",
@@ -41,6 +57,8 @@ def run_job(service: WarLayoutService, settings: WarLayoutSettings, *, dry_run: 
             )
             if result.draft:
                 response["reason"] = f"部分作者拉取失败（{failures}）；已创建部分草稿，未群发"
+            elif defer_partial_draft and collection_batch_id:
+                response["reason"] = f"部分作者拉取失败（{failures}）；已暂存 {result.layouts} 个阵型，等待同日重试汇总成稿"
             else:
                 response["reason"] = f"部分作者拉取失败（{failures}）；本次未创建草稿"
             response["fetch_failures"] = [
@@ -62,7 +80,13 @@ def build_http_service(connection, settings: WarLayoutSettings, *, session: Any 
     http = session or requests.Session()
     if settings.source == "socialdata":
         from .socialdata_guard import SocialDataBudgetGuard
-        x_transport = SocialDataSource(settings.socialdata_api_key, session=http, user_ids=settings.socialdata_user_ids, guard=SocialDataBudgetGuard(max_requests=settings.socialdata_max_requests))
+        x_transport = SocialDataSource(
+            settings.socialdata_api_key,
+            session=http,
+            user_ids=settings.socialdata_user_ids,
+            guard=SocialDataBudgetGuard(),
+            max_requests_per_run=settings.socialdata_max_requests,
+        )
     else:
         x_transport = XHttpTransport(settings.x_bearer_token, session=http)
     x_source = XSource(x_transport)

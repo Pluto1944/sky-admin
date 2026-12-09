@@ -17,7 +17,8 @@ class Session:
 
 def test_live_dry_run_is_read_only_and_builds_preview():
     settings = WarLayoutSettings(
-        ("alice",), "", socialdata_api_key="key", source="socialdata", socialdata_user_ids={"alice": "42"}
+        ("alice",), "", socialdata_api_key="key", source="socialdata",
+        socialdata_user_ids={"alice": "42"}, socialdata_max_requests=8,
     )
     result = run_live_dry_run(settings, session=Session())
     assert result["posts"] == 1

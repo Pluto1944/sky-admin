@@ -25,7 +25,8 @@ def run_live_dry_run(settings: WarLayoutSettings, *, session: Any = None, author
             settings.socialdata_api_key,
             session=http,
             user_ids=settings.socialdata_user_ids,
-            guard=SocialDataBudgetGuard(max_requests=settings.socialdata_max_requests),
+            guard=SocialDataBudgetGuard(),
+            max_requests_per_run=settings.socialdata_max_requests,
         )
     else:
         transport = XHttpTransport(settings.x_bearer_token, session=http)

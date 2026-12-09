@@ -1,7 +1,7 @@
-"""Hard safety guards for low-balance SocialData usage.
+"""Rate-limit SocialData requests to the documented free rolling-window budget.
 
-The guard fails closed: once the free request budget is exhausted it raises
-instead of waiting, retrying, or making a billable request.
+The adapter waits for a free slot instead of making a request that could be billed.
+Callers that cannot wait can use ``check_and_record`` for fail-closed behavior.
 """
 from __future__ import annotations
 
@@ -17,23 +17,47 @@ class SocialDataBudgetExceeded(RuntimeError):
 
 
 class SocialDataBudgetGuard:
-    """Allow at most ``max_requests`` in every rolling ``window_seconds``."""
+    """Allow at most three requests in every rolling 60-second window."""
 
-    def __init__(self, max_requests: int = 3, window_seconds: float = 60.0):
-        if max_requests < 1 or window_seconds <= 0:
-            raise ValueError("invalid SocialData budget guard configuration")
+    FREE_REQUESTS_PER_MINUTE = 3
+    FREE_WINDOW_SECONDS = 60.0
+
+    def __init__(self, max_requests: int = FREE_REQUESTS_PER_MINUTE, window_seconds: float = FREE_WINDOW_SECONDS):
+        if (
+            max_requests < 1
+            or max_requests > self.FREE_REQUESTS_PER_MINUTE
+            or window_seconds < self.FREE_WINDOW_SECONDS
+        ):
+            raise ValueError("invalid SocialData free-budget guard configuration")
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self._calls: deque[float] = deque()
         self._lock = threading.Lock()
 
+    def _discard_expired(self, now: float) -> None:
+        while self._calls and now - self._calls[0] >= self.window_seconds:
+            self._calls.popleft()
+
     def check_and_record(self) -> None:
+        """Reserve a slot or fail without sleeping."""
         now = time.monotonic()
         with self._lock:
-            while self._calls and now - self._calls[0] >= self.window_seconds:
-                self._calls.popleft()
+            self._discard_expired(now)
             if len(self._calls) >= self.max_requests:
                 raise SocialDataBudgetExceeded(
                     "SocialData free request budget reached; refusing additional request"
                 )
-        self._calls.append(now)
+            self._calls.append(now)
+
+    def wait_and_record(self) -> None:
+        """Wait for a free-budget slot, then reserve it before making a request."""
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._discard_expired(now)
+                if len(self._calls) < self.max_requests:
+                    self._calls.append(now)
+                    return
+                wait_seconds = self.window_seconds - (now - self._calls[0])
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
