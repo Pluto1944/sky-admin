@@ -10,7 +10,7 @@ from .source_x import XSource
 from .wechat_http import WeChatHttpClient
 from .wechat_publisher import WeChatPublisher
 from .x_http import XHttpTransport
-from .socialdata_source import SocialDataSource
+from .socialdata_source import SocialDataSource, direct_socialdata_session
 
 
 def run_job(
@@ -82,7 +82,7 @@ def build_http_service(connection, settings: WarLayoutSettings, *, session: Any 
         from .socialdata_guard import SocialDataBudgetGuard
         x_transport = SocialDataSource(
             settings.socialdata_api_key,
-            session=http,
+            session=direct_socialdata_session(session),
             user_ids=settings.socialdata_user_ids,
             guard=SocialDataBudgetGuard(),
             max_requests_per_run=settings.socialdata_max_requests,

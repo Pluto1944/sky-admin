@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 import requests
 
@@ -22,6 +22,15 @@ class SocialDataError(RuntimeError):
         self.stop_all_fetching = http_status in {401, 402, 403, 429}
 
 
+def direct_socialdata_session(session: Any = None) -> Any:
+    """Use direct egress by default; preserve explicitly injected sessions."""
+    if session is not None:
+        return session
+    direct_session = requests.Session()
+    direct_session.trust_env = False
+    return direct_session
+
+
 class SocialDataSource:
     """Fetch one timeline page per author with a hard free-budget guard.
 
@@ -36,7 +45,7 @@ class SocialDataSource:
             raise ValueError("SOCIALDATA_API_KEY is required")
         if max_requests_per_run < 1:
             raise ValueError("max_requests_per_run must be positive")
-        self.session = session or requests.Session()
+        self.session = direct_socialdata_session(session)
         self.timeout = timeout
         self.headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
         self.guard = guard or SocialDataBudgetGuard()
@@ -54,11 +63,11 @@ class SocialDataSource:
             # a preconfigured numeric ID keeps the free-budget guarantee
             # enforceable even when this adapter is used directly.
             raise SocialDataError("SocialData user id is not configured")
-        # Search narrows the response to likely layout posts.  The user
-        # timeline endpoint has no page-size control and would charge for
-        # every ordinary tweet returned.
-        query = f"from:{username} -filter:replies link.clashofclans.com"
-        payload = self._get(f"/search?{urlencode({'query': query, 'type': 'Latest'})}")
+        # Search has been returning provider-side 500s.  Use the configured
+        # numeric ID with the user-timeline Data API instead.  The endpoint
+        # has no server-side layout filter or page-size control, so keep the
+        # existing one-page limit and filter posts locally downstream.
+        payload = self._get(f"/user/{quote(user_id, safe='')}/tweets")
         posts = []
         for item in payload.get("tweets", []):
             text = item.get("full_text") or item.get("text") or ""
@@ -87,7 +96,7 @@ class SocialDataSource:
         self.guard.wait_and_record()
         self._requests_made += 1
         try:
-            with observe_external_request("socialdata", "search") as observation:
+            with observe_external_request("socialdata", "user_timeline") as observation:
                 response = self.session.get(f"{self.BASE_URL}{path}", headers=self.headers, timeout=self.timeout)
                 observation.set_http_status(getattr(response, "status_code", None))
                 response.raise_for_status()

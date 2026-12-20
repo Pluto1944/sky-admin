@@ -126,6 +126,32 @@ def test_http_service_uses_proxy_only_for_image_downloads():
     }
 
 
+def test_socialdata_uses_direct_session_and_keeps_image_session_separate(monkeypatch):
+    sessions = []
+
+    class Session:
+        def __init__(self):
+            self.trust_env = True
+            self.proxies = {}
+            sessions.append(self)
+
+    monkeypatch.setattr("modules.war_layout.scheduler_job.requests.Session", Session)
+    settings = WarLayoutSettings(
+        ("alice",),
+        "token",
+        socialdata_api_key="key",
+        source="socialdata",
+        socialdata_user_ids={"alice": "42"},
+    )
+
+    service = build_http_service(sqlite3.connect(":memory:"), settings)
+
+    assert service.source.transport.session is sessions[1]
+    assert service.source.transport.session.trust_env is False
+    assert service.materializer.downloader.session is sessions[0]
+    assert service.materializer.downloader.session.trust_env is True
+
+
 class _CapturingService:
     def __init__(self):
         self.auto_mass_send = None

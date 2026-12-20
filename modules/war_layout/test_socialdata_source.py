@@ -15,7 +15,15 @@ class Session:
     def __init__(self): self.calls = []
     def get(self, url, **kwargs):
         self.calls.append(url)
-        return Response({"tweets": [{"id_str": "1", "full_text": "layout", "entities": {"urls": [{"expanded_url": "https://link.clashofclans.com/en?action=OpenLayout&id=1"}]}, "extended_entities": {"media": [{"type": "photo", "media_url_https": "https://img/1"}]}}]})
+        return Response({
+            "tweets": [{
+                "id_str": "1",
+                "full_text": "layout",
+                "entities": {"urls": [{"expanded_url": "https://link.clashofclans.com/en?action=OpenLayout&id=1"}]},
+                "extended_entities": {"media": [{"type": "photo", "media_url_https": "https://img/1"}]},
+            }],
+            "next_cursor": "must-not-be-followed",
+        })
 
 
 def test_socialdata_source_requires_id_and_returns_one_page():
@@ -23,10 +31,18 @@ def test_socialdata_source_requires_id_and_returns_one_page():
     page = source("alice", None); source("alice", None)
     assert len(page.posts) == 1 and page.posts[0].image_urls == ("https://img/1",)
     assert len(session.calls) == 2
+    assert session.calls == ["https://api.socialdata.tools/twitter/user/42/tweets"] * 2
+    assert page.next_token is None
     assert all("monitor" not in u for u in session.calls)
 
-    with pytest.raises(Exception, match="user id"):
+    with pytest.raises(SocialDataError, match="user id"):
         source("bob", None)
+
+
+def test_socialdata_default_session_bypasses_environment_proxy():
+    source = SocialDataSource("key", user_ids={"alice": "42"})
+
+    assert source.session.trust_env is False
 
 
 def test_socialdata_source_preserves_expanded_url_when_text_already_has_it():
