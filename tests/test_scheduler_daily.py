@@ -14,7 +14,7 @@ from scripts.scheduler import (
     _war_layout_failure_is_retryable,
     run_one,
 )
-from shared.observability import observe_external_request
+from shared.observability import capture_external_requests, observe_external_request
 
 
 def test_war_layout_runs_at_next_0900_shanghai():
@@ -50,7 +50,7 @@ def test_next_run_parser_honors_persisted_timestamp():
     assert _parse_next_run_at({"next_run_at": "invalid"}) is None
 
 
-def test_war_layout_retries_transient_source_errors_only():
+def test_war_layout_retries_transient_source_and_image_errors_only():
     transient_500 = SimpleNamespace(
         provider="socialdata", outcome="http_error", http_status=500,
     )
@@ -66,14 +66,47 @@ def test_war_layout_retries_transient_source_errors_only():
     wechat_error = SimpleNamespace(
         provider="wechat_official", outcome="http_error", http_status=500,
     )
+    image_ssl_error = SimpleNamespace(
+        provider="layout_image", outcome="error", http_status=None,
+        error_type="SSLError",
+    )
+    image_transient_500 = SimpleNamespace(
+        provider="layout_image", outcome="http_error", http_status=503,
+    )
+    image_auth_error = SimpleNamespace(
+        provider="layout_image", outcome="http_error", http_status=403,
+    )
+    image_rate_limited = SimpleNamespace(
+        provider="layout_image", outcome="rate_limited", http_status=429,
+    )
 
     assert _war_layout_failure_is_retryable("failed", [transient_500])
     assert _war_layout_failure_is_retryable("failed", [network_error])
+    assert _war_layout_failure_is_retryable("failed", [image_ssl_error])
+    assert _war_layout_failure_is_retryable("failed", [image_transient_500])
     assert not _war_layout_failure_is_retryable("failed", [rate_limited])
     assert not _war_layout_failure_is_retryable("failed", [billing_error])
     assert not _war_layout_failure_is_retryable("failed", [wechat_error])
+    assert not _war_layout_failure_is_retryable("failed", [image_auth_error])
+    assert not _war_layout_failure_is_retryable("failed", [image_rate_limited])
     assert not _war_layout_failure_is_retryable("success", [transient_500])
     assert not _war_layout_failure_is_retryable("failed", [])
+
+
+def test_image_ssl_failure_is_recorded_as_retryable_layout_event():
+    with capture_external_requests("war_layout") as collector:
+        try:
+            with observe_external_request("layout_image", "download"):
+                raise requests.exceptions.SSLError("certificate handshake failed")
+        except requests.RequestException:
+            pass
+
+    assert len(collector.events) == 1
+    event = collector.events[0]
+    assert event.provider == "layout_image"
+    assert event.outcome == "error"
+    assert event.error_type == "SSLError"
+    assert _war_layout_failure_is_retryable("failed", collector.events)
 
 
 def test_war_layout_retry_is_one_hour_later_and_stays_within_business_day():
@@ -101,7 +134,7 @@ def test_daily_attempt_count_uses_beijing_calendar_day(db):
     ) == 2
 
 
-def test_scheduled_war_layout_makes_only_two_persistent_retries(db, monkeypatch):
+def test_scheduled_war_layout_makes_three_persistent_retries(db, monkeypatch):
     _ensure_rows(db)
     real_datetime = datetime
 
@@ -138,7 +171,12 @@ def test_scheduled_war_layout_makes_only_two_persistent_retries(db, monkeypatch)
 
     monkeypatch.setitem(JOBS["war_layout"], "run", fail_with_socialdata_500)
 
-    for expected_next_run in ("one-hour-retry", "one-hour-retry", "next-daily-run"):
+    for expected_next_run in (
+        "one-hour-retry",
+        "one-hour-retry",
+        "one-hour-retry",
+        "next-daily-run",
+    ):
         result = run_one(db, "war_layout", scheduled=True)
         assert result["status"] == "failed"
         row = db.conn.execute(
@@ -148,8 +186,10 @@ def test_scheduled_war_layout_makes_only_two_persistent_retries(db, monkeypatch)
 
     assert _count_job_runs_today(
         db, "war_layout", datetime(2026, 12, 8, 1, 30, tzinfo=timezone.utc),
-    ) == 3
-    assert [attempt["defer_partial_draft"] for attempt in attempts] == [True, True, False]
+    ) == 4
+    assert [attempt["defer_partial_draft"] for attempt in attempts] == [
+        True, True, True, False,
+    ]
     assert {attempt["collection_batch_id"] for attempt in attempts} == {
         "scheduled:2026-12-08",
     }

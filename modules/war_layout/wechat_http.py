@@ -71,6 +71,22 @@ class WeChatHttpClient:
             self._raise_error(result)
         return result["media_id"]
 
+    def update_draft(self, media_id: str, index: int, article: dict) -> None:
+        """Update one article in an existing draft using WeChat's draft API."""
+        body = {"media_id": media_id, "index": index, "articles": article}
+        access_token = self.access_token()
+        with observe_external_request("wechat_official", "update_draft") as observation:
+            response = self.session.post(
+                "https://api.weixin.qq.com/cgi-bin/draft/update",
+                params={"access_token": access_token},
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                timeout=self.timeout,
+            )
+            observation.set_http_status(getattr(response, "status_code", None))
+            result = self._json(response)
+            self._raise_error(result)
+
     def mass_send_all(self, media_id: str, client_msg_id: str) -> dict[str, str]:
         body = {
             "filter": {"is_to_all": True},
@@ -128,7 +144,14 @@ class WeChatHttpClient:
     def _json(response: Any) -> dict:
         try:
             response.raise_for_status()
-            payload = response.json()
+            raw_body = getattr(response, "content", None)
+            if isinstance(raw_body, (bytes, bytearray)):
+                # WeChat may label JSON responses as text/plain. Parse the
+                # protocol's UTF-8 bytes directly instead of trusting that
+                # incorrect response charset metadata.
+                payload = json.loads(bytes(raw_body).decode("utf-8-sig"))
+            else:
+                payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError
             return payload

@@ -16,7 +16,7 @@
     capital_member_stats 都城成员贡献（每6小时检查业务窗口）
     clan_games_stats 竞赛贡献（每6小时检查业务窗口）
     sync_queue_plan M4 同步队列规划（按资源类型影子/live 灰度）
-    war_layout  公众号阵型群发（每天北京时间 09:00）
+    war_layout  公众号阵型草稿生成（每天北京时间 09:00）
 
 用法：
     python scripts/scheduler.py                      # loop 模式（生产，systemd 守护）
@@ -2272,7 +2272,7 @@ JOBS = {
         "name": "公众号阵型更新",
         "interval": 1440,
         "daily_at": os.getenv("WAR_LAYOUT_DAILY_TIME", "09:00").strip(),
-        "daily_retry_limit": 2,
+        "daily_retry_limit": 3,
         "retry_delay_minutes": 60,
         "enabled_default": os.getenv("WAR_LAYOUT_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"),
         # `--once all` is commonly used for data refreshes. Never make that
@@ -2637,17 +2637,17 @@ def _count_job_runs_today(db, job_id: str, now: datetime | None = None) -> int:
 
 
 def _war_layout_failure_is_retryable(status: str, events: list) -> bool:
-    """Retry only transient failures raised while reading X/SocialData sources."""
+    """Retry transient X/SocialData source and layout-image request failures."""
     if status != "failed":
         return False
-    source_providers = {"socialdata", "x_api"}
+    retryable_providers = {"socialdata", "x_api", "layout_image"}
     transient_outcomes = {"timeout", "network_error", "invalid_response", "error"}
 
     def field(event, name):
         return event.get(name) if isinstance(event, dict) else getattr(event, name, None)
 
     return any(
-        field(event, "provider") in source_providers
+        field(event, "provider") in retryable_providers
         and (
             field(event, "outcome") in transient_outcomes
             or (

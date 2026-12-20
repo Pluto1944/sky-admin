@@ -183,12 +183,15 @@ def test_final_partial_attempt_creates_one_draft_from_accumulated_layouts():
         WeChatPublisher(lambda image: image, lambda payload: drafts.append(payload) or "draft-1"),
     )
     batch_id = "scheduled:2026-12-09"
-    service.run_once(
-        ["first", "broken"],
-        dry_run=False,
-        collection_batch_id=batch_id,
-        defer_partial_draft=True,
-    )
+    for _ in range(3):
+        partial = service.run_once(
+            ["first", "broken"],
+            dry_run=False,
+            collection_batch_id=batch_id,
+            defer_partial_draft=True,
+        )
+        assert partial.fetch_failures
+        assert partial.draft is None
 
     final = service.run_once(
         ["first", "broken"],
