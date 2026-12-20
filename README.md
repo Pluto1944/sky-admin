@@ -10,6 +10,7 @@
 | [`docs/01-architecture.md`](./docs/01-architecture.md) | 系统架构、模块划分、技术选型 |
 | [`docs/02-database.md`](./docs/02-database.md) | 表定义、ER 图、数据流转 |
 | [`docs/27-postgresql-migration.md`](./docs/27-postgresql-migration.md) | PostgreSQL 迁移目标、访问边界与分阶段实施 |
+| [`docs/29-security-and-sync-queue-optimization-plan.md`](./docs/29-security-and-sync-queue-optimization-plan.md) | JWT 安全收敛与同步队列历史数据治理计划 |
 | [`docs/03-sorting.md`](./docs/03-sorting.md) | 排序全流程、TEAMS 体系、基准重建+贪心填充 |
 | [`docs/04-promotion-relegation.md`](./docs/04-promotion-relegation.md) | 升降级算法（v3.0 内嵌于基准重建） |
 | [`docs/05-roster-output.md`](./docs/05-roster-output.md) | Part1-Part4 输出 + 公示发布 |
