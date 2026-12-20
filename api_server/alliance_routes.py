@@ -57,7 +57,7 @@ from modules.alliance.operations import (
     share_alliance_id,
 )
 from modules.coc_sync.current_war import current_war_summary
-from modules.coc_sync.official.mapper import normalize_tag
+from modules.coc_sync.official.mapper import normalize_tag, tag_comparison_key
 from modules.player.member_stats import member_summary_map
 from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
@@ -140,6 +140,11 @@ def _dict_row(result) -> dict | None:
 def _named_in_clause(prefix: str, values: list[str]) -> tuple[str, dict[str, str]]:
     binds = {f"{prefix}_{index}": value for index, value in enumerate(values)}
     return ",".join(f":{key}" for key in binds), binds
+
+
+def _clan_tag_match_sql(column: str) -> str:
+    """SQL-side lookup key for COC clan tags, including historical O/0 aliases."""
+    return f"REPLACE(UPPER({column}), 'O', '0')"
 
 
 def _context(user: dict, alliance_id: int, db: CoreDatabaseSession) -> AllianceContext:
@@ -243,24 +248,28 @@ def _number(value) -> int:
 
 def _alliance_clan_overviews(db: CoreDatabaseSession, context: AllianceContext) -> list[dict]:
     tags = list(context.clan_tags)
+    tag_keys = sorted({key for tag in tags if (key := tag_comparison_key(tag))})
     grouped: dict[str, list] = defaultdict(list)
-    if tags:
-        placeholders, binds = _named_in_clause("clan_tag", tags)
+    if tag_keys:
+        placeholders, binds = _named_in_clause("clan_tag", tag_keys)
         rows = _dict_rows(execute_sql(
             db.conn,
             f"""SELECT account_name, town_hall_level, trophies, clan_tag,
                        clan_role, coc_raw, last_synced_at
                 FROM accounts
-                WHERE membership_status = 'member' AND clan_tag IN ({placeholders})""",
+                WHERE membership_status = 'member'
+                  AND {_clan_tag_match_sql('clan_tag')} IN ({placeholders})""",
             binds,
         ))
         for row in rows:
-            grouped[normalize_tag(row["clan_tag"])].append(row)
+            key = tag_comparison_key(row["clan_tag"])
+            if key:
+                grouped[key].append(row)
 
     war_status, capital_status = legacy_routes._clan_operating_status(db)
     result = []
     for clan in context.clans:
-        members = grouped.get(clan.clan_tag, [])
+        members = grouped.get(tag_comparison_key(clan.clan_tag), [])
         th_total = 0
         th_count = 0
         trophy_total = 0
@@ -857,9 +866,9 @@ def alliance_members(
         for value in (clan_tags or clan_tag).split(",")
         if normalize_tag(value)
     ]
-    for requested in requested_tags:
-        _subscribed_clan(context, requested)
-    selected_tags = requested_tags or [clan.clan_tag for clan in context.clans]
+    requested_clans = [_subscribed_clan(context, requested) for requested in requested_tags]
+    selected_clans = requested_clans or list(context.clans)
+    selected_tags = list(dict.fromkeys(clan.clan_tag for clan in selected_clans))
     clan_options = [
         {
             "tag": clan.clan_tag,
@@ -877,7 +886,8 @@ def alliance_members(
             "refresh": {"allowed": False, "resources": []},
         }
 
-    placeholders, binds = _named_in_clause("clan_tag", selected_tags)
+    selected_tag_keys = sorted({key for tag in selected_tags if (key := tag_comparison_key(tag))})
+    placeholders, binds = _named_in_clause("clan_tag", selected_tag_keys)
     rows = _dict_rows(execute_sql(
         db.conn,
         f"""SELECT player_tag, account_name, town_hall_level, clan_tag, clan_role,
@@ -885,7 +895,7 @@ def alliance_members(
                    last_activity_at, last_activity_reason, activity_observed_since,
                    player_name, status, history_score, membership_status, last_synced_at
             FROM accounts
-            WHERE clan_tag IN ({placeholders})
+            WHERE {_clan_tag_match_sql('clan_tag')} IN ({placeholders})
             ORDER BY clan_tag, town_hall_level DESC, account_name, player_tag""",
         binds,
     ))
@@ -894,11 +904,13 @@ def alliance_members(
         [row["player_tag"] for row in rows],
         clan_tags=selected_tags,
     )
-    clan_by_tag = {clan.clan_tag: clan for clan in context.clans}
+    clan_by_tag = {
+        tag_comparison_key(clan.clan_tag): clan for clan in context.clans
+    }
     items = []
     for row in rows:
         tag = normalize_tag(row["clan_tag"])
-        access = clan_by_tag[tag]
+        access = clan_by_tag[tag_comparison_key(tag)]
         raw = _safe_raw(row["coc_raw"])
         item = {
             "player_tag": row["player_tag"],

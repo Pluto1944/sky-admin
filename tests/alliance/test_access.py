@@ -428,6 +428,34 @@ def test_current_wars_are_scoped_to_subscribed_clans(db):
     assert exc.value.status_code == 404
 
 
+def test_clan_overview_and_member_list_match_coc_o_zero_aliases(db):
+    alliance_id = _paid_alliance(db, key="tag-alias", name="标签别名联盟")
+    user_id = _user(db, "tag-alias-user")
+    _membership(db, alliance_id, user_id, "admin")
+    _clan(db, alliance_id, "#YCOC", category="combat")
+    db.conn.execute(
+        """INSERT INTO accounts
+           (player_tag, account_name, town_hall_level, trophies, clan_tag, clan_role,
+            coc_raw, last_synced_at, membership_status)
+           VALUES ('#ALIASPLAYER', '标签测试成员', 18, 5000, '#YC0C', 'member',
+                   '{}', ?, 'member')""",
+        (NOW,),
+    )
+    db.conn.commit()
+    context = _context(db, "tag-alias-user", alliance_id)
+
+    overviews = alliance_routes._alliance_clan_overviews(db, context)
+    assert overviews[0]["clan_tag"] == "#YCOC"
+    assert overviews[0]["member_count"] == 1
+
+    members = alliance_routes.alliance_members(
+        alliance_id, clan_tags="#YC0C", context=context, db=db,
+    )
+    assert members["count"] == 1
+    assert members["members"][0]["player_tag"] == "#ALIASPLAYER"
+    assert members["members"][0]["clan_name"] == "部落#YCOC"
+
+
 def test_war_history_is_scoped_to_current_alliance(db):
     apply_sky_migration(db.conn, CLANS, now=NOW)
     user_id = _user(db, "history-user")

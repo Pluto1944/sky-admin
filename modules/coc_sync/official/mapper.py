@@ -22,6 +22,15 @@ def normalize_tag(tag: Optional[str]) -> Optional[str]:
     return t
 
 
+def tag_comparison_key(tag: Optional[str]) -> Optional[str]:
+    """返回 COC Tag 的比较键，不改写保存或展示时使用的原标签拼写。
+
+    COC Tag 字符集中没有字母 O；历史配置中用 O 代替数字 0 的标签仍视为同一标签。
+    """
+    normalized = normalize_tag(tag)
+    return normalized.replace("O", "0") if normalized else None
+
+
 # 向后兼容别名（历史调用点仍可用 _norm_tag）
 _norm_tag = normalize_tag
 
@@ -66,11 +75,12 @@ def map_player(player: dict, alliance_clan_tags: set[str]) -> dict:
     # 玩家接口会返回数字 0。比较时视为同一标签，并继续保存配置中的标签
     # 拼写，避免破坏现有 accounts / farm_stats 等表的关联键。
     alliance = {
-        normalized.replace("O", "0"): normalized
+        key: normalized
         for tag in alliance_clan_tags
         if (normalized := normalize_tag(tag))
+        if (key := tag_comparison_key(normalized))
     }
-    configured_tag = alliance.get(clan_tag.replace("O", "0") if clan_tag else None)
+    configured_tag = alliance.get(tag_comparison_key(clan_tag))
     if configured_tag:
         fields["clan_tag"] = configured_tag
         fields["membership_status"] = MEMBERSHIP_MEMBER

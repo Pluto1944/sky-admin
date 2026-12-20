@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from modules.coc_sync.official.mapper import map_member, map_player
+from modules.coc_sync.official.mapper import map_member, map_player, tag_comparison_key
 from tests.fakes import coc_member
 
 
@@ -51,3 +51,7 @@ def test_map_player_matches_official_zero_to_legacy_o_clan_tag():
 
     assert out["membership_status"] == "member"
     assert out["clan_tag"] == "#YCOC"
+
+
+def test_tag_comparison_key_treats_o_and_zero_as_same_without_rewriting_display_tag():
+    assert tag_comparison_key("#YCOC") == tag_comparison_key("#YC0C") == "#YC0C"

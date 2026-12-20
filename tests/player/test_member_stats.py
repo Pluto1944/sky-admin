@@ -92,6 +92,16 @@ def test_cross_clan_war_and_cwl_summary_uses_player_tag(db):
     assert other_alliance["cwl_recent_3m"]["attacks"] == 0
 
 
+def test_member_summary_scope_matches_clan_tag_o_zero_aliases(db):
+    war = _war()
+    war["clan_tag"] = "#YC0C"
+    war["end_time"] = "20261219T230000.000Z"
+    assert _archive_current_war(db, war)
+
+    summary = member_summary_map(db.conn, ["#P1"], clan_tags=["#YCOC"])["#P1"]
+    assert summary["war_recent_15"]["war_count"] == 1
+
+
 def test_war_fact_changes_distinguish_first_archive_and_new_attack(db):
     _seed_accounts(db)
     first = materialize_war_member_facts(db.conn, _war())

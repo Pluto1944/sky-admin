@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
-from modules.coc_sync.official.mapper import normalize_tag
+from modules.coc_sync.official.mapper import normalize_tag, tag_comparison_key
 from shared.db.core import retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 
@@ -157,8 +157,13 @@ class AllianceContext:
         return frozenset(clan.clan_tag for clan in self.clans)
 
     def clan(self, clan_tag: str) -> AllianceClanAccess | None:
-        normalized = normalize_tag(clan_tag)
-        return next((item for item in self.clans if item.clan_tag == normalized), None)
+        comparison_key = tag_comparison_key(clan_tag)
+        if comparison_key is None:
+            return None
+        return next(
+            (item for item in self.clans if tag_comparison_key(item.clan_tag) == comparison_key),
+            None,
+        )
 
     def as_dict(self, *, include_clans: bool = True) -> dict:
         verified_count = sum(

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from modules.coc_sync.official.mapper import normalize_tag
+from modules.coc_sync.official.mapper import normalize_tag, tag_comparison_key
 from modules.coc_sync.war_history import war_history_key
 from shared.db.sql import execute_sql, row_to_dict
 
@@ -321,14 +321,19 @@ def member_summary_map(
         return {}
     result = {tag: {} for tag in player_tags}
     placeholders, player_binds = _named_in_clause("player_tag", player_tags)
-    scoped_clans = sorted({normalize_tag(tag) for tag in (clan_tags or []) if normalize_tag(tag)})
+    scoped_clans = sorted({
+        key for tag in (clan_tags or []) if (key := tag_comparison_key(tag))
+    })
     scope_sql = ""
     scope_binds: dict[str, str] = {}
     if clan_tags is not None:
         if not scoped_clans:
             return result
         scope_placeholders, scope_binds = _named_in_clause("clan_tag", scoped_clans)
-        scope_sql = f" AND {{alias}}.clan_tag IN ({scope_placeholders})"
+        scope_sql = (
+            f" AND REPLACE(UPPER({{alias}}.clan_tag), 'O', '0') "
+            f"IN ({scope_placeholders})"
+        )
 
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=90)).isoformat(timespec="seconds")
