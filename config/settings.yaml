@@ -73,6 +73,15 @@ coc_sync:
       name: "仙境"
       category: normal
       enabled: true
+    - tag: "#UUP2"
+      name: "渐变骑士团"
+      category: normal
+      enabled: true
+    # 冰风谷是偷矿部落，排在新增混营实战部落后；互刷八营仍暂缺、筹建中。
+    - tag: "#L0YLR02L"
+      name: "冰风谷wy"
+      category: flat
+      enabled: true
     - tag: "#YCOC"
       name: "Minecraft(互刷一营)"
       category: farm
@@ -101,11 +110,11 @@ coc_sync:
       name: "清夜坠玄天(互刷七营)"
       category: farm
       enabled: true
-    # 互刷八营暂时空缺、筹建中；冰风谷已调整为偷矿，不作为八营占位。
-    - tag: "#L0YLR02L"
-      name: "冰风谷wy"
-      category: flat
+    - tag: "#P2YPYLJ"
+      name: "不打部落战只做捐兵狂26部"
+      category: farm
       enabled: true
+    # 互刷八营暂时空缺、筹建中。
     # - tag: "#YYYYY"
     #   name: "苍穹三部"
     #   category: farm
