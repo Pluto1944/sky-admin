@@ -10,7 +10,7 @@
       <template v-else>
         <view class="account-strip">
           <view class="account-copy">
-            <text class="account-label">自建互刷系统 · {{ roleLabel(me.role) }}</text>
+            <text class="account-label">互刷联盟系统 · {{ roleLabel(me.role) }}</text>
             <text class="account-name">{{ me.display_name }} · {{ me.username }}</text>
           </view>
           <text class="logout" @tap="logout">退出登录</text>

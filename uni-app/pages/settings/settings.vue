@@ -8,6 +8,19 @@
       <!-- 已登录 + 不在绑定流程 -->
       <view v-if="isLoggedIn && pageState === 'main'" class="management-home">
         <view class="section-heading">
+          <text class="section-heading-title">互刷系统</text>
+          <text class="farm-system-account">独立账号</text>
+        </view>
+
+        <view class="farm-system-entry">
+          <text class="farm-system-title">互刷联盟系统</text>
+          <text class="farm-system-desc">查看 CFA 与不战开战时间</text>
+          <button class="farm-system-btn" @tap="openFarmSchedules">
+            <text>进入系统</text><text class="farm-system-arrow">→</text>
+          </button>
+        </view>
+
+        <view class="section-heading">
           <text class="section-heading-title">微信账号</text>
           <text class="section-heading-status"><text class="status-dot"></text>已登录</text>
         </view>
@@ -56,15 +69,6 @@
               <view class="menu-copy">
                 <text class="menu-text">管理联盟</text>
                 <text class="menu-desc">申请、邀请、成员和联盟设置</text>
-              </view>
-              <text class="menu-arrow">›</text>
-            </view>
-            <view v-if="canManageAlliance" class="menu-divider"></view>
-            <view class="menu-item" @tap="openFarmSchedules">
-              <view class="menu-icon menu-icon-farm-schedule">战</view>
-              <view class="menu-copy">
-                <text class="menu-text">自建互刷系统</text>
-                <text class="menu-desc">独立账号登录，查看 CFA 与不战开战时间</text>
               </view>
               <text class="menu-arrow">›</text>
             </view>
@@ -171,15 +175,17 @@
         </view>
         <view class="privacy-note">未同意前不会调用微信登录或创建账号</view>
 
-        <view class="farm-login-entry" @tap="openFarmSchedules">
-          <view class="menu-icon menu-icon-farm-schedule">战</view>
-          <view class="menu-copy">
-            <text class="menu-text">自建互刷系统</text>
-            <text class="menu-desc">使用独立账号查看 CFA 与不战开战时间</text>
-          </view>
-          <text class="menu-arrow">›</text>
+        <view class="section-heading farm-system-heading-login">
+          <text class="section-heading-title">互刷系统</text>
+          <text class="farm-system-account">独立账号</text>
         </view>
-
+        <view class="farm-system-entry farm-system-entry-login">
+          <text class="farm-system-title">互刷联盟系统</text>
+          <text class="farm-system-desc">查看 CFA 与不战开战时间</text>
+          <button class="farm-system-btn" @tap="openFarmSchedules">
+            <text>进入系统</text><text class="farm-system-arrow">→</text>
+          </button>
+        </view>
       </view>
     </view>
   </view>
@@ -737,11 +743,6 @@ export default {
   background: rgba(147, 112, 219, 0.15);
 }
 
-.menu-icon-farm-schedule {
-  color: #8bc4e9;
-  background: rgba(52, 144, 198, 0.16);
-}
-
 .menu-copy {
   min-width: 0;
   flex: 1;
@@ -988,17 +989,79 @@ export default {
 .privacy-link { color: #5fa8ff; padding: 0 4rpx; }
 .privacy-note { display: block; text-align: center; color: #666; font-size: 20rpx; margin-top: 10rpx; }
 
-.farm-login-entry {
+.farm-system-entry {
+  padding: 30rpx 28rpx 28rpx;
+  margin-bottom: 28rpx;
+  overflow: hidden;
+  background: linear-gradient(145deg, #1b1d38, #17182f);
+  border: 1rpx solid #2d3153;
+  border-radius: 18rpx;
+  box-shadow: 0 10rpx 30rpx rgba(0, 0, 0, 0.14);
+  box-sizing: border-box;
+}
+
+.farm-system-entry-login {
+  width: 100%;
+  margin-top: 0;
+  margin-bottom: 0;
+  text-align: left;
+}
+
+.farm-system-heading-login {
+  margin-top: 48rpx;
+}
+
+.farm-system-account {
+  padding: 4rpx 13rpx;
+  color: #7fa8d4;
+  background: rgba(74, 144, 217, 0.08);
+  border: 1rpx solid rgba(94, 151, 207, 0.22);
+  border-radius: 18rpx;
+  font-size: 19rpx;
+}
+
+.farm-system-title,
+.farm-system-desc {
+  display: block;
+}
+
+.farm-system-title {
+  color: #e8f1ff;
+  font-size: 32rpx;
+  font-weight: 600;
+}
+
+.farm-system-desc {
+  margin-top: 10rpx;
+  color: #8d9bb1;
+  font-size: 23rpx;
+  line-height: 1.6;
+}
+
+.farm-system-btn {
+  width: 100%;
+  height: 72rpx;
   display: flex;
   align-items: center;
-  width: 100%;
-  min-height: 100rpx;
-  box-sizing: border-box;
-  padding: 0 24rpx;
-  margin-top: 42rpx;
-  background: #18192f;
-  border: 1rpx solid #292d4c;
-  border-radius: 16rpx;
-  text-align: left;
+  justify-content: center;
+  margin: 26rpx 0 0;
+  padding: 0 28rpx;
+  color: #f5f9ff;
+  background: linear-gradient(135deg, #397fc2, #2d65a1);
+  border: 0;
+  border-radius: 12rpx;
+  font-size: 26rpx;
+  font-weight: 600;
+  line-height: 72rpx;
+}
+
+.farm-system-arrow {
+  margin-left: 14rpx;
+  color: #cfe5ff;
+  font-size: 27rpx;
+}
+
+.farm-system-btn::after {
+  border: 0;
 }
 </style>

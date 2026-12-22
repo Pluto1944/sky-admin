@@ -2,7 +2,7 @@
   <view class="farm-login-page">
     <view class="login-hero">
       <view class="login-mark">互</view>
-      <text class="login-title">自建互刷系统</text>
+      <text class="login-title">互刷联盟系统</text>
       <text class="login-subtitle">使用管理员账号登录，查看 CFA 与不战开战时间</text>
     </view>
 

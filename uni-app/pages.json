@@ -185,7 +185,7 @@
       "path": "pages/farm/login",
       "style": {
         "navigationStyle": "custom",
-        "navigationBarTitleText": "自建互刷系统登录",
+        "navigationBarTitleText": "互刷联盟系统登录",
         "backgroundColor": "#0f0f23"
       }
     },
