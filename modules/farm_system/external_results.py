@@ -230,14 +230,14 @@ def list_external_results_for_clans(
             GROUP BY round_key""",
         binds,
     ).fetchall()
-    rounds_by_key = {
-        row["round_key"]: {
+    rounds_by_key = {}
+    for raw_row in round_rows:
+        row = row_to_dict(raw_row) or {}
+        rounds_by_key[row["round_key"]] = {
             "round_key": row["round_key"],
             "round_time": row["round_time"],
             "total": int(row["total"]),
         }
-        for row in round_rows
-    }
 
     # The schedule is recorded before results are uploaded. Include the newest
     # scheduled round even when this alliance has not registered any matches in

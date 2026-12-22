@@ -7,7 +7,13 @@ import pytest
 from api_server.deps import get_core_db
 from api_server.farm_system_auth import require_farm_account
 from api_server.farm_system_routes import router
-from modules.farm_system.external_results import import_external_results, list_external_results
+from modules.farm_system.external_results import (
+    import_external_results,
+    list_external_results,
+    list_external_results_for_clans,
+)
+from shared.db.core import CoreDatabase
+from shared.db.farm_external_schema import FARM_EXTERNAL_DDL, FARM_EXTERNAL_ROUND_DDL
 
 
 def make_match(**overrides):
@@ -88,3 +94,30 @@ def test_round_schedule_can_precede_results_and_retries_are_ordered(db):
     assert db.conn.execute("SELECT round_key, round_time FROM farm_external_rounds").fetchone()[
         "round_time"
     ] == revised["round_time"]
+
+
+def test_list_external_results_for_clans_accepts_sqlalchemy_rows():
+    database = CoreDatabase("sqlite+pysqlite:///:memory:")
+    try:
+        with database.engine.begin() as conn:
+            for statement in FARM_EXTERNAL_DDL:
+                conn.exec_driver_sql(statement)
+            conn.exec_driver_sql(FARM_EXTERNAL_ROUND_DDL)
+
+        with database.connect() as conn:
+            import_external_results(conn, {"version": 1, "matches": [make_match()]})
+            result = list_external_results_for_clans(conn, [{
+                "clan_tag": "#U89", "clan_name": "二营", "category": "farm",
+            }])
+
+        assert result["current_round_key"] == "GLOBAL20261220"
+        assert result["rounds"] == [{
+            "round_key": "GLOBAL20261220",
+            "round_time": None,
+            "total": 1,
+        }]
+        assert [(item["clan_tag"], item["outcome"]) for item in result["items"]] == [
+            ("#U89", "loss"),
+        ]
+    finally:
+        database.dispose()
