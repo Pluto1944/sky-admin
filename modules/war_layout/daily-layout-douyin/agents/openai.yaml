@@ -1,0 +1,4 @@
+interface:
+  display_name: "每日阵型抖音草稿"
+  short_description: "生成每日阵型竖屏视频、横竖封面和文案，并保存为抖音草稿"
+  default_prompt: "使用 $daily-layout-douyin 制作今天的每日阵型抖音草稿。"
