@@ -662,13 +662,14 @@ export function getFarmConfig() {
   return scoped ? request(scoped, 'GET', {}, true) : missingAlliance()
 }
 
-/** 获取当前联盟互刷部落参与的外部互刷登记场次。 */
+/** 获取当前联盟互刷部落参与的指定外部互刷场次；省略轮次时默认最新场次。 */
 export function getFarmSessions(options = {}) {
   const scoped = scopedPath('/farm-sessions')
   if (!scoped) return missingAlliance()
   const params = []
   if (options.limit != null) params.push(`limit=${encodeURIComponent(options.limit)}`)
   if (options.offset != null) params.push(`offset=${encodeURIComponent(options.offset)}`)
+  if (options.roundKey) params.push(`round_key=${encodeURIComponent(options.roundKey)}`)
   const query = params.join('&')
   return request(`${scoped}${query ? `?${query}` : ''}`, 'GET', {}, true)
 }

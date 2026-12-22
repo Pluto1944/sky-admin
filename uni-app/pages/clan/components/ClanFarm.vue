@@ -39,7 +39,21 @@
           </view>
         </template>
         <template v-else>
-          <view class="clan-farm-update clan-farm-session-note">仅展示当前联盟互刷部落已登记的外部匹配记录；未列出不代表未参赛。</view>
+          <view class="clan-farm-session-toolbar">
+            <picker
+              v-if="sessionRoundOptions.length"
+              :range="sessionRoundOptions"
+              range-key="label"
+              :value="sessionRoundIndex"
+              @change="onSessionRoundChange"
+            >
+              <view class="clan-farm-round-selector">
+                <text>{{ selectedRoundLabel }}</text><text class="clan-farm-round-arrow">⌄</text>
+              </view>
+            </picker>
+            <text class="clan-farm-round-count">{{ sessionsTotal }} 条登记</text>
+          </view>
+          <view class="clan-farm-update clan-farm-session-note">仅展示当前联盟互刷部落已登记的外部匹配记录；默认当前场次，可切换历史轮次。未列出不代表未参赛。</view>
           <view class="clan-farm-session-table">
             <view class="clan-farm-session-row clan-farm-session-head">
               <text class="clan-farm-session-clan">部落（营）</text>
@@ -50,7 +64,7 @@
             <view v-else-if="sessionsError && !sessions.length" class="clan-farm-session-state clan-farm-error">
               <text>{{ sessionsError }}</text><text class="clan-farm-retry" @tap="fetchSessions(true)">点击重试</text>
             </view>
-            <view v-else-if="!sessions.length" class="clan-farm-session-state">暂无互刷登记记录</view>
+            <view v-else-if="!sessions.length" class="clan-farm-session-state">本场次暂无互刷登记记录</view>
             <template v-else>
               <view v-for="session in sessions" :key="session.id" class="clan-farm-session-item">
                 <view class="clan-farm-session-row" @tap="toggleSession(session.id)">
@@ -92,9 +106,22 @@ const farmCache = {}
 
 export default {
   name: 'ClanFarm',
-  data() { return { loading: true, error: '', clans: [], updatedAt: '', memberUpdatedAt: '', thLevels: ['19', '18', '17', '16', '15', '14', '13', '12', '11'], tab: 'clans', rushedDegreeThreshold: RUSHED_DEGREE_THRESHOLD, sessions: [], sessionsTotal: 0, sessionsLimit: 50, sessionsOffset: 0, sessionsLoaded: false, sessionsLoading: false, sessionsLoadingMore: false, sessionsError: '', expandedSessionId: '' } },
+  data() { return { loading: true, error: '', clans: [], updatedAt: '', memberUpdatedAt: '', thLevels: ['19', '18', '17', '16', '15', '14', '13', '12', '11'], tab: 'clans', rushedDegreeThreshold: RUSHED_DEGREE_THRESHOLD, sessions: [], sessionsTotal: 0, sessionsLimit: 50, sessionsOffset: 0, sessionsLoaded: false, sessionsLoading: false, sessionsLoadingMore: false, sessionsError: '', expandedSessionId: '', sessionRounds: [], currentRoundKey: '', selectedRoundKey: '' } },
   computed: {
     displayUpdatedAt() { return this.tab === 'members' ? (this.memberUpdatedAt || this.updatedAt) : this.updatedAt },
+    sessionRoundOptions() {
+      return this.sessionRounds.map(round => ({
+        ...round,
+        label: `${round.round_key === this.currentRoundKey ? '当前场次' : '历史轮次'} · ${this.sessionRoundDate(round.round_key)}`
+      }))
+    },
+    sessionRoundIndex() {
+      return Math.max(0, this.sessionRoundOptions.findIndex(round => round.round_key === this.selectedRoundKey))
+    },
+    selectedRoundLabel() {
+      const selected = this.sessionRoundOptions[this.sessionRoundIndex]
+      return selected ? selected.label : '选择场次'
+    },
     memberClans() {
       return this.clans.map(clan => {
         const despeed = clan.despeed || {}
@@ -116,10 +143,11 @@ export default {
       this.tab = tab
       if (tab === 'sessions' && !this.sessionsLoaded) this.fetchSessions(true)
     },
-    async fetchSessions(reset = false) {
+    async fetchSessions(reset = false, requestedRoundKey) {
       if (this.sessionsLoading || this.sessionsLoadingMore) return
       const allianceId = getCurrentAllianceId()
       const offset = reset ? 0 : this.sessionsOffset
+      const selectedRoundKey = requestedRoundKey !== undefined ? requestedRoundKey : this.selectedRoundKey
       this.sessionsError = ''
       if (reset) {
         this.sessionsLoading = true
@@ -130,12 +158,17 @@ export default {
         this.sessionsLoadingMore = true
       }
       try {
-        const response = await getFarmSessions({ limit: this.sessionsLimit, offset })
+        const options = { limit: this.sessionsLimit, offset }
+        if (selectedRoundKey) options.roundKey = selectedRoundKey
+        const response = await getFarmSessions(options)
         if (allianceId !== getCurrentAllianceId()) return
         const received = response.items || []
         this.sessions = reset ? received : this.sessions.concat(received)
         this.sessionsTotal = Number(response.total) || 0
         this.sessionsOffset = offset + received.length
+        this.sessionRounds = response.rounds || []
+        this.currentRoundKey = response.current_round_key || ''
+        this.selectedRoundKey = response.selected_round_key || ''
         this.sessionsLoaded = true
         if (reset) this.expandedSessionId = ''
       } catch (e) {
@@ -148,6 +181,16 @@ export default {
     },
     loadMoreSessions() {
       if (this.tab === 'sessions' && this.sessions.length < this.sessionsTotal) this.fetchSessions(false)
+    },
+    onSessionRoundChange(event) {
+      const selected = this.sessionRoundOptions[Number(event.detail.value)]
+      if (!selected || selected.round_key === this.selectedRoundKey) return
+      this.selectedRoundKey = selected.round_key
+      this.fetchSessions(true, selected.round_key)
+    },
+    sessionRoundDate(roundKey) {
+      const date = String(roundKey || '').replace(/^GLOBAL/, '')
+      return /^\d{8}$/.test(date) ? `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}` : (roundKey || '未知轮次')
     },
     toggleSession(sessionId) { this.expandedSessionId = this.expandedSessionId === sessionId ? '' : sessionId },
     outcomeLabel(outcome) { return ({ win: '赢', loss: '输', failed: '失败' }[outcome] || '未知') },
@@ -198,5 +241,5 @@ export default {
 .clan-farm-section { padding: 20rpx 18rpx 24rpx; }.clan-farm-section-title { margin-bottom: 16rpx; color: #8890a0; font-size: 25rpx; }.clan-farm-table { background: rgba(74,144,217,.08); border-radius: 8rpx; overflow: hidden; }.clan-farm-tr { display: flex; align-items: center; height: 68rpx; }.clan-farm-head { color: #8890a0; }.clan-farm-td { flex: 1; min-width: 0; color: #d0d0d8; font-size: 21rpx; text-align: center; }.clan-farm-avg { color: #4a90d9; font-weight: 600; }.clan-farm-no-war { padding: 24rpx 0; color: #66708a; font-size: 24rpx; text-align: center; }
 .clan-farm-member-table { margin: 0 18rpx 12rpx; background: #18182b; border: 1rpx solid #272743; border-radius: 8rpx; overflow: hidden; }.clan-farm-member-row { display: flex; min-height: 64rpx; align-items: center; border-bottom: 1rpx solid #272743; }.clan-farm-member-row:last-child { border-bottom: 0; }.clan-farm-member-row text { flex: 1; color: #aeb4c2; font-size: 22rpx; font-weight: 400; text-align: center; }.clan-farm-member-row text:first-child { flex: 2; padding-left: 12rpx; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }.clan-farm-member-head { background: #1d1d35; }.clan-farm-member-head text { color: #8f98aa; font-size: 21rpx; font-weight: 500; }.clan-farm-members-empty { padding: 80rpx 0; color: #626b80; font-size: 26rpx; text-align: center; }.clan-farm-card-empty { padding: 42rpx 20rpx; }.clan-farm-bottom { height: 30rpx; }
 .clan-farm-list-section { padding: 20rpx 0 4rpx; border-bottom: 1rpx solid #252542; }.clan-farm-list-section:last-child { border-bottom: 0; padding-bottom: 20rpx; }.clan-farm-list-title { display: flex; justify-content: space-between; padding: 0 20rpx 16rpx; color: #9ca5b7; font-size: 25rpx; font-weight: 600; }.clan-farm-list-title text:last-child { color: #626b80; font-size: 22rpx; font-weight: 400; }.clan-farm-list-section .clan-farm-members-empty { padding: 28rpx 20rpx 36rpx; font-size: 23rpx; }.clan-farm-detail-list { margin: 0 18rpx 12rpx; background: #18182b; border: 1rpx solid #272743; border-radius: 8rpx; overflow: hidden; }.clan-farm-detail-head { display: flex; align-items: center; justify-content: space-between; height: 64rpx; padding: 0 16rpx; background: #1d1d35; box-sizing: border-box; color: #8f98aa; font-size: 21rpx; font-weight: 500; }.clan-farm-detail-row { display: flex; align-items: center; justify-content: space-between; gap: 16rpx; min-height: 88rpx; padding: 12rpx 16rpx; border-bottom: 1rpx solid #272743; box-sizing: border-box; }.clan-farm-detail-row:last-child { border-bottom: 0; }.clan-farm-detail-main, .clan-farm-detail-side { display: flex; min-width: 0; flex-direction: column; gap: 6rpx; color: #aeb4c2; font-size: 22rpx; font-weight: 400; }.clan-farm-detail-main { flex: 1; }.clan-farm-detail-side { flex: 1; align-items: flex-end; text-align: right; }.clan-farm-detail-name { color: #aeb4c2; font-size: 22rpx; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }.clan-farm-detail-meta { color: #626b80; font-size: 19rpx; font-weight: 400; }
-.clan-farm-session-note { padding: 0 0 18rpx; color: #7f8ba3; font-size: 22rpx; line-height: 1.5; }.clan-farm-session-table { overflow: hidden; background: #18182b; border: 1rpx solid #272743; border-radius: 10rpx; }.clan-farm-session-row { display: flex; align-items: center; min-height: 76rpx; border-bottom: 1rpx solid #272743; }.clan-farm-session-head { min-height: 64rpx; background: #1d1d35; color: #8f98aa; font-size: 21rpx; }.clan-farm-session-clan, .clan-farm-session-tag, .clan-farm-session-outcome { min-width: 0; box-sizing: border-box; padding: 0 12rpx; }.clan-farm-session-clan { flex: 1.5; color: #d3d8e2; font-size: 23rpx; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.clan-farm-session-tag { flex: 1; color: #8e98ac; font-size: 21rpx; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.clan-farm-session-outcome { flex: 0.7; display: flex; align-items: center; justify-content: space-between; color: #aeb4c2; font-size: 23rpx; }.outcome-win { color: #61c88a; }.outcome-loss { color: #e58b83; }.outcome-failed { color: #e6b65f; }.clan-farm-session-arrow { color: #626b80; font-size: 24rpx; }.clan-farm-session-item:last-of-type .clan-farm-session-row { border-bottom: 0; }.clan-farm-session-detail { padding: 10rpx 18rpx 18rpx; background: rgba(15,15,35,.55); border-bottom: 1rpx solid #272743; }.clan-farm-session-detail-line { display: flex; align-items: flex-start; justify-content: space-between; gap: 20rpx; padding: 9rpx 0; color: #aeb4c2; font-size: 21rpx; line-height: 1.45; }.clan-farm-session-detail-line text:first-child { flex-shrink: 0; color: #69758b; }.clan-farm-session-detail-line text:last-child { min-width: 0; text-align: right; overflow-wrap: anywhere; }.clan-farm-session-state, .clan-farm-session-footer { padding: 28rpx 16rpx; color: #69758b; font-size: 22rpx; text-align: center; }.clan-farm-session-state { display: flex; flex-direction: column; align-items: center; gap: 10rpx; }.clan-farm-session-footer { padding: 22rpx 16rpx; }
+.clan-farm-session-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14rpx; }.clan-farm-round-selector { display: flex; align-items: center; gap: 12rpx; max-width: 500rpx; padding: 12rpx 18rpx; border: 1rpx solid #30304d; border-radius: 10rpx; color: #d3d8e2; background: #1a1a2e; font-size: 24rpx; }.clan-farm-round-arrow { color: #74b9ff; font-size: 26rpx; }.clan-farm-round-count { color: #69758b; font-size: 21rpx; }.clan-farm-session-note { padding: 0 0 18rpx; color: #7f8ba3; font-size: 22rpx; line-height: 1.5; }.clan-farm-session-table { overflow: hidden; background: #18182b; border: 1rpx solid #272743; border-radius: 10rpx; }.clan-farm-session-row { display: flex; align-items: center; min-height: 76rpx; border-bottom: 1rpx solid #272743; }.clan-farm-session-head { min-height: 64rpx; background: #1d1d35; color: #8f98aa; font-size: 21rpx; }.clan-farm-session-clan, .clan-farm-session-tag, .clan-farm-session-outcome { min-width: 0; box-sizing: border-box; padding: 0 12rpx; }.clan-farm-session-clan { flex: 1.5; color: #d3d8e2; font-size: 23rpx; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.clan-farm-session-tag { flex: 1; color: #8e98ac; font-size: 21rpx; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.clan-farm-session-outcome { flex: 0.7; display: flex; align-items: center; justify-content: space-between; color: #aeb4c2; font-size: 23rpx; }.outcome-win { color: #61c88a; }.outcome-loss { color: #e58b83; }.outcome-failed { color: #e6b65f; }.clan-farm-session-arrow { color: #626b80; font-size: 24rpx; }.clan-farm-session-item:last-of-type .clan-farm-session-row { border-bottom: 0; }.clan-farm-session-detail { padding: 10rpx 18rpx 18rpx; background: rgba(15,15,35,.55); border-bottom: 1rpx solid #272743; }.clan-farm-session-detail-line { display: flex; align-items: flex-start; justify-content: space-between; gap: 20rpx; padding: 9rpx 0; color: #aeb4c2; font-size: 21rpx; line-height: 1.45; }.clan-farm-session-detail-line text:first-child { flex-shrink: 0; color: #69758b; }.clan-farm-session-detail-line text:last-child { min-width: 0; text-align: right; overflow-wrap: anywhere; }.clan-farm-session-state, .clan-farm-session-footer { padding: 28rpx 16rpx; color: #69758b; font-size: 22rpx; text-align: center; }.clan-farm-session-state { display: flex; flex-direction: column; align-items: center; gap: 10rpx; }.clan-farm-session-footer { padding: 22rpx 16rpx; }
 </style>

@@ -657,8 +657,16 @@ def test_farm_sessions_are_visible_to_regular_alliance_members_and_scoped(db):
         },
         {
             "source": "CFA", "source_round": "GLOBAL20261219", "round_key": "GLOBAL20261219",
-            "clans": [{"tag": "#FARM1", "name": "一营记录名"}, {"tag": "#FARM2", "name": "二营记录名"}],
+            "clans": [{"tag": "#FARM1", "name": "一营记录名"}, {"tag": "#ENEMY4", "name": "外部对手四"}],
+            "source_type": "Alliance", "winner_tag": "#FARM1",
+            "registered_at": "2026-12-19T08:01:00+08:00",
+        },
+        {
+            "source": "CFA", "source_round": "GLOBAL20261219", "round_key": "GLOBAL20261219",
+            "clans": [{"tag": "#FARM2", "name": "二营记录名"}, {"tag": "#ENEMY5", "name": "外部对手五"}],
             "source_type": "Alliance", "winner_tag": "#FARM2",
+            # Deliberately newer than FARM1's record: alliance order must win.
+            "registered_at": "2026-12-19T12:01:00+08:00",
         },
         {
             "source": "BZLM", "source_round": "1883", "round_key": "GLOBAL20261218",
@@ -671,31 +679,70 @@ def test_farm_sessions_are_visible_to_regular_alliance_members_and_scoped(db):
             "source_type": "Internal", "winner_tag": "#CAMP",
         },
     ]
-    import_external_results(db.conn, {"version": 1, "matches": matches})
+    import_external_results(db.conn, {
+        "version": 1,
+        "matches": matches,
+        "rounds": [{
+            "round_key": "GLOBAL20261221",
+            "round_time": "2026-12-21T18:05:00+08:00",
+            "observed_at": "2026-12-21T08:00:00+00:00",
+        }],
+    })
 
     # A plain alliance member receives the normal read context; the endpoint does
     # not require the separate farm-system administrator permission.
     context = _context(db, "farm-session-member", alliance_id)
-    first_page = alliance_routes.alliance_farm_sessions(
+    current_round = alliance_routes.alliance_farm_sessions(
         alliance_id, limit=2, offset=0, context=context, db=db,
     )
 
-    assert first_page["total"] == 4
-    assert first_page["has_more"] is True
-    assert [(item["clan_tag"], item["outcome"]) for item in first_page["items"]] == [
-        ("#FARM1", "win"), ("#FARM1", "loss"),
-    ]
-    assert first_page["items"][0]["match_category_label"] == "内部"
-    assert first_page["items"][1]["match_category_label"] == "同盟"
+    assert current_round["current_round_key"] == "GLOBAL20261221"
+    assert current_round["selected_round_key"] == "GLOBAL20261221"
+    assert current_round["total"] == 0
+    assert current_round["items"] == []
+    assert current_round["rounds"][0] == {
+        "round_key": "GLOBAL20261221",
+        "round_time": "2026-12-21T18:05:00+08:00",
+        "total": 0,
+    }
 
-    second_page = alliance_routes.alliance_farm_sessions(
-        alliance_id, limit=2, offset=2, context=context, db=db,
+    latest_registered_round = alliance_routes.alliance_farm_sessions(
+        alliance_id, limit=2, offset=0, round_key="GLOBAL20261220",
+        context=context, db=db,
     )
-    assert second_page["has_more"] is False
-    assert [(item["clan_tag"], item["outcome"]) for item in second_page["items"]] == [
-        ("#FARM2", "win"), ("#FARM1", "failed"),
+    assert latest_registered_round["total"] == 1
+    assert latest_registered_round["items"][0]["match_category_label"] == "内部"
+    assert [(item["clan_tag"], item["outcome"]) for item in latest_registered_round["items"]] == [
+        ("#FARM1", "win"),
     ]
-    assert second_page["items"][1]["match_category_label"] == "外部"
+
+    first_history_page = alliance_routes.alliance_farm_sessions(
+        alliance_id, limit=1, offset=0, round_key="GLOBAL20261219",
+        context=context, db=db,
+    )
+    assert first_history_page["total"] == 2
+    assert first_history_page["has_more"] is True
+    assert [(item["clan_tag"], item["outcome"]) for item in first_history_page["items"]] == [
+        ("#FARM1", "win"),
+    ]
+
+    second_history_page = alliance_routes.alliance_farm_sessions(
+        alliance_id, limit=1, offset=1, round_key="GLOBAL20261219",
+        context=context, db=db,
+    )
+    assert second_history_page["has_more"] is False
+    assert [(item["clan_tag"], item["outcome"]) for item in second_history_page["items"]] == [
+        ("#FARM2", "win"),
+    ]
+
+    bzl_round = alliance_routes.alliance_farm_sessions(
+        alliance_id, limit=2, offset=0, round_key="GLOBAL20261218",
+        context=context, db=db,
+    )
+    assert [(item["clan_tag"], item["outcome"]) for item in bzl_round["items"]] == [
+        ("#FARM1", "failed"),
+    ]
+    assert bzl_round["items"][0]["match_category_label"] == "外部"
 
 
 def test_alliance_cwl_uses_monthly_config_instead_of_daily_clan_scope(db):

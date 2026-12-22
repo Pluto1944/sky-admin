@@ -168,7 +168,9 @@ def list_external_results(conn, *, round_key=None, source=None, include_adjustme
             "limit": limit, "offset": offset}
 
 
-def list_external_results_for_clans(conn, clans, *, limit=50, offset=0) -> dict:
+def list_external_results_for_clans(
+    conn, clans, *, round_key=None, limit=50, offset=0,
+) -> dict:
     """List registered match results from the perspective of subscribed farm clans.
 
     The caller supplies its already-authorized alliance clan scope. A match involving
@@ -191,7 +193,8 @@ def list_external_results_for_clans(conn, clans, *, limit=50, offset=0) -> dict:
 
     if not farm_clans:
         return {"items": [], "total": 0, "limit": limit, "offset": offset,
-                "has_more": False}
+                "has_more": False, "rounds": [], "current_round_key": None,
+                "selected_round_key": None}
 
     binds = {f"clan_tag_{index}": tag for index, tag in enumerate(farm_clans)}
     placeholders = ", ".join(f":{key}" for key in binds)
@@ -204,21 +207,71 @@ def list_external_results_for_clans(conn, clans, *, limit=50, offset=0) -> dict:
                         m.actual_start_at, m.registered_at"""
     from_clause = """FROM farm_external_matches AS m
                      LEFT JOIN farm_external_rounds AS r ON r.round_key = m.round_key"""
-    scoped_rows = f"""SELECT {select_columns}, 'a' AS own_side {from_clause}
+    scoped_rows = f"""SELECT {select_columns}, 'a' AS own_side,
+                              {tag_a_match} AS own_tag_key {from_clause}
                        WHERE m.record_kind = 'match' AND {tag_a_match} IN ({placeholders})
                        UNION ALL
-                       SELECT {select_columns}, 'b' AS own_side {from_clause}
+                       SELECT {select_columns}, 'b' AS own_side,
+                              {tag_b_match} AS own_tag_key {from_clause}
                        WHERE m.record_kind = 'match' AND {tag_b_match} IN ({placeholders})"""
-    total = execute_sql(
-        conn, f"SELECT COUNT(*) FROM ({scoped_rows}) AS scoped_matches", binds,
-    ).fetchone()[0]
+
+    # `clans` comes from the authorized alliance context, already ordered by
+    # alliance_clans.sort_order. Keep each round grouped in that same order
+    # before applying the stable within-clan ordering and SQL pagination.
+    clan_order = "CASE own_tag_key " + " ".join(
+        f"WHEN :clan_tag_{index} THEN {index}"
+        for index, _ in enumerate(farm_clans)
+    ) + " ELSE 999999 END"
+
+    round_rows = execute_sql(
+        conn,
+        f"""SELECT round_key, MAX(round_time) AS round_time, COUNT(*) AS total
+            FROM ({scoped_rows}) AS scoped_matches
+            GROUP BY round_key""",
+        binds,
+    ).fetchall()
+    rounds_by_key = {
+        row["round_key"]: {
+            "round_key": row["round_key"],
+            "round_time": row["round_time"],
+            "total": int(row["total"]),
+        }
+        for row in round_rows
+    }
+
+    # The schedule is recorded before results are uploaded. Include the newest
+    # scheduled round even when this alliance has not registered any matches in
+    # it yet, so the selector can still open on the actual current round.
+    latest_schedule = row_to_dict(execute_sql(
+        conn,
+        "SELECT round_key, round_time FROM farm_external_rounds ORDER BY round_key DESC LIMIT 1",
+    ).fetchone())
+    if latest_schedule:
+        scheduled_key = latest_schedule["round_key"]
+        rounds_by_key.setdefault(scheduled_key, {
+            "round_key": scheduled_key,
+            "round_time": latest_schedule["round_time"],
+            "total": 0,
+        })
+
+    rounds = [rounds_by_key[key] for key in sorted(rounds_by_key, reverse=True)]
+    current_round_key = rounds[0]["round_key"] if rounds else None
+    selected_round_key = round_key if round_key in rounds_by_key else current_round_key
+    total = rounds_by_key[selected_round_key]["total"] if selected_round_key else 0
+    selected_rows = (
+        f"SELECT * FROM ({scoped_rows}) AS scoped_matches "
+        "WHERE round_key = :selected_round_key"
+        if selected_round_key else
+        f"SELECT * FROM ({scoped_rows}) AS scoped_matches WHERE 1 = 0"
+    )
     rows = execute_sql(
         conn,
-        f"""SELECT * FROM ({scoped_rows}) AS scoped_matches
-            ORDER BY round_key DESC, registered_at DESC, source, source_round,
+        f"""{selected_rows}
+            ORDER BY {clan_order}, registered_at DESC, source, source_round,
                      clan_a_tag, clan_b_tag, own_side
             LIMIT :limit OFFSET :offset""",
-        {**binds, "limit": limit, "offset": offset},
+        {**binds, "selected_round_key": selected_round_key,
+         "limit": limit, "offset": offset},
     ).fetchall()
 
     items = []
@@ -268,5 +321,13 @@ def list_external_results_for_clans(conn, clans, *, limit=50, offset=0) -> dict:
             "registered_at": record["registered_at"],
         })
 
-    return {"items": items, "total": total, "limit": limit, "offset": offset,
-            "has_more": offset + len(items) < total}
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(items) < total,
+        "rounds": rounds,
+        "current_round_key": current_round_key,
+        "selected_round_key": selected_round_key,
+    }

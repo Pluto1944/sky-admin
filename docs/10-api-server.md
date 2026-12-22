@@ -498,6 +498,7 @@ GET /api/alliances/{alliance_id}/wars/current/{clan_tag}
 GET /api/alliances/{alliance_id}/wars/history
 GET /api/alliances/{alliance_id}/wars/history/{clan_tag}/{war_key}
 GET /api/alliances/{alliance_id}/war-stats
+GET /api/alliances/{alliance_id}/farm-sessions
 GET /api/alliances/{alliance_id}/league-stats
 GET /api/alliances/{alliance_id}/cwl/seasons
 GET /api/alliances/{alliance_id}/cwl/seasons/{period}
@@ -571,6 +572,11 @@ COC Tag 的成员匹配、订阅范围校验和成员历史摘要统一使用比
 
 部落列表、单部落详情、当前战争和普通战历史接口均返回联盟订阅顺序、类别及页面所需的筛选元数据。
 单部落详情只能读取当前联盟已订阅部落，并继续复用全局部落资料缓存。
+
+`GET /api/alliances/{alliance_id}/farm-sessions` 是联盟普通只读接口，按当前联盟 `category=farm`
+部落隔离外部互刷战绩，不要求独立互刷账号或管理员角色。`round_key` 可选，省略时默认选择最新排期或
+登记轮次；传入后只返回该轮次。响应的 `rounds` 用于“场次”页下拉历史轮次，包含当前联盟可见的有记录轮次，
+并补入最新排期（即使本联盟尚无该轮登记）。列表按所选轮次分页，默认每页 50 条。
 
 `GET /api/alliances/{alliance_id}/war-stats` 从当前联盟订阅关系中选择排序最前的
 `category=combat` 战营部落，也可用 `clan_tag` 显式选择当前联盟的其他战营部落。响应同时返回

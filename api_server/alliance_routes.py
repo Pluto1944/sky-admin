@@ -844,17 +844,20 @@ def alliance_farm_sessions(
     alliance_id: int,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    round_key: str | None = Query(None, pattern=r"^GLOBAL[0-9]{8}$"),
     context: AllianceContext = Depends(alliance_view_context),
     db: CoreDatabaseSession = Depends(get_core_db),
 ):
-    """List external match registrations for the current alliance's farm clans.
+    """List one external match round for the current alliance's farm clans.
 
     This is an ordinary alliance read endpoint; it does not require a farm-system
     account or manager role. The shared read context scopes the returned records.
+    Without round_key, the newest scheduled or registered round is selected.
     """
     result = list_external_results_for_clans(
         db.conn,
         [clan.as_dict() for clan in context.clans],
+        round_key=round_key,
         limit=limit,
         offset=offset,
     )
