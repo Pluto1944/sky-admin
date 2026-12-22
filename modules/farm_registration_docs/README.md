@@ -34,3 +34,4 @@
 - [服务端导入命令](../../scripts/import_farm_external.py)
 - [外部赛程与战绩表结构](../../shared/db/farm_external_schema.py)
 - [站内互刷登记与积分结算](../farm_system/registration.py)
+- [Mac 端互刷技能和脚本](../farm_registration_agent/README.md)
