@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from .models import LayoutCandidate, PostPayload
 
 LAYOUT_URL_RE = re.compile(r"https?://link\.clashofclans\.com/[^\s<>]+", re.IGNORECASE)
+ANY_URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 MAX_LAYOUTS_PER_POST = 5
 
 
@@ -18,23 +19,93 @@ def layout_fingerprint(layout_url: str) -> str:
 
 
 def extract_layouts(posts: Iterable[PostPayload], limit: int = MAX_LAYOUTS_PER_POST) -> list[LayoutCandidate]:
-    """Return one display candidate per post, grouping all images and links."""
+    """Pair post images with ordered URL slots, discarding non-layout pairs."""
     if limit < 1:
         return []
     layouts: list[LayoutCandidate] = []
     seen: set[str] = set()
     for post in posts:
-        links = LAYOUT_URL_RE.findall(post.text)
-        if not links or not post.image_urls:
+        raw_urls = post.url_entities or tuple(ANY_URL_RE.findall(post.text))
+        # Keep repeated URL occurrences as pairing slots. A repeated Discord
+        # link still consumes its own image position, even though its URL is
+        # never published; duplicate layout URLs are suppressed below.
+        ordered_urls = tuple(normalize_layout_url(raw) for raw in raw_urls if raw)
+        if not ordered_urls or not post.image_urls:
             continue
-        # SocialData may include a fully expanded URL in both the post text
-        # and its URL entity. Keep one copy while preserving source order.
-        urls = tuple(dict.fromkeys(normalize_layout_url(raw) for raw in links))
-        fingerprint = layout_fingerprint("|".join(urls) + "|" + "|".join(post.image_urls))
-        if fingerprint in seen:
+
+        layout_slots = [
+            (index, url)
+            for index, url in enumerate(ordered_urls)
+            if LAYOUT_URL_RE.match(url)
+        ]
+        if not layout_slots:
             continue
-        seen.add(fingerprint)
-        layouts.append(LayoutCandidate(post.image_urls[0], urls[0], post_id=post.post_id, author=post.author, image_urls=post.image_urls, layout_urls=urls))
-        if len(layouts) >= limit:
-            return layouts
+
+        # Preserve the established one-layout/many-images rule only when the
+        # post has exactly one URL. With multiple URLs, every URL (including
+        # Discord or promo links) consumes its position in the image pairing.
+        if len(set(ordered_urls)) == 1:
+            if not LAYOUT_URL_RE.match(ordered_urls[0]):
+                continue
+            layout_url = ordered_urls[0]
+            fingerprint = layout_fingerprint(layout_url)
+            if fingerprint not in seen:
+                seen.add(fingerprint)
+                layouts.append(LayoutCandidate(
+                    post.image_urls[0],
+                    layout_url,
+                    post_id=post.post_id,
+                    author=post.author,
+                    image_urls=post.image_urls,
+                    layout_urls=(layout_url,),
+                ))
+                if len(layouts) >= limit:
+                    return layouts
+            continue
+
+        # Some X posts contain one composite image (for example a four-panel
+        # collage) and several official layout links. Keep one candidate per
+        # link for persistence and per-author limits; the publisher groups
+        # these candidates so the shared collage is shown only once.
+        if (
+            len(post.image_urls) == 1
+            and len(layout_slots) > 1
+            and len(layout_slots) == len(ordered_urls)
+        ):
+            image_url = post.image_urls[0]
+            for _, layout_url in layout_slots:
+                fingerprint = layout_fingerprint(layout_url)
+                if fingerprint in seen:
+                    continue
+                seen.add(fingerprint)
+                layouts.append(LayoutCandidate(
+                    image_url,
+                    layout_url,
+                    post_id=post.post_id,
+                    author=post.author,
+                    image_urls=(image_url,),
+                    layout_urls=(layout_url,),
+                ))
+                if len(layouts) >= limit:
+                    return layouts
+            continue
+
+        for index, layout_url in layout_slots:
+            if index >= len(post.image_urls):
+                continue
+            image_url = post.image_urls[index]
+            fingerprint = layout_fingerprint(layout_url)
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            layouts.append(LayoutCandidate(
+                image_url,
+                layout_url,
+                post_id=post.post_id,
+                author=post.author,
+                image_urls=(image_url,),
+                layout_urls=(layout_url,),
+            ))
+            if len(layouts) >= limit:
+                return layouts
     return layouts

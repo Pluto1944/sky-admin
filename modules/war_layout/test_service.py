@@ -11,6 +11,10 @@ from .media import ImageBlob, ImageMaterializer
 from .wechat_http import WeChatApiError
 
 
+class RetryableFetchError(RuntimeError):
+    retryable = True
+
+
 def test_dry_run_does_not_write_or_publish():
     db = sqlite3.connect(":memory:")
     source = XSource(lambda *_: XPage((PostPayload("p", "a", "https://link.clashofclans.com/x", ("https://img/x",)),)))
@@ -99,6 +103,86 @@ def test_partial_fetch_creates_draft_without_advancing_watermark_or_mass_sending
     ).fetchone()[0] == "success"
 
 
+def test_non_layout_url_drops_its_corresponding_image_from_draft():
+    db = sqlite3.connect(":memory:")
+    first_layout = "https://link.clashofclans.com/en?action=OpenLayout&id=1"
+    second_layout = "https://link.clashofclans.com/en?action=OpenLayout&id=2"
+    third_layout = "https://link.clashofclans.com/en?action=OpenLayout&id=3"
+    post = PostPayload(
+        "jagruk-post",
+        "jagruk00",
+        "Gaku / Applesauce / Berna S Soltan / Gaku",
+        ("https://img/first-layout.jpg", "https://img/applesauce-discord.jpg"),
+        url_entities=(
+            first_layout,
+            "https://discord.gg/2334PQpbK",
+            second_layout,
+            third_layout,
+            "https://whatsapp.com/channel/example",
+        ),
+    )
+    uploaded = []
+    drafts = []
+    service = WarLayoutService(
+        XSource(lambda *_: XPage((post,))),
+        WarLayoutRepository(db),
+        WeChatPublisher(
+            lambda image: uploaded.append(image) or f"media-{len(uploaded)}",
+            lambda payload: drafts.append(payload) or "draft-1",
+        ),
+    )
+
+    result = service.run_once(["jagruk00"], dry_run=False)
+
+    assert result.layouts == 1
+    assert uploaded == ["https://img/first-layout.jpg"]
+    assert len(drafts) == 1
+    assert drafts[0]["content"].count("阵型链接") == 1
+    assert "applesauce-discord.jpg" not in drafts[0]["content"]
+    assert "discord.gg" not in drafts[0]["content"]
+    assert first_layout.replace("&", "&amp;") in drafts[0]["content"]
+    assert second_layout.replace("&", "&amp;") not in drafts[0]["content"]
+    assert third_layout.replace("&", "&amp;") not in drafts[0]["content"]
+
+
+def test_single_collage_image_publishes_all_layout_links_once():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    urls = tuple(
+        f"https://link.clashofclans.com/en?action=OpenLayout&id={index}"
+        for index in range(1, 5)
+    )
+    post = PostPayload(
+        "collage-post",
+        "mega_persian",
+        "BASE 1 BASE 2 BASE 3 BASE 4",
+        ("https://img/four-panel-collage.jpg",),
+        url_entities=urls,
+    )
+    uploaded = []
+    drafts = []
+    service = WarLayoutService(
+        XSource(lambda *_: XPage((post,))),
+        WarLayoutRepository(db),
+        WeChatPublisher(
+            lambda image: uploaded.append(image) or f"media-{len(uploaded)}",
+            lambda payload: drafts.append(payload) or "draft-1",
+        ),
+    )
+
+    result = service.run_once(["mega_persian"], dry_run=False)
+
+    assert result.layouts == 4
+    assert uploaded == ["https://img/four-panel-collage.jpg"]
+    assert len(drafts) == 1
+    assert drafts[0]["content"].count('<p><img src="media-1" /></p>') == 1
+    assert drafts[0]["content"].count("阵型链接") == 4
+    assert all(url.replace("&", "&amp;") in drafts[0]["content"] for url in urls)
+    assert db.execute(
+        "SELECT COUNT(*) FROM war_layout_items WHERE status='draft_created'"
+    ).fetchone()[0] == 4
+
+
 def test_scheduled_partial_retries_accumulate_into_one_draft():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
@@ -107,7 +191,7 @@ def test_scheduled_partial_retries_accumulate_into_one_draft():
 
     def transport(author, _token):
         if author == "broken" and broken:
-            raise RuntimeError("upstream failure")
+            raise RetryableFetchError("upstream failure")
         return XPage((PostPayload(
             f"post-{author}",
             author,
@@ -161,6 +245,88 @@ def test_scheduled_partial_retries_accumulate_into_one_draft():
     ).fetchone()[0] == 3
 
 
+def test_scheduled_non_retryable_partial_failure_creates_draft_immediately():
+    db = sqlite3.connect(":memory:")
+    drafts = []
+
+    def transport(author, _token):
+        if author == "broken":
+            raise RuntimeError("author no longer exists")
+        return XPage((PostPayload(
+            f"post-{author}",
+            author,
+            f"https://link.clashofclans.com/{author}",
+            (f"https://img/{author}",),
+        ),))
+
+    service = WarLayoutService(
+        XSource(transport),
+        WarLayoutRepository(db),
+        WeChatPublisher(
+            lambda image: image,
+            lambda payload: drafts.append(payload) or "draft-1",
+        ),
+    )
+
+    result = service.run_once(
+        ["first", "broken", "last"],
+        dry_run=False,
+        collection_batch_id="scheduled:2026-12-21",
+        defer_partial_draft=True,
+    )
+
+    assert result.fetch_failures
+    assert result.fetch_failures[0].retryable is False
+    assert result.layouts == 2
+    assert result.draft.media_id == "draft-1"
+    assert len(drafts) == 1
+    assert drafts[0]["content"].count("阵型链接") == 2
+
+
+def test_scheduled_provider_wide_block_drafts_prior_results_and_stops_fetching():
+    db = sqlite3.connect(":memory:")
+    drafts = []
+    calls = []
+
+    class BillingError(RuntimeError):
+        stop_all_fetching = True
+
+    def transport(author, _token):
+        calls.append(author)
+        if author == "blocked":
+            raise BillingError("provider blocked")
+        if author == "last":
+            raise AssertionError("must not query after a provider-wide block")
+        return XPage((PostPayload(
+            "post-first",
+            author,
+            "https://link.clashofclans.com/first",
+            ("https://img/first",),
+        ),))
+
+    service = WarLayoutService(
+        XSource(transport),
+        WarLayoutRepository(db),
+        WeChatPublisher(
+            lambda image: image,
+            lambda payload: drafts.append(payload) or "draft-1",
+        ),
+    )
+
+    result = service.run_once(
+        ["first", "blocked", "last"],
+        dry_run=False,
+        collection_batch_id="scheduled:2026-12-21",
+        defer_partial_draft=True,
+    )
+
+    assert calls == ["first", "blocked"]
+    assert result.fetch_failures
+    assert result.draft.media_id == "draft-1"
+    assert result.layouts == 1
+    assert len(drafts) == 1
+
+
 def test_final_partial_attempt_creates_one_draft_from_accumulated_layouts():
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
@@ -168,7 +334,7 @@ def test_final_partial_attempt_creates_one_draft_from_accumulated_layouts():
 
     def transport(author, _token):
         if author == "broken" and broken:
-            raise RuntimeError("upstream failure")
+            raise RetryableFetchError("upstream failure")
         return XPage((PostPayload(
             f"post-{author}",
             author,
@@ -219,7 +385,7 @@ def test_scheduled_batch_keeps_five_layout_per_author_limit_across_retries():
     def transport(author, _token):
         if author == "broken":
             if broken:
-                raise RuntimeError("upstream failure")
+                raise RetryableFetchError("upstream failure")
             return XPage(())
         posts = [
             PostPayload(

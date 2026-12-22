@@ -7,7 +7,7 @@ from hashlib import sha256
 from .composer import compose_article
 from .extractor import extract_layouts, layout_fingerprint
 from .media import ImageMaterializer
-from .models import LayoutCandidate, PostPayload
+from .models import LayoutCandidate, PostPayload, group_shared_post_images
 from .repository import WarLayoutRepository
 from .source_x import AuthorFetchFailure, XSource
 from .wechat_publisher import WeChatDraft, WeChatMassSend, WeChatPublisher
@@ -147,11 +147,16 @@ class WarLayoutService:
         else:
             pending_layouts = new_layouts
 
-        if defer_partial_draft and collection_batch_id and fetch_failures:
+        should_defer_partial_draft = (
+            defer_partial_draft
+            and collection_batch_id is not None
+            and any(failure.retryable for failure in fetch_failures)
+        )
+        if should_defer_partial_draft:
             self.repository.record_global_sync(
                 window_start=watermark,
                 window_end=run_started_at,
-                status="partial" if fetch_failures else "success",
+                status="partial",
                 posts=len(posts),
                 layouts=len(pending_layouts),
                 error_message=fetch_failure_summary,
@@ -172,36 +177,43 @@ class WarLayoutService:
             )
             return RunResult(len(posts), 0, discovered, skipped, fetch_failures=fetch_failures)
 
-        publish_layouts = pending_layouts if publish_limit is None else pending_layouts[:publish_limit]
+        publish_entries = pending_layouts if publish_limit is None else pending_layouts[:publish_limit]
+        publish_layouts = group_shared_post_images(publish_entries)
         try:
             if self.materializer:
                 publish_layouts = [self._materialize(layout) for layout in publish_layouts]
             article = compose_article(publish_layouts, published_on)
             draft = self.publisher.create_layout_draft(article["title"], publish_layouts)
         except Exception as exc:
-            for layout in publish_layouts:
-                self.repository.update_status(
-                    layout_fingerprint(layout.layout_url),
-                    "failed",
-                    error_message=public_error_reason(exc),
-                )
+            self._update_layout_statuses(
+                publish_entries,
+                "failed",
+                error_message=public_error_reason(exc),
+            )
             self.repository.record_global_sync(
                 window_start=watermark,
                 window_end=run_started_at,
                 status="failed",
                 posts=len(posts),
-                layouts=len(publish_layouts),
+                layouts=len(publish_entries),
                 error_message=public_error_reason(exc),
             )
             raise
         if draft:
-            for layout in publish_layouts:
-                self.repository.update_status(layout_fingerprint(layout.layout_url), "draft_created", draft_media_id=draft.media_id)
+            self._update_layout_statuses(
+                publish_entries,
+                "draft_created",
+                draft_media_id=draft.media_id,
+            )
         mass_send = None
         # A partial source result can still produce a useful reviewable draft,
         # but it must never be sent as if it represented the complete author set.
         if draft and auto_mass_send and not fetch_failures:
-            fingerprints = sorted(layout_fingerprint(layout.layout_url) for layout in publish_layouts)
+            fingerprints = sorted({
+                layout_fingerprint(url)
+                for layout in publish_entries
+                for url in layout.layout_urls
+            })
             client_msg_id = sha256("|".join(fingerprints).encode("utf-8")).hexdigest()[:32]
             try:
                 mass_send = self.publisher.mass_send_draft(draft, client_msg_id)
@@ -209,45 +221,52 @@ class WarLayoutService:
                 # The request may have reached WeChat even if the response was
                 # lost. Never turn these records back into draft retries.
                 send_status = "mass_send_unknown" if getattr(exc, "submission_unknown", True) else "mass_send_failed"
-                for layout in publish_layouts:
-                    self.repository.update_status(
-                        layout_fingerprint(layout.layout_url),
-                        send_status,
-                        draft_media_id=draft.media_id,
-                        mass_send_client_msg_id=client_msg_id,
-                        error_message=type(exc).__name__,
-                    )
+                self._update_layout_statuses(
+                    publish_entries,
+                    send_status,
+                    draft_media_id=draft.media_id,
+                    mass_send_client_msg_id=client_msg_id,
+                    error_message=type(exc).__name__,
+                )
                 self.repository.record_global_sync(
                     window_start=watermark,
                     window_end=run_started_at,
                     status="failed",
                     posts=len(posts),
-                    layouts=len(publish_layouts),
+                    layouts=len(publish_entries),
                     error_message=type(exc).__name__,
                 )
                 raise
-            for layout in publish_layouts:
-                self.repository.update_status(
-                    layout_fingerprint(layout.layout_url),
-                    "mass_send_submitted",
-                    draft_media_id=draft.media_id,
-                    mass_send_client_msg_id=client_msg_id,
-                    mass_send_msg_id=mass_send.msg_id,
-                    mass_send_msg_data_id=mass_send.msg_data_id,
-                    mass_send_status=mass_send.status,
-                )
+            self._update_layout_statuses(
+                publish_entries,
+                "mass_send_submitted",
+                draft_media_id=draft.media_id,
+                mass_send_client_msg_id=client_msg_id,
+                mass_send_msg_id=mass_send.msg_id,
+                mass_send_msg_data_id=mass_send.msg_data_id,
+                mass_send_status=mass_send.status,
+            )
         self.repository.record_global_sync(
             window_start=watermark,
             window_end=run_started_at,
             status="partial" if fetch_failures else "success",
             posts=len(posts),
-            layouts=len(publish_layouts),
+            layouts=len(publish_entries),
             error_message=fetch_failure_summary,
         )
         return RunResult(
-            len(posts), len(publish_layouts), discovered, skipped,
+            len(posts), len(publish_entries), discovered, skipped,
             draft, mass_send, fetch_failures,
         )
+
+    def _update_layout_statuses(self, layouts, status: str, **fields) -> None:
+        fingerprints = {
+            layout_fingerprint(url)
+            for layout in layouts
+            for url in layout.layout_urls
+        }
+        for fingerprint in fingerprints:
+            self.repository.update_status(fingerprint, status, **fields)
 
     def _materialize(self, layout: LayoutCandidate) -> LayoutCandidate:
         """Download every source image once and reuse the first as the cover."""

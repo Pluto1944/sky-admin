@@ -45,13 +45,10 @@ def test_fetch_posts_with_failures_stops_on_provider_wide_block():
         calls.append((author, token))
         if author == "blocked":
             raise ProviderBlocked("stop")
-        return XPage(())
+        return XPage((PostPayload(author, author, "", ()),))
 
-    try:
-        XSource(transport).fetch_posts_with_failures(["first", "blocked", "last"])
-    except ProviderBlocked:
-        pass
-    else:
-        raise AssertionError("provider-wide block should stop the fetch")
+    result = XSource(transport).fetch_posts_with_failures(["first", "blocked", "last"])
 
     assert calls == [("first", None), ("blocked", None)]
+    assert result.failures == (AuthorFetchFailure("blocked", "ProviderBlocked"),)
+    assert [post.post_id for post in result.posts] == ["first"]

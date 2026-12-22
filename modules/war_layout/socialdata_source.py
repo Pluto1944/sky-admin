@@ -14,9 +14,16 @@ from .source_x import XPage
 
 
 class SocialDataError(RuntimeError):
-    def __init__(self, message: str, *, http_status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        retryable: bool = False,
+    ):
         super().__init__(message)
         self.http_status = http_status
+        self.retryable = retryable
         # Authentication, billing and rate-limit failures are provider-wide;
         # continuing with other authors would repeat the same blocked request.
         self.stop_all_fetching = http_status in {401, 402, 403, 429}
@@ -71,21 +78,39 @@ class SocialDataSource:
         posts = []
         for item in payload.get("tweets", []):
             text = item.get("full_text") or item.get("text") or ""
-            # X often keeps links only in entities (the visible text contains
-            # a t.co URL).  Append expanded URLs so the pure extractor can
-            # apply the same official-link rule to both response shapes.
+            # Keep expanded URL entities in their source order. Non-layout
+            # links must remain in the sequence because each consumes its
+            # corresponding image position during extraction.
             entity_urls = item.get("entities", {}).get("urls", [])
-            expanded = [u.get("expanded_url") or u.get("unwound_url") or u.get("url") for u in entity_urls if isinstance(u, dict)]
-            missing_urls = [url for url in expanded if url and url not in text]
-            if missing_urls:
-                text = f"{text} {' '.join(missing_urls)}"
+            ordered_entities = []
+            for source_index, entity in enumerate(entity_urls):
+                if not isinstance(entity, dict):
+                    continue
+                url = entity.get("expanded_url") or entity.get("unwound_url") or entity.get("url")
+                if not url:
+                    continue
+                indices = entity.get("indices")
+                try:
+                    start = int(indices[0]) if isinstance(indices, (list, tuple)) and indices else source_index
+                except (TypeError, ValueError, OverflowError):
+                    start = source_index
+                ordered_entities.append((start, source_index, str(url)))
+            ordered_entities.sort(key=lambda entry: (entry[0], entry[1]))
+            url_entities = tuple(url for _, _, url in ordered_entities)
             media = item.get("extended_entities", {}).get("media", [])
             if not media:
                 media = item.get("entities", {}).get("media", [])
             image_urls = tuple(m.get("media_url_https") or m.get("media_url") or m.get("url") for m in media if m.get("type") == "photo" and (m.get("media_url_https") or m.get("media_url") or m.get("url")))
             post_id = str(item.get("id_str") or item.get("id") or "")
             if post_id:
-                posts.append(PostPayload(post_id, username, text, image_urls, item.get("tweet_created_at") or item.get("created_at")))
+                posts.append(PostPayload(
+                    post_id,
+                    username,
+                    text,
+                    image_urls,
+                    item.get("tweet_created_at") or item.get("created_at"),
+                    url_entities,
+                ))
         return XPage(tuple(posts), None)
 
     def _get(self, path: str) -> dict:
@@ -101,15 +126,21 @@ class SocialDataSource:
                 observation.set_http_status(getattr(response, "status_code", None))
                 response.raise_for_status()
                 payload = response.json()
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get("status") == "error"
+                ):
+                    raise ValueError("invalid SocialData response")
         except (requests.RequestException, ValueError) as exc:
             response = getattr(exc, "response", None)
             http_status = getattr(response, "status_code", None)
             raise SocialDataError(
                 f"SocialData request failed: {type(exc).__name__}",
                 http_status=http_status,
+                retryable=(
+                    isinstance(exc, ValueError)
+                    or http_status is None
+                    or 500 <= http_status <= 599
+                ),
             ) from exc
-        if not isinstance(payload, dict):
-            raise SocialDataError("SocialData returned invalid JSON")
-        if payload.get("status") == "error":
-            raise SocialDataError("SocialData returned an error")
         return payload

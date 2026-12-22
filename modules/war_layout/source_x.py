@@ -14,6 +14,7 @@ class XPage:
 class AuthorFetchFailure:
     author: str
     error_type: str
+    retryable: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,8 @@ class XSource:
 
         A transport can set ``stop_all_fetching`` on an exception when continuing
         would violate a provider-wide limit or policy (for example SocialData 402).
+        Successful authors are retained and returned with that failure so a
+        scheduled run can still draft the layouts already collected.
         """
         if max_pages < 1:
             return FetchPostsResult((), ())
@@ -67,10 +70,26 @@ class XSource:
             try:
                 posts.extend(self._fetch_author(author, since_id=since_id, max_pages=max_pages))
             except Exception as exc:
+                failures.append(AuthorFetchFailure(
+                    author,
+                    type(exc).__name__,
+                    self._is_retryable_failure(exc),
+                ))
                 if getattr(exc, "stop_all_fetching", False):
-                    raise
-                failures.append(AuthorFetchFailure(author, type(exc).__name__))
+                    break
         return FetchPostsResult(tuple(posts), tuple(failures))
+
+    @staticmethod
+    def _is_retryable_failure(exc: BaseException) -> bool:
+        retryable = getattr(exc, "retryable", None)
+        if retryable is not None:
+            return bool(retryable)
+        status = getattr(exc, "http_status", None)
+        if status is None:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is not None:
+            return 500 <= status <= 599
+        return isinstance(exc, (TimeoutError, ConnectionError))
 
 
 def dry_run_summary(posts: Iterable[PostPayload]) -> dict[str, int]:

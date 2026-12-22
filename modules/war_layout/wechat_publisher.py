@@ -2,7 +2,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 
-from .models import LayoutCandidate
+from .models import LayoutCandidate, group_shared_post_images
 from .wechat_http import WeChatApiError
 
 
@@ -34,6 +34,7 @@ class WeChatPublisher:
     def create_layout_draft(self, title: str, layouts: list[LayoutCandidate]) -> WeChatDraft | None:
         if not layouts:
             return None
+        layouts = group_shared_post_images(layouts)
         media_ids = [[self.upload_image(image) for image in layout.image_urls] for layout in layouts]
         body = "".join(
             "".join(f"<p><img src=\"{media_id}\" /></p>" for media_id in image_ids)

@@ -1,7 +1,7 @@
 from datetime import date
 from html import escape
 
-from .models import LayoutCandidate
+from .models import LayoutCandidate, group_shared_post_images
 
 
 def compose_article(layouts: list[LayoutCandidate], published_on: date | None = None) -> dict[str, str | None]:
@@ -9,7 +9,7 @@ def compose_article(layouts: list[LayoutCandidate], published_on: date | None = 
     day = published_on or date.today()
     title = f"国际服-顶尖冲杯阵型 {day.isoformat()}"
     body_parts: list[str] = []
-    for layout in layouts[:5]:
+    for layout in group_shared_post_images(layouts[:5]):
         body_parts.extend((
             "".join(f"<p><img src=\"{image}\" /></p>" for image in layout.image_urls),
             "".join(f"<p style=\"text-align:left;\"><strong>阵型链接：</strong><a href=\"{escape(url, quote=True)}\">{escape(url)}</a></p>" for url in layout.layout_urls),
