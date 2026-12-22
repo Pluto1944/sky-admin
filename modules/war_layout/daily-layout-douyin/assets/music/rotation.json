@@ -1,0 +1,63 @@
+{
+  "anchor_date": "2026-12-19",
+  "artist": "Scott Buckley",
+  "artist_site": "www.scottbuckley.com.au",
+  "license": "CC BY 4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "tracks": [
+    {
+      "id": "goliath",
+      "title": "Goliath",
+      "file": "goliath.m4a",
+      "source": "https://www.scottbuckley.com.au/library/goliath/",
+      "start_seconds": 122,
+      "length_seconds": 40,
+      "style": "合唱、铜管和重鼓"
+    },
+    {
+      "id": "vanguard",
+      "title": "Vanguard",
+      "file": "vanguard.m4a",
+      "source": "https://www.scottbuckley.com.au/library/vanguard/",
+      "start_seconds": 178,
+      "length_seconds": 40,
+      "style": "预告片节奏与推进感"
+    },
+    {
+      "id": "legionnaire",
+      "title": "Legionnaire (Original)",
+      "file": "legionnaire.m4a",
+      "source": "https://www.scottbuckley.com.au/library/legionnaire/",
+      "start_seconds": 110,
+      "length_seconds": 40,
+      "style": "进行曲气质、铜管和战鼓"
+    },
+    {
+      "id": "hunted",
+      "title": "Hunted",
+      "file": "hunted.m4a",
+      "source": "https://www.scottbuckley.com.au/library/hunted/",
+      "start_seconds": 42,
+      "length_seconds": 40,
+      "style": "紧张弦乐和追击节奏"
+    },
+    {
+      "id": "titan",
+      "title": "Titan",
+      "file": "titan.m4a",
+      "source": "https://www.scottbuckley.com.au/library/titan/",
+      "start_seconds": 118,
+      "length_seconds": 40,
+      "style": "厚重管弦，展开感强"
+    },
+    {
+      "id": "ascension",
+      "title": "Ascension",
+      "file": "ascension.m4a",
+      "source": "https://www.scottbuckley.com.au/library/ascension/",
+      "start_seconds": 288,
+      "length_seconds": 40,
+      "style": "渐强弦乐和英雄式收束"
+    }
+  ]
+}
