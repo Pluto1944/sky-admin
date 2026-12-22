@@ -1,7 +1,7 @@
 <template>
   <view class="clan-page">
     <TopBar title="部落" :buttons="topButtons" @onSection="switchSection" @alliance-change="onAllianceChanged" />
-    <view v-if="!contextReady" class="context-loading"><text>正在加载联盟...</text></view>
+    <view v-if="!contextReady" class="context-loading"><text>{{ contextError || '正在加载联盟...' }}</text></view>
     <view v-else-if="activeSection === 'overview'" class="clan-overview-section">
       <view class="clan-overview-tabs">
         <view class="clan-overview-tab" :class="{ active: overviewTab === 'clans' }" @tap="switchOverviewTab('clans')">部落</view>
@@ -41,14 +41,14 @@ import ClanMembers from './components/ClanMembers.vue'
 import ClanStats from './components/ClanStats.vue'
 import ClanFarm from './components/ClanFarm.vue'
 import ClanDetail from './components/ClanDetail.vue'
-import { ALLIANCE_CHANGED_EVENT, activateSharedAlliance, allianceQuery, getCurrentAllianceId } from '@/utils/alliance.js'
+import { ALLIANCE_CHANGED_EVENT, activateSharedAlliance, allianceQuery, consumePendingAllianceShareRoute, getCurrentAllianceId } from '@/utils/alliance.js'
 
 const VALID_SECTIONS = ['overview', 'members', 'stats', 'farm', 'clan-detail']
 
 export default {
   components: { TopBar, ClanOverview, ClanMembers, ClanStats, ClanFarm, ClanDetail },
   data() {
-    return { activeSection: 'overview', overviewTab: 'clans', selectedClanTag: '', selectedClanName: '', memberClanTag: '', activeAllianceId: getCurrentAllianceId(), allianceVersion: 0, allianceChangeHandler: null, contextReady: false }
+    return { activeSection: 'overview', overviewTab: 'clans', selectedClanTag: '', selectedClanName: '', memberClanTag: '', activeAllianceId: getCurrentAllianceId(), allianceVersion: 0, allianceChangeHandler: null, contextReady: false, contextError: '' }
   },
   computed: {
     topButtons() {
@@ -61,33 +61,33 @@ export default {
     }
   },
   async onLoad(options) {
+    let activation
     try {
-      await activateSharedAlliance(options)
+      activation = await activateSharedAlliance(options)
     } catch (e) {
+      this.contextError = e.message || '联盟切换失败'
       uni.showToast({ title: e.message || '联盟切换失败', icon: 'none' })
+      return
     }
     this.activeAllianceId = getCurrentAllianceId()
     this.allianceChangeHandler = this.onAllianceChanged
     uni.$on(ALLIANCE_CHANGED_EVENT, this.allianceChangeHandler)
-    const route = options || {}
-    const requestedSection = route.section
-    const section = VALID_SECTIONS.includes(requestedSection) ? requestedSection : 'overview'
-    if (section === 'members') {
-      this.activeSection = 'overview'
-      this.overviewTab = 'members'
-    } else if (section === 'overview' && route.overview_tab === 'members') {
-      this.overviewTab = 'members'
+    if (activation && activation.pendingLogin) {
+      this.contextError = '登录并同意协议后会自动加入此联盟'
+      return
     }
-    if (section === 'clan-detail') {
-      const clanTag = route.clan_tag ? decodeURIComponent(route.clan_tag) : ''
-      if (clanTag) this.selectedClanTag = clanTag
-      else this.activeSection = 'overview'
-    }
-    if (section !== 'clan-detail' && section !== 'members') this.activeSection = section
-    if (section === 'clan-detail' && this.selectedClanTag) this.activeSection = section
+    this.applyRouteOptions(options || {})
     this.contextReady = true
   },
   onShow() {
+    const pendingRoute = consumePendingAllianceShareRoute('pages/clan/clan')
+    if (pendingRoute) {
+      this.activeAllianceId = getCurrentAllianceId()
+      this.allianceVersion += 1
+      this.contextError = ''
+      this.applyRouteOptions(pendingRoute)
+      this.contextReady = true
+    }
     if (!this.contextReady) return
     this.$nextTick(() => {
       let section = this.activeSection === 'clan-detail' ? 'detail' : this.activeSection
@@ -103,6 +103,28 @@ export default {
   onShareAppMessage() { return { title: this.shareTitle(), path: this.sharePath() } },
   onShareTimeline() { return { title: this.shareTitle(), query: this.shareQuery() } },
   methods: {
+    applyRouteOptions(route) {
+      route = route || {}
+      const requestedSection = route && route.section
+      const section = VALID_SECTIONS.includes(requestedSection) ? requestedSection : 'overview'
+      this.activeSection = 'overview'
+      this.overviewTab = 'clans'
+      this.selectedClanTag = ''
+      this.selectedClanName = ''
+      if (section === 'members') {
+        this.overviewTab = 'members'
+      } else if (section === 'overview' && route.overview_tab === 'members') {
+        this.overviewTab = 'members'
+      }
+      if (section === 'clan-detail') {
+        let clanTag = ''
+        try { clanTag = route.clan_tag ? decodeURIComponent(route.clan_tag) : '' } catch (e) { clanTag = route.clan_tag || '' }
+        if (clanTag) this.selectedClanTag = clanTag
+        else this.activeSection = 'overview'
+      }
+      if (section !== 'clan-detail' && section !== 'members') this.activeSection = section
+      if (section === 'clan-detail' && this.selectedClanTag) this.activeSection = section
+    },
     onAllianceChanged(alliance) {
       const nextAllianceId = Number(alliance && alliance.id) || getCurrentAllianceId()
       if (!nextAllianceId || nextAllianceId === Number(this.activeAllianceId)) return

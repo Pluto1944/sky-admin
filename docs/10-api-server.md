@@ -538,12 +538,13 @@ DELETE /api/alliances/{alliance_id}
 默认联盟；不会创建成员关系或提升角色。`DELETE /api/me/alliance-history/{alliance_id}` 只删除非成员的
 浏览历史；成员需使用退出接口，首领需输入联盟名称软删除联盟。
 
-普通只读接口接受三类上下文：有效成员关系、已登录用户的浏览历史，或请求头 `X-Alliance-Share`
-携带的有效分享令牌。三者的普通字段一致；访客上下文永远不授予管理字段。修改 URL 中的
-`alliance_id` 或 `clan_tag` 仍不能越过令牌来源联盟和该联盟订阅部落范围，无权访问统一返回 `404`。
+普通只读接口接受三类上下文：有效成员关系、已登录用户的浏览历史，或旧版分享链接通过请求头
+`X-Alliance-Share` 携带的有效分享令牌。三者的普通字段一致；访客上下文永远不授予管理字段。新页面分享
+只携带 `alliance_id`，不能匿名读取数据：接收者须先同意协议并登录，再由加入接口创建普通成员关系。
+修改 URL 中的 `alliance_id` 或 `clan_tag` 不能越过分享令牌的来源联盟和订阅部落范围；无权访问统一返回 `404`。
 
 免费联盟页面级手动刷新复用同一个 `alliance_view_context`。因此，有效成员、已有浏览历史的登录用户和
-持有效分享令牌的访客（包括未登录访客）只要能打开页面，就可调用
+持有效旧分享令牌的访客（包括未登录访客）只要能打开页面，就可调用
 `POST /api/alliances/{alliance_id}/sync-requests` 申请刷新当前页面资源；无需加入联盟或拥有管理角色。
 请求只允许 `clan_profile / clan_members / current_war / cwl_live`，后端再次校验部落属于当前联盟页面范围；
 `cwl_live` 还必须是当前月份已配置的活跃联赛队伍。接口只创建全局去重的 `interactive` 任务，不提升
@@ -605,7 +606,7 @@ COC Tag 的成员匹配、订阅范围校验和成员历史摘要统一使用比
 日常订阅范围推断联赛队伍。
 
 苍穹只保留 M1 存量迁移兼容：迁移时已有微信用户被映射为管理员。迁移完成后的新微信登录不会
-自动加入苍穹；普通分享只写浏览历史，加入必须通过申请审核或管理员/首领邀请。
+自动加入苍穹；打开苍穹联盟的页面分享后，用户须同意协议并登录，随后按方案 A 自动以普通成员加入。
 
 **错误码**：
 
@@ -621,6 +622,7 @@ COC Tag 的成员匹配、订阅范围校验和成员历史摘要统一使用比
 POST   /api/alliance-shares/preview
 POST   /api/alliance-shares/open
 POST   /api/alliance-shares/join
+POST   /api/alliances/{alliance_id}/join
 GET    /api/alliances/{alliance_id}/verification
 GET    /api/alliances/{alliance_id}/managed-clans
 POST   /api/alliances/{alliance_id}/managed-clans
@@ -670,11 +672,16 @@ PUT /api/platform/alliances/{alliance_id}/cwl/seasons/{period}/teams/{team_id}/a
 POST /api/platform/alliances/{alliance_id}/cwl/seasons/{period}/confirm
 ```
 
-分享预览无需 JWT，只返回联盟名称、套餐名称、部落数量、分享类型和过期时间，不创建成员、不提交
-同步任务。`open` 为已登录用户记录浏览历史，不自动加入；普通 `browse` 分享不能调用 `join`。
-管理员或首领创建的 `invite` 在接收者确认后固定创建 `member`，不会继承分享者角色。`removed` 用户
-需重新申请，`blocked` 用户不能通过邀请或申请恢复。令牌在 POST JSON 或普通只读请求头中传入，
-数据库只保存摘要。
+方案 A 的普通页面分享只携带联盟 ID 和页面导航参数。登录后调用
+`POST /api/alliances/{alliance_id}/join`；该接口要求微信 JWT，服务端确认联盟有效，并将首次加入固定为
+`member / active`，将其设为当前默认联盟并记录审计。重复打开幂等且不改变已有 active 成员的角色；主动退出
+或待接受的旧邀请关系会恢复为普通成员。每个用户滚动 24 小时内最多新加入 20 个联盟，重复打开不计数。
+`removed` 用户不自动恢复为成员，但建立只读访问记录并需通过加入申请重新加入；`blocked` 用户以 `403`
+拒绝，停用/不存在联盟以 `404` 拒绝。新流程不需要接受弹窗，也不要求绑定 COC 账号。
+
+之前发行的令牌链接继续由 `preview / open / join` 接口兼容处理，原有过期、撤销、次数和成员状态约束不变；
+新版本不再签发令牌或展示邀请管理页面。`POST /api/alliances/{alliance_id}/shares` 保留为迁移提示接口并返回
+`410 Gone`；`GET shares` 和撤销旧分享接口只供清理历史记录，不创建新分享。
 
 `verification` 用户接口只返回人工处理说明和当前状态。“申请部落认证”按钮不会调用验证码或自动
 认证接口。只有平台管理员可通过平台接口设置 `verified / disputed / revoked / unverified`；平台

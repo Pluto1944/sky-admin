@@ -102,7 +102,6 @@ import {
   allianceQuery,
   getCurrentAlliance,
   loadAllianceContext,
-  ensureBrowseShareToken,
   selectAlliance,
   selectLocalAlliance
 } from '@/utils/alliance.js'
@@ -181,22 +180,10 @@ export default {
       }
     },
     async prepareBrowseSharing(alliance) {
-      this.setShareMenuEnabled(false)
-      uni.$emit(ALLIANCE_SHARE_READY_EVENT, false)
-      if (!alliance) return false
-      try {
-        if (this.isLoggedIn && alliance.role !== 'visitor') {
-          await ensureBrowseShareToken(alliance.id)
-        }
-        const ready = allianceQuery().indexOf('share_token=') >= 0
-        this.setShareMenuEnabled(ready)
-        uni.$emit(ALLIANCE_SHARE_READY_EVENT, ready)
-        return ready
-      } catch (e) {
-        this.setShareMenuEnabled(false)
-        uni.$emit(ALLIANCE_SHARE_READY_EVENT, false)
-        return false
-      }
+      const ready = Boolean(alliance && Number(alliance.id) > 0 && allianceQuery())
+      this.setShareMenuEnabled(ready)
+      uni.$emit(ALLIANCE_SHARE_READY_EVENT, ready)
+      return ready
     },
     allianceRoleLabel(item) {
       if (!item) return '成员'

@@ -52,6 +52,7 @@
 
 <script>
 import { bindAccount } from '@/utils/api.js'
+import { restorePendingAllianceShareRoute } from '@/utils/alliance.js'
 
 export default {
   data() {
@@ -107,6 +108,7 @@ export default {
 
           setTimeout(() => {
             uni.switchTab({ url: '/pages/settings/settings' })
+            setTimeout(() => restorePendingAllianceShareRoute(), 350)
           }, 1500)
         })
         .catch((err) => {
@@ -121,6 +123,7 @@ export default {
 
     handleSkip() {
       uni.switchTab({ url: '/pages/settings/settings' })
+      setTimeout(() => restorePendingAllianceShareRoute(), 350)
     }
   }
 }

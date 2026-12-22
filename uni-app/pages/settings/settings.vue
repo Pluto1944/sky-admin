@@ -68,7 +68,7 @@
               <view class="menu-icon menu-icon-alliance">盟</view>
               <view class="menu-copy">
                 <text class="menu-text">管理联盟</text>
-                <text class="menu-desc">申请、邀请、成员和联盟设置</text>
+                <text class="menu-desc">分享自动加入、成员和联盟设置</text>
               </view>
               <text class="menu-arrow">›</text>
             </view>
@@ -141,7 +141,7 @@
           >
             确认绑定
           </button>
-          <button class="skip-btn" @tap="pageState = 'main'">返回</button>
+          <button class="skip-btn" @tap="finishBindingFlow">返回</button>
         </view>
       </view>
 
@@ -200,7 +200,7 @@ import {
   getSystemVersion,
   wechatLogin
 } from '@/utils/api.js'
-import { ALLIANCE_CHANGED_EVENT, acceptPendingAllianceShare, clearAllianceContext, getCurrentAlliance, loadAllianceContext } from '@/utils/alliance.js'
+import { ALLIANCE_CHANGED_EVENT, acceptPendingAllianceShare, clearAllianceContext, completePendingAlliancePageJoin, getCurrentAlliance, loadAllianceContext, restorePendingAllianceShareRoute } from '@/utils/alliance.js'
 import { APP_VERSION } from '@/config/release.js'
 
 export default {
@@ -278,13 +278,12 @@ export default {
             if (res.account_name) this.bindAccountName = res.account_name
             if (res.player_tag) this.bindPlayerTag = res.player_tag
             acceptPendingAllianceShare()
-              .then((joined) => {
-                if (joined && joined.joined && joined.alliance) {
-                  uni.showToast({ title: `已加入${joined.alliance.name}`, icon: 'success' })
-                }
+              .catch(() => null)
+              .then(() => completePendingAlliancePageJoin())
+              .catch((err) => {
+                uni.showToast({ title: err.message || '自动加入联盟失败', icon: 'none', duration: 2500 })
               })
               // 这里是登录态恢复，不是用户主动打开分享；失效链接已在工具层清理，无需反复提示。
-              .catch(() => {})
               .finally(() => this.refreshAllianceContext())
           })
           .catch(() => {
@@ -319,15 +318,13 @@ export default {
               this.userInfo = res.user
               getApp().globalData.isLoggedIn = true
               getApp().globalData.userInfo = res.user
-              loadAllianceContext(null, true)
-                .then(() => acceptPendingAllianceShare())
-                .then((joined) => {
-                  if (joined && joined.joined && joined.alliance) {
-                    uni.showToast({ title: `已加入${joined.alliance.name}`, icon: 'success' })
-                  }
-                })
+              const allianceFlow = loadAllianceContext(null, true)
+                .then(() => acceptPendingAllianceShare().catch(() => null))
+                .then(() => completePendingAlliancePageJoin())
                 .then(() => this.refreshAllianceContext())
-                .catch(() => {})
+                .catch((err) => {
+                  uni.showToast({ title: err.message || '自动加入联盟失败', icon: 'none', duration: 2500 })
+                })
               this.loginLoading = false
 
               uni.showToast({ title: '登录成功', icon: 'success', duration: 1500 })
@@ -339,6 +336,8 @@ export default {
                   uni.navigateTo({ url: `/pages/profile/nickname?mode=onboarding&next=${next}` })
                 } else if (needsBinding) {
                   this.pageState = 'bind'
+                } else {
+                  allianceFlow.finally(() => restorePendingAllianceShareRoute())
                 }
               }, 800)
             })
@@ -423,7 +422,10 @@ export default {
           this.bindSubmitting = false
 
           uni.showToast({ title: '绑定成功', icon: 'success', duration: 1500 })
-          setTimeout(() => { this.pageState = 'main' }, 1500)
+          setTimeout(() => {
+            this.pageState = 'main'
+            restorePendingAllianceShareRoute()
+          }, 1500)
         })
         .catch((err) => {
           this.bindSubmitting = false
@@ -433,6 +435,11 @@ export default {
             showCancel: false
           })
         })
+    },
+
+    finishBindingFlow() {
+      this.pageState = 'main'
+      restorePendingAllianceShareRoute()
     },
 
     copyOpenId() {

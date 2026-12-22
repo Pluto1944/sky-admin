@@ -1,6 +1,6 @@
 import {
-  createAllianceShare,
   getMyAlliances,
+  joinAllianceByPageShare,
   joinAllianceShare,
   openAllianceShare,
   previewAllianceShare,
@@ -19,8 +19,17 @@ export { ALLIANCE_CHANGED_EVENT, getCurrentAlliance, getCurrentAllianceId }
 export const ALLIANCE_SHARE_READY_EVENT = 'alliance-share-ready'
 
 const PENDING_SHARE_KEY = 'pendingAllianceShareToken'
-const SHARE_TOKEN_CACHE_KEY = 'allianceShareTokens'
+const PENDING_PAGE_JOIN_KEY = 'pendingAlliancePageJoin'
+const PENDING_PAGE_RETURN_KEY = 'pendingAlliancePageReturn'
 const LOCAL_HISTORY_KEY = 'localAllianceHistory'
+const PAGE_SHARE_ROUTES = new Set([
+  'pages/clan/clan',
+  'pages/war/war',
+  'pages/war/current-detail',
+  'pages/war/cwl-detail'
+])
+
+let pendingPageJoinPromise = null
 
 export function isSkyAlliance() {
   const current = getCurrentAlliance()
@@ -75,6 +84,30 @@ function rememberLocalVisit(alliance) {
   const items = localHistory().filter(item => Number(item.id) !== Number(alliance.id))
   items.unshift({ ...alliance, last_visited_at: new Date().toISOString() })
   uni.setStorageSync(LOCAL_HISTORY_KEY, items.slice(0, 50))
+}
+
+function capturePageShareReturn(options) {
+  let pages = []
+  try { pages = getCurrentPages() || [] } catch (e) { pages = [] }
+  const page = pages[pages.length - 1]
+  const route = String((page && page.route) || '').replace(/^\//, '')
+  if (!PAGE_SHARE_ROUTES.has(route)) return null
+  const params = Object.assign({}, (page && page.options) || {}, options || {})
+  delete params.share_token
+  const safeParams = {}
+  Object.keys(params).forEach(key => {
+    const value = params[key]
+    if (value !== undefined && value !== null && typeof value !== 'object') safeParams[key] = String(value)
+  })
+  return { route, options: safeParams }
+}
+
+function pageShareReturnUrl(pending) {
+  const options = pending && pending.options ? pending.options : {}
+  const query = Object.keys(options)
+    .map(key => `${encodeURIComponent(key)}=${encodeURIComponent(options[key])}`)
+    .join('&')
+  return `/${pending.route}${query ? `?${query}` : ''}`
 }
 
 function confirmInvitation(allianceName) {
@@ -132,7 +165,6 @@ export async function activateSharedAlliance(options) {
     try {
       const preview = await previewAllianceShare(shareToken)
       const publicAlliance = visitorAlliance(preview)
-      rememberAllianceShareToken(preview.alliance_id, shareToken, preview.expires_at, preview.share_type)
       rememberLocalVisit(publicAlliance)
       if (!tokenExists()) {
         rememberAlliance(publicAlliance, true)
@@ -154,16 +186,27 @@ export async function activateSharedAlliance(options) {
     }
   }
   const value = options && Number(options.alliance_id)
-  if (!value || !tokenExists()) return loadAllianceContext(null, true)
-  // 分享页进入时必须通知 TopBar 和已挂载组件，否则页面数据已切换而顶部仍显示旧联盟。
+  if (!value) return loadAllianceContext(null, true)
+  if (!tokenExists()) {
+    const pageReturn = capturePageShareReturn(options)
+    uni.setStorageSync(PENDING_PAGE_JOIN_KEY, { allianceId: value })
+    if (pageReturn) uni.setStorageSync(PENDING_PAGE_RETURN_KEY, pageReturn)
+    uni.showToast({ title: '请登录；登录后将自动加入并打开分享页面', icon: 'none', duration: 2500 })
+    uni.switchTab({ url: '/pages/settings/settings' })
+    return { pendingLogin: true, alliances: [], browsedAlliances: [], current: null, features: {} }
+  }
+
+  const joined = await joinAllianceByPageShare(value)
   const loaded = await loadAllianceContext(value, true)
   if (!loaded.current || Number(loaded.current.id) !== value) {
-    throw new Error('你还不是该联盟成员')
+    throw new Error('联盟已加入，但无法切换到该联盟，请稍后重试')
   }
-  if (Number(getCurrentAllianceId()) !== value || !loaded.current.is_default) {
-    loaded.current = await selectAlliance(value)
+  if (joined.needs_approval) {
+    uni.showToast({ title: '你曾被移除，可从联盟菜单提交加入申请', icon: 'none', duration: 2500 })
+  } else if (joined.joined) {
+    uni.showToast({ title: `已加入${loaded.current.name}`, icon: 'success', duration: 1800 })
   }
-  return loaded
+  return { ...loaded, joined: Boolean(joined.joined), needsApproval: Boolean(joined.needs_approval) }
 }
 
 export async function acceptPendingAllianceShare() {
@@ -183,6 +226,62 @@ export async function acceptPendingAllianceShare() {
   return { ...opened, joined, alliance: loaded.current }
 }
 
+export async function completePendingAlliancePageJoin() {
+  if (!tokenExists()) return null
+  const pending = uni.getStorageSync(PENDING_PAGE_JOIN_KEY)
+  if (!pending || !Number(pending.allianceId)) return null
+  if (pendingPageJoinPromise) return pendingPageJoinPromise
+
+  pendingPageJoinPromise = (async () => {
+    try {
+      const joined = await joinAllianceByPageShare(Number(pending.allianceId))
+      const loaded = await loadAllianceContext(Number(pending.allianceId), true)
+      if (!loaded.current || Number(loaded.current.id) !== Number(pending.allianceId)) {
+        throw new Error('加入后无法切换到分享联盟，请重试')
+      }
+      uni.removeStorageSync(PENDING_PAGE_JOIN_KEY)
+      if (joined.needs_approval) {
+        uni.showToast({ title: '你曾被移除，可从联盟菜单提交加入申请', icon: 'none', duration: 2500 })
+      } else if (joined.joined) {
+        uni.showToast({ title: `已加入${loaded.current.name}`, icon: 'success', duration: 1800 })
+      }
+      return { ...joined, alliance: loaded.current }
+    } catch (error) {
+      if (error && error.statusCode >= 400 && error.statusCode < 500 && error.statusCode !== 429) {
+        uni.removeStorageSync(PENDING_PAGE_JOIN_KEY)
+        uni.removeStorageSync(PENDING_PAGE_RETURN_KEY)
+      }
+      throw error
+    } finally {
+      pendingPageJoinPromise = null
+    }
+  })()
+  return pendingPageJoinPromise
+}
+
+export function restorePendingAllianceShareRoute() {
+  const pending = uni.getStorageSync(PENDING_PAGE_RETURN_KEY)
+  if (!pending || !PAGE_SHARE_ROUTES.has(String(pending.route || ''))) return false
+  uni.removeStorageSync(PENDING_PAGE_RETURN_KEY)
+  const url = pageShareReturnUrl(pending)
+  if (pending.route === 'pages/clan/clan' || pending.route === 'pages/war/war') {
+    const app = getApp()
+    if (app && app.globalData) app.globalData.pendingAllianceShareRoute = pending
+    uni.switchTab({ url: `/${pending.route}` })
+  } else {
+    uni.navigateTo({ url })
+  }
+  return true
+}
+
+export function consumePendingAllianceShareRoute(route) {
+  const app = getApp()
+  const pending = app && app.globalData ? app.globalData.pendingAllianceShareRoute : null
+  if (!pending || pending.route !== String(route || '').replace(/^\//, '')) return null
+  app.globalData.pendingAllianceShareRoute = null
+  return pending.options || {}
+}
+
 export async function acceptAllianceInvitation(token) {
   if (!tokenExists()) throw new Error('请先登录后接受邀请')
   const joined = await joinAllianceShare(token)
@@ -194,35 +293,5 @@ export async function acceptAllianceInvitation(token) {
 export function allianceQuery() {
   const id = getCurrentAllianceId()
   if (!id) return ''
-  const query = [`alliance_id=${encodeURIComponent(id)}`]
-  const cache = uni.getStorageSync(SHARE_TOKEN_CACHE_KEY) || {}
-  const item = cache[String(id)]
-  if (item && item.shareType === 'browse' && item.token && item.expiresAt && Date.parse(item.expiresAt) > Date.now()) {
-    query.push(`share_token=${encodeURIComponent(item.token)}`)
-  }
-  return query.join('&')
-}
-
-export function rememberAllianceShareToken(allianceId, token, expiresAt, shareType = '') {
-  if (!allianceId || !token || !expiresAt) return
-  const cache = uni.getStorageSync(SHARE_TOKEN_CACHE_KEY) || {}
-  cache[String(allianceId)] = { token, expiresAt, shareType }
-  uni.setStorageSync(SHARE_TOKEN_CACHE_KEY, cache)
-}
-
-export async function ensureBrowseShareToken(allianceId) {
-  if (!allianceId || !tokenExists()) return null
-  const cache = uni.getStorageSync(SHARE_TOKEN_CACHE_KEY) || {}
-  const existing = cache[String(allianceId)]
-  if (existing && existing.token && existing.shareType === 'browse' && Date.parse(existing.expiresAt) > Date.now()) {
-    return existing
-  }
-  const created = await createAllianceShare(allianceId, 7, 'browse')
-  cache[String(allianceId)] = {
-    token: created.token,
-    expiresAt: created.expires_at,
-    shareType: 'browse'
-  }
-  uni.setStorageSync(SHARE_TOKEN_CACHE_KEY, cache)
-  return cache[String(allianceId)]
+  return `alliance_id=${encodeURIComponent(id)}`
 }

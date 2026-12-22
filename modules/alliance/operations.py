@@ -1113,7 +1113,8 @@ def join_from_share(
         recent_row = _one(
             conn,
             """SELECT COUNT(*) AS recent_count FROM alliance_audit_events
-               WHERE actor_user_id=:user_id AND action='alliance_share_joined'
+               WHERE actor_user_id=:user_id
+                 AND action IN ('alliance_share_joined', 'alliance_page_share_joined')
                  AND created_at>=:since""",
             {"user_id": user["id"], "since": _iso(current - timedelta(days=1))},
         )
@@ -1178,6 +1179,164 @@ def join_from_share(
             timestamp=timestamp,
         )
     return {"alliance_id": alliance_id, "joined": joined, "role": "member"}
+
+
+@retry_postgres_deadlock
+def join_alliance_from_page_share(
+    conn,
+    openid: str,
+    alliance_id: int,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """Join an alliance from a page link, which carries only the alliance ID.
+
+    The operation is deliberately authenticated and never accepts a role or
+    member status from the caller. Reopening a shared page is idempotent and
+    makes that alliance the user's current alliance without changing an
+    existing active member's role.
+    """
+    current = _now(now)
+    timestamp = _iso(current)
+    selected_alliance_id = int(alliance_id)
+    if selected_alliance_id <= 0:
+        raise AllianceOperationError("联盟不存在", status_code=404)
+
+    with transaction_scope(conn, write=True):
+        user = _user(conn, openid)
+        user_id = int(user["id"])
+
+        # Serialize a user's cross-alliance joins on PostgreSQL so concurrent
+        # opens cannot race past the daily join limit. SQLite's BEGIN IMMEDIATE
+        # in transaction_scope already serializes writers.
+        dialect_name = getattr(getattr(conn, "dialect", None), "name", None)
+        if dialect_name and dialect_name != "sqlite":
+            execute_sql(
+                conn,
+                "SELECT id FROM wechat_users WHERE id=:user_id FOR UPDATE",
+                {"user_id": user_id},
+            )
+
+        alliance = _one(
+            conn,
+            "SELECT id, name FROM alliances WHERE id=:alliance_id AND status='active'",
+            {"alliance_id": selected_alliance_id},
+        )
+        if alliance is None:
+            raise AllianceOperationError("联盟不存在或已停用", status_code=404)
+
+        membership = _one(
+            conn,
+            """SELECT id, role, status FROM alliance_members
+               WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+            {"alliance_id": selected_alliance_id, "user_id": user_id},
+        )
+        if membership is not None and membership["status"] == "blocked":
+            raise AllianceOperationError("你已被该联盟封禁，无法通过分享加入", status_code=403)
+
+        joined = False
+        if membership is None:
+            recent_row = _one(
+                conn,
+                """SELECT COUNT(*) AS recent_count FROM alliance_audit_events
+                   WHERE actor_user_id=:user_id
+                     AND action IN ('alliance_share_joined', 'alliance_page_share_joined')
+                     AND created_at>=:since""",
+                {"user_id": user_id, "since": _iso(current - timedelta(days=1))},
+            )
+            if int(recent_row["recent_count"]) >= 20:
+                raise AllianceOperationError("加入联盟过于频繁，请稍后再试", status_code=429)
+            inserted = execute_sql(
+                conn,
+                """INSERT INTO alliance_members
+                   (alliance_id, user_id, role, status, joined_at, created_at, updated_at)
+                   VALUES (:alliance_id, :user_id, 'member', 'active',
+                           :joined_at, :created_at, :updated_at)
+                   ON CONFLICT(alliance_id, user_id) DO NOTHING""",
+                {
+                    "alliance_id": selected_alliance_id, "user_id": user_id,
+                    "joined_at": timestamp, "created_at": timestamp, "updated_at": timestamp,
+                },
+            )
+            joined = inserted.rowcount == 1
+            if not joined:
+                membership = _one(
+                    conn,
+                    """SELECT id, role, status FROM alliance_members
+                       WHERE alliance_id=:alliance_id AND user_id=:user_id""",
+                    {"alliance_id": selected_alliance_id, "user_id": user_id},
+                )
+
+        # A concurrent administrator action may have created or changed the
+        # unique membership row between the initial read and the insert.
+        if membership is not None and membership["status"] == "blocked":
+            raise AllianceOperationError("你已被该联盟封禁，无法通过分享加入", status_code=403)
+        needs_approval = membership is not None and membership["status"] == "removed"
+
+        if membership is not None and membership["status"] in {"left", "invited"}:
+            recent_row = _one(
+                conn,
+                """SELECT COUNT(*) AS recent_count FROM alliance_audit_events
+                   WHERE actor_user_id=:user_id
+                     AND action IN ('alliance_share_joined', 'alliance_page_share_joined')
+                     AND created_at>=:since""",
+                {"user_id": user_id, "since": _iso(current - timedelta(days=1))},
+            )
+            if int(recent_row["recent_count"]) >= 20:
+                raise AllianceOperationError("加入联盟过于频繁，请稍后再试", status_code=429)
+            restored = execute_sql(
+                conn,
+                """UPDATE alliance_members
+                   SET role='member', status='active', joined_at=:timestamp, updated_at=:timestamp
+                   WHERE id=:id AND status IN ('left', 'invited')""",
+                {"timestamp": timestamp, "id": membership["id"]},
+            )
+            joined = restored.rowcount == 1
+
+        if joined:
+            # A direct page share replaces the old pending approval flow for
+            # ordinary users; do not leave a stale pending request behind.
+            execute_sql(
+                conn,
+                """UPDATE alliance_join_requests SET status='cancelled', updated_at=:timestamp
+                   WHERE alliance_id=:alliance_id AND user_id=:user_id AND status='pending'""",
+                {"timestamp": timestamp, "alliance_id": selected_alliance_id, "user_id": user_id},
+            )
+
+        execute_sql(
+            conn,
+            "UPDATE alliance_visits SET is_default=0 WHERE user_id=:user_id",
+            {"user_id": user_id},
+        )
+        execute_sql(
+            conn,
+            """INSERT INTO alliance_visits
+               (alliance_id, user_id, is_default, is_hidden, hidden_at,
+                first_visited_at, last_visited_at)
+               VALUES (:alliance_id, :user_id, 1, 0, NULL, :timestamp, :timestamp)
+               ON CONFLICT(alliance_id, user_id) DO UPDATE SET
+                   is_default=1, is_hidden=0, hidden_at=NULL,
+                   last_visited_at=excluded.last_visited_at""",
+            {"alliance_id": selected_alliance_id, "user_id": user_id, "timestamp": timestamp},
+        )
+
+        if joined:
+            _alliance_audit(
+                conn, alliance_id=selected_alliance_id, actor_user_id=user_id,
+                action="alliance_page_share_joined", entity_type="alliance_member",
+                entity_id=user_id, details={"role": "member", "source": "page_share"},
+                timestamp=timestamp,
+            )
+
+    return {
+        "alliance_id": selected_alliance_id,
+        "alliance_name": alliance["name"],
+        "joined": joined,
+        "needs_approval": needs_approval,
+        "role": "member" if joined else (
+            "visitor" if needs_approval else (membership["role"] if membership else "member")
+        ),
+    }
 
 
 @retry_postgres_deadlock

@@ -10,10 +10,10 @@ from modules.alliance.operations import (
     add_managed_clan,
     archive_suspended_alliance,
     create_platform_alliance,
-    create_share_link,
     delete_browsing_history,
     grant_alliance_plan,
     join_from_share,
+    join_alliance_from_page_share,
     list_join_requests,
     leave_alliance,
     list_managed_clans,
@@ -57,11 +57,6 @@ from .deps import get_core_db
 
 
 router = APIRouter(prefix="/api")
-
-
-class ShareCreateInput(BaseModel):
-    expires_days: int = Field(default=30, ge=1, le=30)
-    share_type: str = "invite"
 
 
 class ShareTokenInput(BaseModel):
@@ -164,6 +159,19 @@ def join_alliance_share(
 ):
     try:
         return join_from_share(db.conn, user["openid"], payload.token)
+    except AllianceOperationError as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/alliances/{alliance_id}/join")
+def join_alliance_from_page_link(
+    alliance_id: int,
+    user: dict = Depends(require_user),
+    db: CoreDatabaseSession = Depends(get_core_db),
+):
+    """Authenticated page share: join as a regular member and select the alliance."""
+    try:
+        return join_alliance_from_page_share(db.conn, user["openid"], alliance_id)
     except AllianceOperationError as exc:
         raise _error(exc) from exc
 
@@ -323,20 +331,15 @@ def alliance_shares(
         raise _error(exc) from exc
 
 
-@router.post("/alliances/{alliance_id}/shares", status_code=201)
+@router.post("/alliances/{alliance_id}/shares")
 def create_alliance_share(
     alliance_id: int,
-    payload: ShareCreateInput,
     user: dict = Depends(require_user),
-    db: CoreDatabaseSession = Depends(get_core_db),
 ):
-    try:
-        return create_share_link(
-            db.conn, user["openid"], alliance_id,
-            share_type=payload.share_type, expires_days=payload.expires_days,
-        )
-    except AllianceOperationError as exc:
-        raise _error(exc) from exc
+    raise HTTPException(
+        status_code=410,
+        detail="联盟分享已改为直接分享页面；接收者登录后会自动加入，无需创建邀请令牌",
+    )
 
 
 @router.delete("/alliances/{alliance_id}/shares/{link_id}")

@@ -221,8 +221,19 @@ export default {
     this.period = (options && options.period) || ''
     this.activeView = options && options.view === 'overview' ? 'overview' : 'war-day'
     this.requestedRound = Number((options && options.round) || 0) || null
-    try { await activateSharedAlliance(options) } catch (e) { this.loadError = e.message || '联盟切换失败' }
-    this.shareReady = allianceQuery().indexOf('share_token=') >= 0
+    try {
+      const activation = await activateSharedAlliance(options)
+      if (activation && activation.pendingLogin) {
+        this.loadError = '登录并同意协议后会自动加入此联盟'
+        this.loading = false
+        return
+      }
+    } catch (e) {
+      this.loadError = e.message || '联盟切换失败'
+      this.loading = false
+      return
+    }
+    this.shareReady = Boolean(allianceQuery())
     this.shareReadyHandler = ready => { this.shareReady = Boolean(ready) }
     uni.$on(ALLIANCE_SHARE_READY_EVENT, this.shareReadyHandler)
     this.allianceChangeHandler = () => {

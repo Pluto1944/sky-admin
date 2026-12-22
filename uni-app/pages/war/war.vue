@@ -266,7 +266,7 @@ import TopBar from '@/components/TopBar.vue'
 import PageRefreshButton from '@/components/PageRefreshButton.vue'
 import CwlCheckIn from './check-in.vue'
 import { getCurrentWars, getWarHistory, getCwlLive } from '@/utils/api.js'
-import { ALLIANCE_CHANGED_EVENT, ALLIANCE_SHARE_READY_EVENT, activateSharedAlliance, allianceQuery, getCurrentAlliance, getCurrentAllianceId } from '@/utils/alliance.js'
+import { ALLIANCE_CHANGED_EVENT, ALLIANCE_SHARE_READY_EVENT, activateSharedAlliance, allianceQuery, consumePendingAllianceShareRoute, getCurrentAlliance, getCurrentAllianceId } from '@/utils/alliance.js'
 
 const CACHE_REFRESH_INTERVAL_MS = 60 * 1000
 const BUSINESS_TIMEZONE_OFFSET_MS = 8 * 60 * 60 * 1000
@@ -433,13 +433,17 @@ export default {
     }
   },
   async onLoad(options) {
+    let activation
     try {
-      await activateSharedAlliance(options)
+      activation = await activateSharedAlliance(options)
     } catch (e) {
+      this.loadError = e.message || '联盟切换失败'
+      this.loading = false
       uni.showToast({ title: e.message || '联盟切换失败', icon: 'none' })
+      return
     }
     this.currentAlliance = getCurrentAlliance()
-    this.shareReady = allianceQuery().indexOf('share_token=') >= 0
+    this.shareReady = Boolean(allianceQuery())
     this.shareReadyHandler = ready => { this.shareReady = Boolean(ready) }
     uni.$on(ALLIANCE_SHARE_READY_EVENT, this.shareReadyHandler)
     this.allianceChangeHandler = alliance => {
@@ -448,14 +452,12 @@ export default {
       this.resetForAlliance()
     }
     uni.$on(ALLIANCE_CHANGED_EVENT, this.allianceChangeHandler)
-    if (options && options.tab === 'league') this.activeTopTab = 'league'
-    else if (options && options.tab === 'check-in') this.activeTopTab = 'check-in'
-    if (options && options.check_in_view === 'arrival') this.checkInView = 'arrival'
-    if (options && options.view === 'history') {
-      this.warView = 'history'
-      try { this.selectedHistoryClanTag = decodeURIComponent(options.clan_tag || '') } catch (e) { this.selectedHistoryClanTag = options.clan_tag || '' }
+    if (activation && activation.pendingLogin) {
+      this.loadError = '登录并同意协议后会自动加入此联盟'
+      this.loading = false
+      return
     }
-    if (options && options.period) this.leaguePeriod = options.period
+    this.applyRouteOptions(options || {})
     this.contextReady = true
     if (this.activeTopTab === 'league') this.fetchCwlLive(this.leaguePeriod)
     else if (this.activeTopTab === 'check-in') this.$nextTick(() => { if (this.$refs.checkIn) this.$refs.checkIn.startTimers() })
@@ -464,6 +466,17 @@ export default {
     this.startTimers()
   },
   onShow() {
+    const pendingRoute = consumePendingAllianceShareRoute('pages/war/war')
+    if (pendingRoute) {
+      const currentId = getCurrentAllianceId()
+      if (currentId && Number(this.currentAlliance && this.currentAlliance.id) !== currentId) {
+        this.currentAlliance = getCurrentAlliance()
+        this.resetForAlliance()
+      }
+      this.loadError = ''
+      this.applyRouteOptions(pendingRoute)
+      this.contextReady = true
+    }
     if (!this.contextReady) return
     const returnTab = consumeReturnTopTab()
     if (['clan-war', 'league', 'check-in'].indexOf(returnTab) >= 0) this.activeTopTab = returnTab
@@ -508,6 +521,20 @@ export default {
     return { title: this.warView === 'history' ? `苍穹联赛助手｜${this.selectedHistoryClan ? this.selectedHistoryClan.clan_name : '历史部落战'}` : '苍穹联赛助手｜当前部落战', query: withAllianceQuery(this.warView === 'history' ? `view=history&clan_tag=${encodeURIComponent(this.selectedHistoryClanTag)}` : '') }
   },
   methods: {
+    applyRouteOptions(options) {
+      this.activeTopTab = 'clan-war'
+      this.warView = 'current'
+      this.selectedHistoryClanTag = ''
+      this.checkInView = 'attack'
+      if (options && options.tab === 'league') this.activeTopTab = 'league'
+      else if (options && options.tab === 'check-in') this.activeTopTab = 'check-in'
+      if (options && options.check_in_view === 'arrival') this.checkInView = 'arrival'
+      if (options && options.view === 'history') {
+        this.warView = 'history'
+        try { this.selectedHistoryClanTag = decodeURIComponent(options.clan_tag || '') } catch (e) { this.selectedHistoryClanTag = options.clan_tag || '' }
+      }
+      if (options && options.period) this.leaguePeriod = options.period
+    },
     async handleCurrentPullRefresh() {
       this.currentPullRefreshing = true
       try {

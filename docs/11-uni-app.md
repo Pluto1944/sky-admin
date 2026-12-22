@@ -36,8 +36,8 @@
   软移除部落。类型、别名和移除使用相互分隔的独立点击区，危险操作与普通编辑操作保持额外间距。
   普通成员不显示入口；免费套餐最多 1 个，付费套餐按后端配额，内部套餐保持只读。
 - M6～M9 新增管理员/首领可见的“管理联盟”和超级管理员可见的“超级管理”子页：联盟页展示认证状态、保留的人工
-  认证按钮、加入申请、邀请生成/撤销、OpenID 添加成员、成员角色/首领移交和有效付费部落增减。管理联盟首页只展示
-  待处理申请数、邀请记录数和有效成员数，完整申请历史、邀请历史及成员管理分别进入独立列表页，避免记录持续增长撑长首页。
+  认证按钮、被移除成员的加入申请、OpenID 添加成员、成员角色/首领移交和有效付费部落增减。管理联盟首页只展示
+  待处理申请数、成员数和部落数；新页面分享采用登录后自动加入，不再显示邀请生成或邀请历史列表。
   成员管理页支持通过 OpenID 添加并设置初始权限，也可按昵称、玩家标签、成员记录 ID 或权限搜索全部成员；超级管理首页
   只保留平台统计、创建联盟，以及“平台设置”“管理所有联盟”“联盟多认证管理”“审计日志”四个入口。平台设置页只维护免费联盟开放和同步队列；
   完整联盟列表在独立页面按名称或标识搜索并进入详情，多认证与平台审计也分别使用独立的可搜索列表页。平台联盟详情只保留摘要和
@@ -93,7 +93,6 @@ uni-app/
 │   │   ├── cwl-settings.vue   # 当前联盟月度联赛队伍配置
 │   │   ├── alliance-management.vue # 当前联盟统计与各管理功能入口
 │   │   ├── alliance-settings.vue # 联盟名称、套餐摘要、退出与删除
-│   │   ├── alliance-invitations.vue # 生成联盟邀请与邀请记录入口
 │   │   ├── alliance-list-management.vue # 我的联盟、浏览历史、退出与删除
 │   │   ├── clan-management.vue # 当前联盟部落增删、标签与顺序管理
 │   │   ├── platform-management.vue # 超级管理首页：概览、创建、搜索和联盟列表
@@ -197,7 +196,6 @@ uni-app/
 | `pages/settings/cwl-settings` | 当前联盟联赛设置 | 子页 | ❌ | 自定义顶栏 `< 返回` |
 | `pages/settings/alliance-management` | 当前联盟管理 | 子页 | ❌ | 自定义顶栏 `< 返回` |
 | `pages/settings/alliance-settings` | 当前联盟设置 | 子页 | ❌ | 自定义顶栏 `< 返回` |
-| `pages/settings/alliance-invitations` | 当前联盟邀请管理 | 子页 | ❌ | 自定义顶栏 `< 返回` |
 | `pages/settings/alliance-list-management` | 个人联盟列表管理 | 子页 | ❌ | 自定义顶栏 `< 返回` |
 | `pages/settings/clan-management` | 当前联盟部落管理 | 子页 | ❌ | 自定义顶栏 `< 返回` |
 | `pages/settings/platform-management` | 平台运营首页 | 子页 | ❌ | 自定义顶栏 `< 返回` |
@@ -335,13 +333,11 @@ TabBar「管理」页
 联赛设置页。当月没有任何联赛部落时，空状态改为“创建第一个联赛部落”；普通成员只看到
 联系管理员的提示。从设置页返回后必须重新读取当月联赛队伍，包括原列表为空的场景。
 
-“管理联盟”只对当前联盟的管理员和首领显示。首页与“超级管理”采用一致的总览入口模式：顶部集中
-显示部落、成员、待处理申请和有效邀请数量，下面以独立入口卡片进入联盟设置、管理部落、管理联赛部落、
-管理联盟成员、加入申请和邀请管理，不在首页内嵌持续增长的列表或操作表单。联盟设置页承载联盟名称、
-套餐摘要、退出和删除；邀请管理页承载邀请生成，并继续通过邀请记录子页查看状态、人数、有效期和撤销。
-管理员可批准申请、生成邀请并移除普通成员；只有首领可设置或取消管理员、移交首领、修改名称和删除联盟。
-普通成员在“管理联盟列表”中退出，不显示“管理联盟”入口。该调整只改变页面分层，原有接口、权限和
-业务规则保持不变。
+“管理联盟”只对当前联盟的管理员和首领显示。首页与“超级管理”采用一致的总览入口模式，展示部落、成员、
+待处理申请数量，下面以独立入口卡片进入联盟设置、管理部落、管理联赛部落、管理联盟成员和加入申请。
+联盟设置页承载联盟名称、套餐摘要、退出和删除。新页面分享不再生成令牌或邀请：接收者登录后自动以普通成员
+加入；加入申请入口保留给被移除成员等需要审核的情况。管理员可批准申请并移除普通成员；只有首领可设置或
+取消管理员、移交首领、修改名称和删除联盟。普通成员在“管理联盟列表”中退出，不显示“管理联盟”入口。
 
 “管理联盟”首页提供独立的“管理部落”入口；另一个入口仍为部落概览底部的
 “添加第一个部落 / 管理部落”。管理部落页承载部落增删、业务标签、排序、逐部落认证、
@@ -605,15 +601,15 @@ TabBar「管理」页
 | `getMyInfo()` | `GET /api/wechat/me` | ✅ |
 | `getMyAlliances()` | `GET /api/me/alliances` | ✅ |
 | `visitAlliance(id)` | `POST /api/me/alliances/{id}/visit` | ✅ |
-| `previewAllianceShare(token)` | `POST /api/alliance-shares/preview` | ❌ |
-| `openAllianceShare(token)` | `POST /api/alliance-shares/open` | ✅ |
-| `joinAllianceShare(token)` | `POST /api/alliance-shares/join` | ✅ |
+| `joinAllianceByPageShare(id)` | `POST /api/alliances/{id}/join` | ✅ |
+| `previewAllianceShare(token)` | `POST /api/alliance-shares/preview`（旧链接兼容） | ❌ |
+| `openAllianceShare(token)` | `POST /api/alliance-shares/open`（旧链接兼容） | ✅ |
+| `joinAllianceShare(token)` | `POST /api/alliance-shares/join`（旧邀请兼容） | ✅ |
 | `requestAllianceJoin(id)` | `POST /api/alliances/{id}/join-requests` | ✅ |
 | `getAllianceJoinRequests(id)` | `GET /api/alliances/{id}/join-requests` | ✅ 管理 |
 | `getAllianceVerification(id)` | `GET /api/alliances/{id}/verification` | ✅ |
 | `getAllianceManagedClans(id)` | `GET /api/alliances/{id}/managed-clans` | ✅ 管理 |
 | `add/update/reorder/removeAllianceManagedClan(...)` | `/api/alliances/{id}/managed-clans...` | ✅ 管理 |
-| `createAllianceShare(id)` | `POST /api/alliances/{id}/shares` | ✅ |
 | `getAllianceUserMembers(id)` | `GET /api/alliances/{id}/user-members` | ✅ 管理 |
 | `addAllianceUserMember(id, openid, role)` | `POST /api/alliances/{id}/user-members` | ✅ 管理 |
 | `getPlatformAlliances()` | `GET /api/platform/alliances` | ✅ 超级管理 |
@@ -627,14 +623,18 @@ TabBar「管理」页
 | `get/create/update/...AllianceCwlSeason(...)` | `/api/alliances/{id}/cwl/seasons...` | ✅ 当前联盟管理 |
 | `get/create/update/...PlatformAllianceCwlSeason(...)` | `/api/platform/alliances/{id}/cwl/seasons...` | ✅ 超级管理 |
 | `bindAccount(name, tag)` | `POST /api/wechat/bind` | ✅ |
-| `getMembers()` | `GET /api/alliances/{id}/members` | 成员、浏览历史或分享令牌 |
-| `getClanOverview()` | `GET /api/alliances/{id}/clans` | 成员、浏览历史或分享令牌 |
-| `getClanOverviewDetail(tag)` | `GET /api/alliances/{id}/clans/{clan_tag}` | 成员、浏览历史或分享令牌 |
-| `getCwlCheckIn()/getCwlAssembly()` | `GET /api/alliances/{id}/cwl/check-in` 或 `/cwl/assembly` | 成员、浏览历史或分享令牌 |
+| `getMembers()` | `GET /api/alliances/{id}/members` | 成员、浏览历史或旧分享令牌 |
+| `getClanOverview()` | `GET /api/alliances/{id}/clans` | 成员、浏览历史或旧分享令牌 |
+| `getClanOverviewDetail(tag)` | `GET /api/alliances/{id}/clans/{clan_tag}` | 成员、浏览历史或旧分享令牌 |
+| `getCwlCheckIn()/getCwlAssembly()` | `GET /api/alliances/{id}/cwl/check-in` 或 `/cwl/assembly` | 成员、浏览历史或旧分享令牌 |
 
 成员、部落概览/详情和当前战争始终使用 `/api/alliances/{alliance_id}/...`。未选择、未加入且没有
-通过有效分享打开任何联盟时，前端显示空状态，不再回退到苍穹公开旧接口。未登录分享访问通过
-`X-Alliance-Share` 请求头取得与普通成员相同的非管理字段，且不会自动触发微信登录。
+通过分享进入任何联盟时，前端显示空状态，不再回退到苍穹公开旧接口。方案 A 的新页面分享携带目标
+`alliance_id`：未登录用户先跳转管理中心，只有主动同意用户协议和隐私政策后才调用微信登录；登录成功后
+自动加入为普通成员，再回到原分享页（昵称和绑定流程可以跳过，不影响加入）。分享者的角色不会传递，
+加入不要求绑定 COC 账号。被封禁用户无法加入，被移除用户仅能浏览并需提交加入申请；已有管理员/首领
+身份的 active 成员重开分享时不降权。旧令牌链接仍走 `X-Alliance-Share` 兼容分支，未登录仅能读取旧链接
+允许的普通字段；新版本不会生成这类令牌。
 联赛数据、单队详情和战营联赛统计统一使用当前联盟范围接口，前端缓存必须按
 `alliance_id + period` 隔离。无月度配置显示“当前联盟本月暂无联赛队伍”，已配置但官方数据尚未可用时
 显示“本月已配置 N 支联赛队伍，等待官方联赛数据”。联赛点名仍仅对苍穹显示，非苍穹不挂载该组件。互刷页改走当前联盟范围接口，仅展示当前联盟中
@@ -656,10 +656,10 @@ TabBar「管理」页
   有效分享联盟。两种情况都广播 `alliance-changed`；
 - 部落概览、成员和详情缓存使用 `alliance_id` 作为键，战斗页切换时清空当前展示，并丢弃
   在旧联盟上下文中发出、切换后才返回的响应；
-- 普通页面分享携带短期 `browse` 类型 `share_token`，打开后只记录浏览历史，不自动加入。用户在
-  “管理联盟”页可生成 `invite` 类型邀请；接收者登录并在确认弹窗中主动接受后固定成为普通成员，
-  分享者的管理员/首领权限不会写进链接。未登录打开任意分享时先显示普通数据，申请或接受邀请时
-  才要求登录；
+- 新普通页面分享只携带联盟 ID 和页面导航参数；已登录用户打开后自动加入或切换至目标联盟，首次加入
+  固定为普通成员。未登录时先暂存原页面路由并跳转管理中心；同意协议、登录后自动完成加入并回到原页面。
+  被移除用户必须提交加入申请，封禁成员不能借分享恢复；active 管理员/首领维持既有角色。旧版本发出的
+  browse/invite 令牌链接仍由服务端兼容处理，新版本不再创建令牌。
 - Token 过期或退出登录时同步清理当前联盟 ID。冷启动和重新登录会重新校验联盟列表。
 
 ### 使用示例

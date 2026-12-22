@@ -49,7 +49,7 @@ PostgreSQL 连接建立时由 `shared/db/core.py` 为会话设置 `lock_timeout=
 | 联盟部落 | `alliance_clans` | `(alliance_id, clan_tag)` | 联盟订阅部落、业务标签、显示顺序和认证摘要 |
 | 联盟访问 | `alliance_visits` | `(alliance_id, user_id)` | 最近访问及默认联盟；访问记录本身不授予成员权限 |
 | 联盟审计 | `alliance_audit_events` | `id` / `event_key` | 联盟迁移及后续管理动作的幂等审计记录 |
-| 联盟分享 | `alliance_share_links` | `id` / `token_hash` | 只保存普通浏览或加入邀请令牌摘要、来源联盟、创建者、状态、次数和过期时间 |
+| 联盟分享 | `alliance_share_links` | `id` / `token_hash` | 仅保留旧版浏览/邀请链接的令牌摘要、来源联盟、创建者、状态、次数和过期时间；方案 A 新分享只传联盟 ID，不写此表 |
 | 联盟加入申请 | `alliance_join_requests` | `id` | 非成员申请加入、审核人、审核状态与时间；同一用户同一联盟最多一个待处理申请 |
 | 联盟权益 | `alliance_plan_grants` | `id` | 人工套餐开通、开始/到期、状态、操作人和备注 |
 | 平台管理员 | `platform_admins` | `user_id` | 平台后台授权；不改变用户在各联盟中的角色 |
@@ -90,9 +90,9 @@ CWL 配置作为范围与权限依据。公共 COC 事实仍按全局 Tag 保存
   若该 Tag 已被其他联盟认证，服务层必须拒绝并提示联系超级管理员；超级管理员可在平台人工认证接口中
   允许同一 Tag 同时被多个联盟认证，不自动撤销或改写原关系。平台后台将这些关系列为“多联盟认证”，
   可进入各联盟逐个撤销；数据库不再用全局唯一 trigger 限制 `verified` 关系；
-- `alliance_share_links.share_type` 区分 `browse / invite`，只存 SHA-256 摘要，原始令牌仅创建时返回；
-  普通分享只建立浏览历史，邀请经接收者确认后固定加入为 `member`。被移除用户需重新申请，`blocked`
-  用户不能依赖链接或申请恢复权限；
+- `alliance_share_links.share_type` 区分旧版 `browse / invite`，只存 SHA-256 摘要；原始令牌仅创建时返回。
+  当前方案 A 的新页面分享仅按联盟 ID 登录后加入普通成员，不创建令牌记录；表和旧接口只用于过渡期兼容，
+  被移除用户需重新申请，`blocked` 用户不能依赖链接或申请恢复成员权限；
 - `alliance_plan_grants` 与 `alliances.plan_code` 分工：前者记录人工权益生命周期，后者选择套餐模板。
   付费到期后先进入 7 天 `grace`；宽限期结束后 Planner 幂等标记原权益为 `expired`、联盟降为免费套餐，
   额外部落转为 `inactive`，但联盟关系、审计和公共事实不删除；

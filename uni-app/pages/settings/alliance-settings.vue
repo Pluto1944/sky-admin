@@ -28,7 +28,7 @@
         <view class="section-title">成员关系</view>
         <view class="card action-card">
           <template v-if="alliance.role !== 'leader'">
-            <text class="body">退出后将失去当前联盟访问权限，以后仍可通过新的有效邀请重新加入。</text>
+            <text class="body">退出后将失去当前联盟访问权限，以后可通过他人分享的联盟页面重新加入。</text>
             <button class="danger-btn" @tap="confirmLeave">退出当前联盟</button>
           </template>
           <template v-else-if="alliance.plan.code !== 'internal'">

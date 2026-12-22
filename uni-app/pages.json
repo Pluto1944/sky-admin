@@ -50,24 +50,10 @@
       }
     },
     {
-      "path": "pages/settings/alliance-invitations",
-      "style": {
-        "navigationStyle": "custom",
-        "navigationBarTitleText": "邀请管理"
-      }
-    },
-    {
       "path": "pages/settings/alliance-join-requests",
       "style": {
         "navigationStyle": "custom",
         "navigationBarTitleText": "加入申请"
-      }
-    },
-    {
-      "path": "pages/settings/alliance-invite-history",
-      "style": {
-        "navigationStyle": "custom",
-        "navigationBarTitleText": "邀请记录"
       }
     },
     {

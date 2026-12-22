@@ -18,6 +18,7 @@ from modules.alliance.operations import (
     free_registration_policy,
     grant_alliance_plan,
     join_from_share,
+    join_alliance_from_page_share,
     leave_alliance,
     list_managed_clans,
     list_alliance_members,
@@ -231,6 +232,120 @@ def test_share_join_has_no_total_membership_cap_but_keeps_daily_rate_limit(ops):
     second_share = create_share_link(db.conn, "other-owner", second_target_id, now=NOW)
     with pytest.raises(AllianceOperationError, match="过于频繁"):
         join_from_share(db.conn, "member", second_share["token"], now=NOW)
+
+
+def test_page_share_joins_as_member_and_is_idempotent_without_changing_existing_role(ops):
+    db, ids = ops
+    alliance_id = _alliance(db, ids["owner"], "page-share-a")
+
+    first = join_alliance_from_page_share(db.conn, "member", alliance_id, now=NOW)
+    assert first == {
+        "alliance_id": alliance_id,
+        "alliance_name": "page-share-a",
+        "joined": True,
+        "needs_approval": False,
+        "role": "member",
+    }
+    membership = db.conn.execute(
+        "SELECT role, status FROM alliance_members WHERE alliance_id=? AND user_id=?",
+        (alliance_id, ids["member"]),
+    ).fetchone()
+    assert tuple(membership) == ("member", "active")
+    visit = db.conn.execute(
+        "SELECT is_default, is_hidden FROM alliance_visits WHERE alliance_id=? AND user_id=?",
+        (alliance_id, ids["member"]),
+    ).fetchone()
+    assert tuple(visit) == (1, 0)
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM alliance_audit_events WHERE actor_user_id=? AND action='alliance_page_share_joined'",
+        (ids["member"],),
+    ).fetchone()[0] == 1
+
+    db.conn.execute(
+        "UPDATE alliance_members SET role='admin' WHERE alliance_id=? AND user_id=?",
+        (alliance_id, ids["member"]),
+    )
+    db.conn.commit()
+    second = join_alliance_from_page_share(db.conn, "member", alliance_id, now=NOW)
+    assert second["joined"] is False
+    assert second["role"] == "admin"
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM alliance_audit_events WHERE actor_user_id=? AND action='alliance_page_share_joined'",
+        (ids["member"],),
+    ).fetchone()[0] == 1
+
+
+def test_page_share_rejoins_left_members_but_removed_members_need_approval_and_blocked_members_fail(ops):
+    db, ids = ops
+    alliance_id = _alliance(db, ids["owner"], "page-share-statuses")
+
+    db.conn.execute(
+        "INSERT INTO alliance_members (alliance_id,user_id,role,status,created_at,updated_at) VALUES (?,?, 'admin','left',?,?)",
+        (alliance_id, ids["member"], NOW_TEXT, NOW_TEXT),
+    )
+    db.conn.commit()
+    rejoined = join_alliance_from_page_share(db.conn, "member", alliance_id, now=NOW)
+    assert rejoined["joined"] is True
+    assert rejoined["role"] == "member"
+    assert tuple(db.conn.execute(
+        "SELECT role,status FROM alliance_members WHERE alliance_id=? AND user_id=?",
+        (alliance_id, ids["member"]),
+    ).fetchone()) == ("member", "active")
+
+    db.conn.execute(
+        "INSERT INTO alliance_members (alliance_id,user_id,role,status,created_at,updated_at) VALUES (?,?, 'member','removed',?,?)",
+        (alliance_id, ids["other-owner"], NOW_TEXT, NOW_TEXT),
+    )
+    db.conn.commit()
+    removed = join_alliance_from_page_share(db.conn, "other-owner", alliance_id, now=NOW)
+    assert removed["joined"] is False
+    assert removed["needs_approval"] is True
+    assert removed["role"] == "visitor"
+    assert resolve_alliance_context(db.conn, "other-owner", alliance_id) is None
+    assert db.conn.execute(
+        "SELECT 1 FROM alliance_visits WHERE alliance_id=? AND user_id=?",
+        (alliance_id, ids["other-owner"]),
+    ).fetchone() is not None
+
+    db.conn.execute(
+        "INSERT INTO alliance_members (alliance_id,user_id,role,status,created_at,updated_at) VALUES (?,?, 'member','blocked',?,?)",
+        (alliance_id, ids["blocked"], NOW_TEXT, NOW_TEXT),
+    )
+    db.conn.commit()
+    with pytest.raises(AllianceOperationError, match="封禁") as error:
+        join_alliance_from_page_share(db.conn, "blocked", alliance_id, now=NOW)
+    assert error.value.status_code == 403
+    assert db.conn.execute(
+        "SELECT 1 FROM alliance_visits WHERE alliance_id=? AND user_id=?",
+        (alliance_id, ids["blocked"]),
+    ).fetchone() is None
+
+
+def test_page_share_requires_active_alliance_and_shares_daily_join_limit_with_legacy_links(ops):
+    db, ids = ops
+    first_alliance_id = _alliance(db, ids["owner"], "page-share-limit-1")
+    assert join_alliance_from_page_share(db.conn, "member", first_alliance_id, now=NOW)["joined"]
+
+    for index in range(19):
+        db.conn.execute(
+            """INSERT INTO alliance_audit_events
+               (alliance_id,actor_user_id,action,entity_type,entity_id,details_json,created_at)
+               VALUES (?,?,'alliance_page_share_joined','alliance_member',?,'{}',?)""",
+            (first_alliance_id, ids["member"], f"prior-{index}", NOW_TEXT),
+        )
+    db.conn.commit()
+    legacy_target = _alliance(db, ids["other-owner"], "page-share-limit-legacy")
+    legacy_share = create_share_link(db.conn, "other-owner", legacy_target, now=NOW)
+    with pytest.raises(AllianceOperationError, match="过于频繁") as error:
+        join_from_share(db.conn, "member", legacy_share["token"], now=NOW)
+    assert error.value.status_code == 429
+
+    inactive = _alliance(db, ids["operator"], "page-share-inactive")
+    db.conn.execute("UPDATE alliances SET status='suspended' WHERE id=?", (inactive,))
+    db.conn.commit()
+    with pytest.raises(AllianceOperationError, match="已停用") as error:
+        join_alliance_from_page_share(db.conn, "other-owner", inactive, now=NOW)
+    assert error.value.status_code == 404
 
 
 def test_expired_share_cannot_join(ops):

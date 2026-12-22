@@ -113,8 +113,19 @@ export default {
   async onLoad(options) {
     try { this.clanTag = decodeURIComponent((options && options.clan_tag) || '') } catch (e) { this.clanTag = (options && options.clan_tag) || '' }
     try { this.warKey = decodeURIComponent((options && options.war_key) || '') } catch (e) { this.warKey = (options && options.war_key) || '' }
-    try { await activateSharedAlliance(options) } catch (e) { this.loadError = e.message || '联盟切换失败' }
-    this.shareReady = allianceQuery().indexOf('share_token=') >= 0
+    try {
+      const activation = await activateSharedAlliance(options)
+      if (activation && activation.pendingLogin) {
+        this.loadError = '登录并同意协议后会自动加入此联盟'
+        this.loading = false
+        return
+      }
+    } catch (e) {
+      this.loadError = e.message || '联盟切换失败'
+      this.loading = false
+      return
+    }
+    this.shareReady = Boolean(allianceQuery())
     this.shareReadyHandler = ready => { this.shareReady = Boolean(ready) }
     uni.$on(ALLIANCE_SHARE_READY_EVENT, this.shareReadyHandler)
     this.allianceChangeHandler = () => {

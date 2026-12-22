@@ -94,7 +94,9 @@ function request(url, method = 'GET', data = {}, needAuth = false) {
           reject(new Error('登录已过期，请重新登录'))
         } else {
           const msg = res.data && res.data.detail ? res.data.detail : '请求失败'
-          reject(new Error(msg))
+          const error = new Error(msg)
+          error.statusCode = res.statusCode
+          reject(error)
         }
       },
       fail: (err) => {
@@ -435,21 +437,6 @@ export function requestAlliancePageRefresh(allianceId, clanTag, resourceTypes, p
   )
 }
 
-export function createAllianceShare(allianceId, expiresDays = 30, shareType = 'invite') {
-  return request(`/api/alliances/${encodeURIComponent(allianceId)}/shares`, 'POST', {
-    expires_days: expiresDays,
-    share_type: shareType
-  }, true)
-}
-
-export function getAllianceShares(allianceId) {
-  return request(`/api/alliances/${encodeURIComponent(allianceId)}/shares`, 'GET', {}, true)
-}
-
-export function revokeAllianceShare(allianceId, linkId) {
-  return request(`/api/alliances/${encodeURIComponent(allianceId)}/shares/${encodeURIComponent(linkId)}`, 'DELETE', {}, true)
-}
-
 export function previewAllianceShare(token) {
   return request('/api/alliance-shares/preview', 'POST', { token })
 }
@@ -460,6 +447,10 @@ export function joinAllianceShare(token) {
 
 export function openAllianceShare(token) {
   return request('/api/alliance-shares/open', 'POST', { token }, true)
+}
+
+export function joinAllianceByPageShare(allianceId) {
+  return request(`/api/alliances/${encodeURIComponent(allianceId)}/join`, 'POST', {}, true)
 }
 
 export function requestAllianceJoin(allianceId) {

@@ -50,6 +50,7 @@
 
 <script>
 import { updateWechatProfile } from '@/utils/api.js'
+import { restorePendingAllianceShareRoute } from '@/utils/alliance.js'
 
 export default {
   data() {
@@ -295,6 +296,7 @@ export default {
         uni.redirectTo({ url: '/pages/bind/bind' })
       } else {
         uni.switchTab({ url: '/pages/settings/settings' })
+        setTimeout(() => restorePendingAllianceShareRoute(), 350)
       }
     }
   }

@@ -13,10 +13,9 @@
             <text class="summary-role">{{ alliance.role_label || roleLabel(alliance.role) }}</text>
           </view>
           <view class="metrics">
-            <view class="metric"><text class="metric-value">{{ alliance.clan_count || 0 }}</text><text class="metric-label">部落</text></view>
             <view class="metric"><text class="metric-value">{{ activeMemberCount }}</text><text class="metric-label">成员</text></view>
             <view class="metric"><text class="metric-value">{{ pendingRequestCount }}</text><text class="metric-label">待申请</text></view>
-            <view class="metric"><text class="metric-value">{{ activeInviteCount }}</text><text class="metric-label">有效邀请</text></view>
+            <view class="metric"><text class="metric-value">{{ alliance.clan_count || 0 }}</text><text class="metric-label">部落</text></view>
           </view>
         </view>
 
@@ -50,11 +49,6 @@
           <text :class="['entry-count', { attention: pendingRequestCount > 0 }]">{{ pendingRequestCount }} 条</text><text class="arrow">›</text>
         </view>
 
-        <view class="entry-card" @tap="openInvitations">
-          <view class="entry-icon icon-invite">邀</view>
-          <view class="grow"><text class="entry-name">邀请管理</text><text class="entry-sub">生成联盟邀请并查看邀请记录</text></view>
-          <text class="entry-count">{{ activeInviteCount }} 有效</text><text class="arrow">›</text>
-        </view>
       </template>
       <view v-else class="state">请先创建或加入联盟</view>
       <view class="bottom-space"></view>
@@ -64,18 +58,17 @@
 
 <script>
 import TopBar from '@/components/TopBar.vue'
-import { getAllianceJoinRequests, getAllianceShares, getAllianceUserMembers } from '@/utils/api.js'
+import { getAllianceJoinRequests, getAllianceUserMembers } from '@/utils/api.js'
 import { getCurrentAlliance, loadAllianceContext } from '@/utils/alliance.js'
 
 export default {
   components: { TopBar },
   data() {
-    return { loading: true, alliance: null, members: [], joinRequests: [], shareLinks: [] }
+    return { loading: true, alliance: null, members: [], joinRequests: [] }
   },
   computed: {
     activeMemberCount() { return this.members.filter(item => item.status === 'active').length },
     pendingRequestCount() { return this.joinRequests.filter(item => item.status === 'pending').length },
-    activeInviteCount() { return this.shareLinks.filter(item => item.status === 'active').length }
   },
   async onShow() { await this.loadData() },
   methods: {
@@ -84,7 +77,6 @@ export default {
     openCwlSettings() { uni.navigateTo({ url: '/pages/settings/cwl-settings' }) },
     openMemberManagement() { uni.navigateTo({ url: '/pages/settings/alliance-members' }) },
     openJoinRequests() { uni.navigateTo({ url: '/pages/settings/alliance-join-requests' }) },
-    openInvitations() { uni.navigateTo({ url: '/pages/settings/alliance-invitations' }) },
     async loadData() {
       this.loading = true
       try {
@@ -97,13 +89,11 @@ export default {
           return
         }
         const results = await Promise.all([
-          getAllianceShares(this.alliance.id),
           getAllianceUserMembers(this.alliance.id),
           getAllianceJoinRequests(this.alliance.id)
         ])
-        this.shareLinks = results[0].links || []
-        this.members = results[1].members || []
-        this.joinRequests = results[2].requests || []
+        this.members = results[0].members || []
+        this.joinRequests = results[1].requests || []
       } catch (err) {
         uni.showToast({ title: err.message || '加载失败', icon: 'none' })
       } finally { this.loading = false }
@@ -122,10 +112,10 @@ export default {
 .summary-card { overflow: hidden; }.summary-head { padding: 24rpx; display: flex; align-items: center; }.grow { flex: 1; min-width: 0; }
 .summary-name, .summary-plan, .entry-name, .entry-sub, .metric-value, .metric-label { display: block; }
 .summary-name { color: #f2f3f8; font-size: 31rpx; font-weight: 700; }.summary-plan { margin-top: 8rpx; color: #737d92; font-size: 21rpx; }.summary-role { margin-left: 16rpx; color: #68a8e9; font-size: 22rpx; }
-.metrics { display: flex; border-top: 1rpx solid #292945; }.metric { width: 25%; padding: 18rpx 4rpx; box-sizing: border-box; text-align: center; border-right: 1rpx solid #292945; }.metric:last-child { border-right: 0; }.metric-value { color: #e8ebf3; font-size: 27rpx; font-weight: 700; }.metric-label { margin-top: 5rpx; color: #747e94; font-size: 19rpx; }
+.metrics { display: flex; border-top: 1rpx solid #292945; }.metric { width: 33.333%; padding: 18rpx 4rpx; box-sizing: border-box; text-align: center; border-right: 1rpx solid #292945; }.metric:last-child { border-right: 0; }.metric-value { color: #e8ebf3; font-size: 27rpx; font-weight: 700; }.metric-label { margin-top: 5rpx; color: #747e94; font-size: 19rpx; }
 .entry-card { min-height: 116rpx; margin-top: 16rpx; padding: 16rpx 20rpx; box-sizing: border-box; display: flex; align-items: center; }
 .entry-icon { width: 58rpx; height: 58rpx; margin-right: 18rpx; display: flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 13rpx; font-size: 23rpx; font-weight: 700; }
-.icon-settings { color: #73afe7; background: #20304d; }.icon-clan { color: #91b4d4; background: #243044; }.icon-cwl { color: #d4aa67; background: #332d38; }.icon-members { color: #72b6aa; background: #243936; }.icon-request { color: #c9a06d; background: #352f35; }.icon-invite { color: #ad9edb; background: #302d45; }
+.icon-settings { color: #73afe7; background: #20304d; }.icon-clan { color: #91b4d4; background: #243044; }.icon-cwl { color: #d4aa67; background: #332d38; }.icon-members { color: #72b6aa; background: #243936; }.icon-request { color: #c9a06d; background: #352f35; }
 .entry-name { color: #e8ebf3; font-size: 26rpx; font-weight: 600; }.entry-sub { margin-top: 7rpx; color: #778198; font-size: 21rpx; line-height: 1.5; }
 .entry-count { margin-left: 12rpx; color: #7e89a1; font-size: 20rpx; white-space: nowrap; }.entry-count.attention { color: #d2a666; }.arrow { margin-left: 12rpx; color: #606b83; font-size: 36rpx; }.bottom-space { height: 80rpx; }
 </style>
