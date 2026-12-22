@@ -1,0 +1,9 @@
+{
+  "state_dir": "./farm-workflow-state",
+  "cfa_home_url": "https://cfa.example.invalid/",
+  "camp_order": ["#EXAMPLE1", "#EXAMPLE2", "#EXAMPLE3", "#EXAMPLE4", "#EXAMPLE5", "#EXAMPLE6", "#EXAMPLE7", "#EXAMPLE8"],
+  "bzlm_tag": "#EXAMPLE9",
+  "ssh_target": "sky-admin-example",
+  "server_repo": "/path/to/sky-admin",
+  "postgres_database": "sky_admin"
+}
