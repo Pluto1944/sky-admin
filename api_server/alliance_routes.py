@@ -861,6 +861,14 @@ def alliance_farm_sessions(
         limit=limit,
         offset=offset,
     )
+    # Match outcomes and the date of the round are ordinary alliance-visible
+    # data; precise start times stay inside the separately authenticated farm
+    # system.
+    for item in result["rounds"]:
+        item.pop("round_time", None)
+    for item in result["items"]:
+        item.pop("round_time", None)
+        item.pop("actual_start_at", None)
     result["alliance_id"] = alliance_id
     return result
 

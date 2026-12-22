@@ -413,6 +413,7 @@ GET  /api/farm-system/admin/clan-sync-requests/{clan_tag}
 PATCH /api/farm-system/admin/clans/{clan_tag}
 POST /api/farm-system/admin/clans/{clan_tag}/transfer
 GET  /api/farm-system/dashboard
+GET  /api/farm-system/external-schedules
 POST /api/farm-system/admin/rounds
 PATCH /api/farm-system/admin/rounds/{round_id}
 GET  /api/farm-system/admin/rounds/{round_id}/results
@@ -427,6 +428,12 @@ POST /api/farm-system/creator/matches/{match_id}/reopen
 POST /api/farm-system/creator/rounds/{round_id}/cancel
 POST /api/farm-system/creator/accounts/{account_id}/reset-password
 ```
+
+`GET /api/farm-system/external-schedules` 受 `FARM_SYSTEM_ENABLED` 开关保护，并要求独立互刷账号 JWT
+以及 `creator` / `admin` 角色。响应包含 CFA 与不战各轮开战时间、`next_schedule`（晚于当前时刻的最早排期）
+和 `next_round_key`；没有未来排期时 `next_schedule` 为 `null`。该接口用于自建互刷系统登录后直接查看开战时间页。小程序入口不依赖微信登录或联盟角色，但时间数据仍由本接口按互刷系统角色鉴权。
+联盟普通场次接口 `GET /api/alliances/{alliance_id}/farm-sessions` 仅返回轮次日期，不返回 `round_time` 或
+`actual_start_at`，因此普通成员和分享访客不能通过该接口取得具体时分。
 
 部落详情接口不在 HTTP 请求路径直连 COC API。基本资料读取 `clan_profile_cache`；当前普通部落战
 优先读取 `current_war_cache`，动态添加且尚未进入常规战争同步的部落回退到本轮最近一次登记保存的

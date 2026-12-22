@@ -81,7 +81,7 @@
                   <view class="clan-farm-session-detail-line"><text>匹配类型</text><text>{{ session.match_category_label }} · {{ outcomeLabel(session.outcome) }}</text></view>
                   <view class="clan-farm-session-detail-line"><text>登记来源</text><text>{{ sourceLabel(session.source) }} · {{ session.source_round }}</text></view>
                   <view class="clan-farm-session-detail-line"><text>赛程轮次</text><text>{{ session.round_key || '-' }}</text></view>
-                  <view class="clan-farm-session-detail-line"><text>开战时间</text><text>{{ formatTime(session.round_time) || '未记录' }}</text></view>
+                  <view class="clan-farm-session-detail-line"><text>开战日期</text><text>{{ session.round_date || sessionRoundDate(session.round_key) || '未记录' }}</text></view>
                   <view class="clan-farm-session-detail-line"><text>登记时间</text><text>{{ formatTime(session.registered_at) || '未记录' }}</text></view>
                 </view>
               </view>

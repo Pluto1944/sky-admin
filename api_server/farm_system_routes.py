@@ -15,7 +15,10 @@ from modules.farm_system.management import (
     FarmPermissionError,
 )
 from modules.farm_system.monitoring import FarmMonitoringService
-from modules.farm_system.external_results import list_external_results
+from modules.farm_system.external_results import (
+    list_external_results,
+    list_external_round_schedules,
+)
 from modules.farm_system.clan_sync import FarmClanSyncService
 from modules.farm_system.operations import (
     CreatorPermissionError,
@@ -464,6 +467,15 @@ def admin_external_matches(
         db.conn, round_key=round_key, source=source, include_adjustments=include_adjustments,
         limit=limit, offset=offset,
     )
+
+
+@router.get("/external-schedules", dependencies=[Depends(require_farm_system_enabled)])
+def external_schedules(
+    account: dict = Depends(require_farm_manager),
+    db: CoreDatabaseSession = Depends(get_core_db),
+):
+    """Show exact CFA/BZLM start times only to logged-in farm managers."""
+    return list_external_round_schedules(db.conn)
 
 
 @router.get("/admin/monitor/overview", dependencies=[Depends(require_farm_system_enabled)])

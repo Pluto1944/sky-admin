@@ -2,8 +2,8 @@
   <view class="farm-login-page">
     <view class="login-hero">
       <view class="login-mark">互</view>
-      <text class="login-title">互刷联盟系统</text>
-      <text class="login-subtitle">使用管理员分配的独立账号登录</text>
+      <text class="login-title">自建互刷系统</text>
+      <text class="login-subtitle">使用管理员账号登录，查看 CFA 与不战开战时间</text>
     </view>
 
     <view class="login-card">
@@ -31,7 +31,7 @@ export default {
   onShow() {
     if (!uni.getStorageSync('farm_token')) return
     getFarmMe().then(() => {
-      uni.redirectTo({ url: '/pages/farm/home' })
+      uni.redirectTo({ url: '/pages/farm/schedules' })
     }).catch(() => {})
   },
   methods: {
@@ -48,7 +48,7 @@ export default {
         uni.setStorageSync('farm_token', result.token)
         uni.setStorageSync('farm_account', result.account)
         this.password = ''
-        uni.redirectTo({ url: '/pages/farm/home' })
+        uni.redirectTo({ url: '/pages/farm/schedules' })
       } catch (e) {
         uni.showModal({ title: '登录失败', content: e.message || '请稍后重试', showCancel: false })
       } finally {

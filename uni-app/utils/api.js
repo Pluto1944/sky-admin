@@ -674,6 +674,11 @@ export function getFarmSessions(options = {}) {
   return request(`${scoped}${query ? `?${query}` : ''}`, 'GET', {}, true)
 }
 
+/** 使用独立互刷管理员账号获取 CFA 与不战开战时间。 */
+export function getFarmExternalSchedules() {
+  return farmRequest('/api/farm-system/external-schedules')
+}
+
 /** 获取全部自有部落的当前战争摘要。 */
 export function getCurrentWars() {
   const scoped = scopedPath('/wars/current')

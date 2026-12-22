@@ -702,9 +702,10 @@ def test_farm_sessions_are_visible_to_regular_alliance_members_and_scoped(db):
     assert current_round["items"] == []
     assert current_round["rounds"][0] == {
         "round_key": "GLOBAL20261221",
-        "round_time": "2026-12-21T18:05:00+08:00",
+        "round_date": "2026-12-21",
         "total": 0,
     }
+    assert "round_time" not in current_round["rounds"][0]
 
     latest_registered_round = alliance_routes.alliance_farm_sessions(
         alliance_id, limit=2, offset=0, round_key="GLOBAL20261220",
@@ -712,6 +713,9 @@ def test_farm_sessions_are_visible_to_regular_alliance_members_and_scoped(db):
     )
     assert latest_registered_round["total"] == 1
     assert latest_registered_round["items"][0]["match_category_label"] == "内部"
+    assert latest_registered_round["items"][0]["round_date"] == "2026-12-20"
+    assert "round_time" not in latest_registered_round["items"][0]
+    assert "actual_start_at" not in latest_registered_round["items"][0]
     assert [(item["clan_tag"], item["outcome"]) for item in latest_registered_round["items"]] == [
         ("#FARM1", "win"),
     ]

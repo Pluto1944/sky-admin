@@ -1,16 +1,18 @@
 from copy import deepcopy
+from datetime import datetime
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
 from api_server.deps import get_core_db
 from api_server.farm_system_auth import require_farm_account
-from api_server.farm_system_routes import router
+from api_server.farm_system_routes import require_farm_manager, router, external_schedules
 from modules.farm_system.external_results import (
     import_external_results,
     list_external_results,
     list_external_results_for_clans,
+    list_external_round_schedules,
 )
 from shared.db.core import CoreDatabase
 from shared.db.farm_external_schema import FARM_EXTERNAL_DDL, FARM_EXTERNAL_ROUND_DDL
@@ -96,6 +98,88 @@ def test_round_schedule_can_precede_results_and_retries_are_ordered(db):
     ] == revised["round_time"]
 
 
+def test_external_round_schedules_group_cfa_and_bzl_round_times(db):
+    cfa_time = "2026-12-22T18:05:00+08:00"
+    bzl_time = "2026-12-22T19:00:00+08:00"
+    import_external_results(db.conn, {
+        "version": 1,
+        "matches": [
+            make_match(
+                source_round="GLOBAL20261222", round_key="GLOBAL20261222",
+                round_time=cfa_time,
+            ),
+            make_match(
+                source="BZLM", source_round="1883", round_key="GLOBAL20261222",
+                round_time=bzl_time,
+            ),
+        ],
+        "rounds": [
+            {
+                "round_key": "GLOBAL20261222",
+                "round_time": cfa_time,
+                "observed_at": "2026-12-22T08:00:00+00:00",
+            },
+            {
+                "round_key": "GLOBAL20261223",
+                "round_time": "2026-12-23T18:05:00+08:00",
+                "observed_at": "2026-12-22T09:00:00+00:00",
+            },
+        ],
+    })
+
+    result = list_external_round_schedules(
+        db.conn, now=datetime.fromisoformat("2026-12-22T17:00:00+08:00"),
+    )
+
+    assert result["current_round_key"] == "GLOBAL20261223"
+    assert result["next_round_key"] == "GLOBAL20261222"
+    assert result["next_schedule"] == {
+        "round_key": "GLOBAL20261222",
+        "source": "CFA",
+        "source_round": "GLOBAL20261222",
+        "round_time": cfa_time,
+    }
+    assert result["rounds"][0]["round_key"] == "GLOBAL20261223"
+    next_round = next(item for item in result["rounds"] if item["round_key"] == "GLOBAL20261222")
+    assert next_round["sources"] == {
+        "CFA": [{"source_round": "GLOBAL20261222", "round_time": cfa_time}],
+        "BZLM": [{"source_round": "1883", "round_time": bzl_time}],
+    }
+
+
+def test_external_round_schedules_do_not_infer_missing_bzl_time(db):
+    import_external_results(db.conn, {
+        "version": 1,
+        "matches": [make_match(source="BZLM", source_round="1883")],
+    })
+
+    result = list_external_round_schedules(db.conn)
+
+    assert result["rounds"][0]["sources"]["BZLM"] == [
+        {"source_round": "1883", "round_time": None},
+    ]
+    assert result["next_schedule"] is None
+
+
+def test_external_schedules_require_a_logged_in_farm_manager(db):
+    with pytest.raises(HTTPException) as error:
+        require_farm_manager({"role": "member"})
+    assert error.value.status_code == 403
+
+    import_external_results(db.conn, {
+        "version": 1,
+        "matches": [],
+        "rounds": [{
+            "round_key": "GLOBAL20261223",
+            "round_time": "2026-12-23T18:05:00+08:00",
+            "observed_at": "2026-12-22T08:00:00+00:00",
+        }],
+    })
+    response = external_schedules(account={"role": "admin"}, db=db)
+
+    assert response["rounds"][0]["sources"]["CFA"][0]["round_time"] == "2026-12-23T18:05:00+08:00"
+
+
 def test_list_external_results_for_clans_accepts_sqlalchemy_rows():
     database = CoreDatabase("sqlite+pysqlite:///:memory:")
     try:
@@ -113,6 +197,7 @@ def test_list_external_results_for_clans_accepts_sqlalchemy_rows():
         assert result["current_round_key"] == "GLOBAL20261220"
         assert result["rounds"] == [{
             "round_key": "GLOBAL20261220",
+            "round_date": "2026-12-20",
             "round_time": None,
             "total": 1,
         }]

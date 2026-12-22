@@ -43,6 +43,24 @@ def _round_key(value: str) -> str:
     return value
 
 
+def _round_date(round_key: str | None, round_time: str | None = None) -> str | None:
+    """Return a date-only value for alliance-visible results."""
+    if round_key and re.fullmatch(r"GLOBAL[0-9]{8}", str(round_key)):
+        value = str(round_key)[6:]
+        try:
+            return date.fromisoformat(
+                f"{value[:4]}-{value[4:6]}-{value[6:8]}"
+            ).isoformat()
+        except ValueError:
+            pass
+    if round_time:
+        try:
+            return datetime.fromisoformat(str(round_time).replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            return None
+    return None
+
+
 def _timestamp(value: str | None) -> str | None:
     if value is None:
         return None
@@ -235,6 +253,7 @@ def list_external_results_for_clans(
         row = row_to_dict(raw_row) or {}
         rounds_by_key[row["round_key"]] = {
             "round_key": row["round_key"],
+            "round_date": _round_date(row["round_key"], row["round_time"]),
             "round_time": row["round_time"],
             "total": int(row["total"]),
         }
@@ -250,6 +269,7 @@ def list_external_results_for_clans(
         scheduled_key = latest_schedule["round_key"]
         rounds_by_key.setdefault(scheduled_key, {
             "round_key": scheduled_key,
+            "round_date": _round_date(scheduled_key, latest_schedule["round_time"]),
             "round_time": latest_schedule["round_time"],
             "total": 0,
         })
@@ -316,6 +336,7 @@ def list_external_results_for_clans(
             "source": record["source"],
             "source_round": record["source_round"],
             "round_key": record["round_key"],
+            "round_date": _round_date(record["round_key"], record["round_time"]),
             "round_time": record["round_time"],
             "actual_start_at": record["actual_start_at"],
             "registered_at": record["registered_at"],
@@ -330,4 +351,109 @@ def list_external_results_for_clans(
         "rounds": rounds,
         "current_round_key": current_round_key,
         "selected_round_key": selected_round_key,
+    }
+
+
+def list_external_round_schedules(conn, *, limit=100, now: datetime | None = None) -> dict:
+    """List CFA and BZLM schedule times grouped by the shared report round.
+
+    CFA's separately observed schedule table is authoritative when available.
+    BZLM has no equivalent schedule table, so its round time is shown only when
+    imported match facts include one. Missing times are deliberately not inferred.
+    """
+    rounds_by_key = {}
+
+    def ensure_round(round_key):
+        return rounds_by_key.setdefault(round_key, {
+            "round_key": round_key,
+            "sources": {"CFA": [], "BZLM": []},
+        })
+
+    schedule_rows = execute_sql(
+        conn,
+        """SELECT round_key, round_time FROM farm_external_rounds
+           ORDER BY round_key DESC""",
+    ).fetchall()
+    cfa_round_keys = set()
+    for raw_row in schedule_rows:
+        row = row_to_dict(raw_row) or {}
+        round_key = row["round_key"]
+        cfa_round_keys.add(round_key)
+        ensure_round(round_key)["sources"]["CFA"] = [{
+            "source_round": round_key,
+            "round_time": row["round_time"],
+        }]
+
+    match_rows = execute_sql(
+        conn,
+        """SELECT source, source_round, round_key, MAX(round_time) AS round_time
+           FROM farm_external_matches
+           WHERE source IN ('CFA', 'BZLM') AND record_kind = 'match'
+           GROUP BY source, source_round, round_key
+           ORDER BY round_key DESC, source, source_round""",
+    ).fetchall()
+    for raw_row in match_rows:
+        row = row_to_dict(raw_row) or {}
+        source = row["source"]
+        round_key = row["round_key"]
+        # A schedule announced by CFA is newer and more authoritative than a
+        # time copied onto an individual result row.
+        if source == "CFA" and round_key in cfa_round_keys:
+            continue
+        ensure_round(round_key)["sources"][source].append({
+            "source_round": row["source_round"],
+            "round_time": row["round_time"],
+        })
+
+    upcoming = []
+    reference_time = now or datetime.now(timezone.utc)
+    if reference_time.utcoffset() is None:
+        raise ValueError("current time must include a timezone")
+    for round_item in rounds_by_key.values():
+        for source, schedules in round_item["sources"].items():
+            for schedule in schedules:
+                value = schedule.get("round_time")
+                if not value:
+                    continue
+                try:
+                    start_time = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if start_time.utcoffset() is not None and start_time > reference_time:
+                    upcoming.append((
+                        start_time.astimezone(timezone.utc),
+                        round_item["round_key"],
+                        source,
+                        str(schedule["source_round"]),
+                        schedule,
+                    ))
+
+    next_schedule = None
+    if upcoming:
+        _, round_key, source, _, schedule = min(
+            upcoming, key=lambda item: (item[0], item[1], item[2], item[3]),
+        )
+        next_schedule = {
+            "round_key": round_key,
+            "source": source,
+            "source_round": schedule["source_round"],
+            "round_time": schedule["round_time"],
+        }
+
+    ordered = [rounds_by_key[key] for key in sorted(rounds_by_key, reverse=True)]
+    latest_round_key = ordered[0]["round_key"] if ordered else None
+    round_limit = max(1, int(limit))
+    ordered = ordered[:round_limit]
+    if next_schedule and not any(
+        item["round_key"] == next_schedule["round_key"] for item in ordered
+    ):
+        next_round = rounds_by_key.get(next_schedule["round_key"])
+        if next_round is not None:
+            ordered = ordered[:max(0, round_limit - 1)] + [next_round]
+            ordered.sort(key=lambda item: item["round_key"], reverse=True)
+    return {
+        "rounds": ordered,
+        "current_round_key": latest_round_key,
+        "next_round_key": next_schedule["round_key"] if next_schedule else None,
+        "next_schedule": next_schedule,
     }
