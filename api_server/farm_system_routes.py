@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 
@@ -14,6 +15,7 @@ from modules.farm_system.management import (
     FarmPermissionError,
 )
 from modules.farm_system.monitoring import FarmMonitoringService
+from modules.farm_system.external_results import list_external_results
 from modules.farm_system.clan_sync import FarmClanSyncService
 from modules.farm_system.operations import (
     CreatorPermissionError,
@@ -446,6 +448,22 @@ def admin_round_results(
         return FarmRoundService(db).results(account, round_id)
     except (ValueError, LookupError, FarmPermissionError) as exc:
         raise _management_error(exc) from exc
+
+
+@router.get("/admin/external-matches", dependencies=[Depends(require_farm_system_enabled)])
+def admin_external_matches(
+    round_key: str | None = Query(None, pattern=r"^GLOBAL[0-9]{8}$"),
+    source: Literal["CFA", "BZLM"] | None = None,
+    include_adjustments: bool = False,
+    limit: int = Query(100, ge=1, le=250),
+    offset: int = Query(0, ge=0),
+    account: dict = Depends(require_farm_manager),
+    db: CoreDatabaseSession = Depends(get_core_db),
+):
+    return list_external_results(
+        db.conn, round_key=round_key, source=source, include_adjustments=include_adjustments,
+        limit=limit, offset=offset,
+    )
 
 
 @router.get("/admin/monitor/overview", dependencies=[Depends(require_farm_system_enabled)])

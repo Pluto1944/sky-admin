@@ -17,6 +17,8 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from .farm_external_schema import FARM_EXTERNAL_DDL, FARM_EXTERNAL_ROUND_DDL
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1147,6 +1149,7 @@ _CHILDREN_DDL = (
     + _FARM_STATS_DDL
     + _FARM_FILL_ACCOUNTS_DDL
     + _FARM_SYSTEM_CORE_DDL
+    + ";\n".join((*FARM_EXTERNAL_DDL, FARM_EXTERNAL_ROUND_DDL)) + ";\n"
     + _CURRENT_WAR_CACHE_DDL
     + _WAR_HISTORY_CACHE_DDL
     + _MEMBER_WAR_FACTS_DDL

@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from modules.alliance.access import (
@@ -59,6 +59,7 @@ from modules.alliance.operations import (
 from modules.coc_sync.current_war import current_war_summary
 from modules.coc_sync.official.mapper import normalize_tag, tag_comparison_key
 from modules.player.member_stats import member_summary_map
+from modules.farm_system.external_results import list_external_results_for_clans
 from shared.db.core import CoreDatabaseSession, retry_postgres_deadlock
 from shared.db.sql import execute_sql, row_to_dict, transaction_scope
 from config import CLAN_CATEGORY_LABELS
@@ -834,6 +835,29 @@ def alliance_farm_config(
             item["fill_accounts"] = []
             item["inactive_members"] = []
             item["management_hidden"] = True
+    result["alliance_id"] = alliance_id
+    return result
+
+
+@router.get("/alliances/{alliance_id}/farm-sessions")
+def alliance_farm_sessions(
+    alliance_id: int,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    context: AllianceContext = Depends(alliance_view_context),
+    db: CoreDatabaseSession = Depends(get_core_db),
+):
+    """List external match registrations for the current alliance's farm clans.
+
+    This is an ordinary alliance read endpoint; it does not require a farm-system
+    account or manager role. The shared read context scopes the returned records.
+    """
+    result = list_external_results_for_clans(
+        db.conn,
+        [clan.as_dict() for clan in context.clans],
+        limit=limit,
+        offset=offset,
+    )
     result["alliance_id"] = alliance_id
     return result
 

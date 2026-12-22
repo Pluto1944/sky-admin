@@ -662,6 +662,17 @@ export function getFarmConfig() {
   return scoped ? request(scoped, 'GET', {}, true) : missingAlliance()
 }
 
+/** 获取当前联盟互刷部落参与的外部互刷登记场次。 */
+export function getFarmSessions(options = {}) {
+  const scoped = scopedPath('/farm-sessions')
+  if (!scoped) return missingAlliance()
+  const params = []
+  if (options.limit != null) params.push(`limit=${encodeURIComponent(options.limit)}`)
+  if (options.offset != null) params.push(`offset=${encodeURIComponent(options.offset)}`)
+  const query = params.join('&')
+  return request(`${scoped}${query ? `?${query}` : ''}`, 'GET', {}, true)
+}
+
 /** 获取全部自有部落的当前战争摘要。 */
 export function getCurrentWars() {
   const scoped = scopedPath('/wars/current')
@@ -846,6 +857,7 @@ export default {
   getLeagueStats,
   getWarStats,
   getFarmConfig,
+  getFarmSessions,
   getCurrentWars,
   getCurrentWar,
   getWarHistory,

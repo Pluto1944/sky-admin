@@ -637,6 +637,67 @@ def test_farm_config_hides_management_lists_from_unverified_member_access(db):
     assert clan["management_hidden"] is True
 
 
+def test_farm_sessions_are_visible_to_regular_alliance_members_and_scoped(db):
+    from modules.farm_system.external_results import import_external_results
+
+    apply_sky_migration(db.conn, CLANS, now=NOW)
+    user_id = _user(db, "farm-session-member")
+    alliance_id = _paid_alliance(db, key="farm-session-a", name="场次可见联盟")
+    _membership(db, alliance_id, user_id, "member")
+    _clan(db, alliance_id, "#FARM1", category="farm", verification="verified", order=1)
+    _clan(db, alliance_id, "#FARM2", category="farm", verification="verified", order=2)
+    _clan(db, alliance_id, "#CAMP", category="combat", verification="verified", order=3)
+    db.conn.commit()
+
+    matches = [
+        {
+            "source": "CFA", "source_round": "GLOBAL20261220", "round_key": "GLOBAL20261220",
+            "clans": [{"tag": "#FARM1", "name": "一营记录名"}, {"tag": "#ENEMY", "name": "外部对手"}],
+            "source_type": "Internal", "winner_tag": "#FARM1",
+        },
+        {
+            "source": "CFA", "source_round": "GLOBAL20261219", "round_key": "GLOBAL20261219",
+            "clans": [{"tag": "#FARM1", "name": "一营记录名"}, {"tag": "#FARM2", "name": "二营记录名"}],
+            "source_type": "Alliance", "winner_tag": "#FARM2",
+        },
+        {
+            "source": "BZLM", "source_round": "1883", "round_key": "GLOBAL20261218",
+            "clans": [{"tag": "#FARM1", "name": "一营记录名"}, {"tag": "#ENEMY2", "name": "外部对手二"}],
+            "source_type": "External", "winner_tag": None,
+        },
+        {
+            "source": "CFA", "source_round": "GLOBAL20261217", "round_key": "GLOBAL20261217",
+            "clans": [{"tag": "#CAMP", "name": "战营"}, {"tag": "#ENEMY3", "name": "无关对手"}],
+            "source_type": "Internal", "winner_tag": "#CAMP",
+        },
+    ]
+    import_external_results(db.conn, {"version": 1, "matches": matches})
+
+    # A plain alliance member receives the normal read context; the endpoint does
+    # not require the separate farm-system administrator permission.
+    context = _context(db, "farm-session-member", alliance_id)
+    first_page = alliance_routes.alliance_farm_sessions(
+        alliance_id, limit=2, offset=0, context=context, db=db,
+    )
+
+    assert first_page["total"] == 4
+    assert first_page["has_more"] is True
+    assert [(item["clan_tag"], item["outcome"]) for item in first_page["items"]] == [
+        ("#FARM1", "win"), ("#FARM1", "loss"),
+    ]
+    assert first_page["items"][0]["match_category_label"] == "内部"
+    assert first_page["items"][1]["match_category_label"] == "同盟"
+
+    second_page = alliance_routes.alliance_farm_sessions(
+        alliance_id, limit=2, offset=2, context=context, db=db,
+    )
+    assert second_page["has_more"] is False
+    assert [(item["clan_tag"], item["outcome"]) for item in second_page["items"]] == [
+        ("#FARM2", "win"), ("#FARM1", "failed"),
+    ]
+    assert second_page["items"][1]["match_category_label"] == "外部"
+
+
 def test_alliance_cwl_uses_monthly_config_instead_of_daily_clan_scope(db):
     apply_sky_migration(db.conn, CLANS, now=NOW)
     sky_user = _user(db, "sky-cwl")
