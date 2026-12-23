@@ -48,7 +48,7 @@ import ClanMembers from './components/ClanMembers.vue'
 import ClanStats from './components/ClanStats.vue'
 import ClanFarm from './components/ClanFarm.vue'
 import ClanDetail from './components/ClanDetail.vue'
-import { ALLIANCE_CHANGED_EVENT, activateSharedAlliance, allianceQuery, consumePendingAllianceShareRoute, getCurrentAllianceId } from '@/utils/alliance.js'
+import { ALLIANCE_CHANGED_EVENT, activateSharedAlliance, allianceQuery, clearAllianceContext, consumePendingAllianceShareRoute, getCurrentAllianceId, loadAllianceContext } from '@/utils/alliance.js'
 
 const VALID_SECTIONS = ['overview', 'members', 'stats', 'farm', 'clan-detail']
 
@@ -68,13 +68,34 @@ export default {
     }
   },
   async onLoad(options) {
+    const previousAllianceId = getCurrentAllianceId()
     let activation
+    let activationFailed = false
     try {
       activation = await activateSharedAlliance(options)
     } catch (e) {
-      this.contextError = e.message || '联盟切换失败'
-      uni.showToast({ title: e.message || '联盟切换失败', icon: 'none' })
-      return
+      const message = e.message || '联盟切换失败'
+      uni.showToast({ title: message, icon: 'none' })
+      try {
+        let restored
+        if (previousAllianceId) {
+          restored = await loadAllianceContext(previousAllianceId, true)
+          if (!restored.current || Number(restored.current.id) !== Number(previousAllianceId)) {
+            clearAllianceContext()
+            throw new Error('原联盟已不可访问')
+          }
+        } else {
+          // 没有原选中联盟时，清掉失败链接可能留下的目标 ID，再加载账号默认联盟。
+          clearAllianceContext()
+          restored = await loadAllianceContext(null, true)
+          if (!restored.current) throw new Error('没有可恢复的联盟')
+        }
+        activationFailed = true
+        this.contextError = ''
+      } catch (restoreError) {
+        this.contextError = message
+        return
+      }
     }
     this.activeAllianceId = getCurrentAllianceId()
     this.allianceChangeHandler = this.onAllianceChanged
@@ -83,7 +104,7 @@ export default {
       this.contextError = '登录并同意协议后会自动加入此联盟'
       return
     }
-    this.applyRouteOptions(options || {})
+    this.applyRouteOptions(activationFailed ? {} : (options || {}))
     this.contextReady = true
   },
   onShow() {
