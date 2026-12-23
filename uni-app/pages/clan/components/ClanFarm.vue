@@ -106,6 +106,9 @@ const farmCache = {}
 
 export default {
   name: 'ClanFarm',
+  props: {
+    initialTab: { type: String, default: 'clans' }
+  },
   data() { return { loading: true, error: '', clans: [], updatedAt: '', memberUpdatedAt: '', thLevels: ['19', '18', '17', '16', '15', '14', '13', '12', '11'], tab: 'clans', rushedDegreeThreshold: RUSHED_DEGREE_THRESHOLD, sessions: [], sessionsTotal: 0, sessionsLimit: 50, sessionsOffset: 0, sessionsLoaded: false, sessionsLoading: false, sessionsLoadingMore: false, sessionsError: '', expandedSessionId: '', sessionRounds: [], currentRoundKey: '', selectedRoundKey: '' } },
   computed: {
     displayUpdatedAt() { return this.tab === 'members' ? (this.memberUpdatedAt || this.updatedAt) : this.updatedAt },
@@ -135,12 +138,15 @@ export default {
     }
   },
   created() {
+    this.tab = ['clans', 'members', 'sessions'].includes(this.initialTab) ? this.initialTab : 'clans'
     const cached = farmCache[getCurrentAllianceId() || 0]
     if (cached) { this.applyResponse(cached); this.loading = false } else this.fetchData()
+    if (this.tab === 'sessions') this.fetchSessions(true)
   },
   methods: {
     switchTab(tab) {
       this.tab = tab
+      this.$emit('tab-change', tab)
       if (tab === 'sessions' && !this.sessionsLoaded) this.fetchSessions(true)
     },
     async fetchSessions(reset = false, requestedRoundKey) {

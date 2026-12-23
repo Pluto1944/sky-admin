@@ -18,7 +18,14 @@
       <ClanMembers v-else :key="'members-' + allianceVersion" ref="members" class="clan-section" :initial-clan-tag="memberClanTag" />
     </view>
     <ClanStats v-else-if="activeSection === 'stats'" :key="'stats-' + allianceVersion" class="clan-section" />
-    <ClanFarm v-else-if="activeSection === 'farm'" :key="'farm-' + allianceVersion" class="clan-section" />
+    <ClanFarm
+      v-else-if="activeSection === 'farm'"
+      :key="'farm-' + allianceVersion"
+      ref="farm"
+      class="clan-section"
+      :initial-tab="farmTab"
+      @tab-change="onFarmTabChange"
+    />
     <ClanDetail
       v-else-if="activeSection === 'clan-detail'"
       :key="'detail-' + allianceVersion"
@@ -48,7 +55,7 @@ const VALID_SECTIONS = ['overview', 'members', 'stats', 'farm', 'clan-detail']
 export default {
   components: { TopBar, ClanOverview, ClanMembers, ClanStats, ClanFarm, ClanDetail },
   data() {
-    return { activeSection: 'overview', overviewTab: 'clans', selectedClanTag: '', selectedClanName: '', memberClanTag: '', activeAllianceId: getCurrentAllianceId(), allianceVersion: 0, allianceChangeHandler: null, contextReady: false, contextError: '' }
+    return { activeSection: 'overview', overviewTab: 'clans', farmTab: 'clans', selectedClanTag: '', selectedClanName: '', memberClanTag: '', activeAllianceId: getCurrentAllianceId(), allianceVersion: 0, allianceChangeHandler: null, contextReady: false, contextError: '' }
   },
   computed: {
     topButtons() {
@@ -116,6 +123,9 @@ export default {
       } else if (section === 'overview' && route.overview_tab === 'members') {
         this.overviewTab = 'members'
       }
+      this.farmTab = section === 'farm' && ['members', 'sessions'].includes(route.farm_tab)
+        ? route.farm_tab
+        : 'clans'
       if (section === 'clan-detail') {
         let clanTag = ''
         try { clanTag = route.clan_tag ? decodeURIComponent(route.clan_tag) : '' } catch (e) { clanTag = route.clan_tag || '' }
@@ -134,6 +144,7 @@ export default {
       this.selectedClanName = ''
       this.memberClanTag = ''
       this.overviewTab = 'clans'
+      this.farmTab = 'clans'
       this.activeSection = 'overview'
     },
     switchSection(section) {
@@ -151,12 +162,16 @@ export default {
       this.overviewTab = tab
       this.activeSection = 'overview'
     },
+    onFarmTabChange(tab) {
+      if (['clans', 'members', 'sessions'].includes(tab)) this.farmTab = tab
+    },
     openDetail(clanTag) { this.selectedClanTag = clanTag; this.selectedClanName = ''; this.memberClanTag = ''; this.overviewTab = 'clans'; this.activeSection = 'clan-detail' },
     backToOverview() { this.overviewTab = 'clans'; this.activeSection = 'overview' },
     openMembers(clanTag) { this.memberClanTag = clanTag || ''; this.overviewTab = 'members'; this.activeSection = 'overview' },
     onDetailLoaded(detail) { this.selectedClanName = detail.clan_name || '' },
     shareTitle() {
-      const titles = { overview: this.overviewTab === 'members' ? '部落成员' : '部落概览', members: '部落成员', stats: '战营', farm: '互刷部落' }
+      const farmTitles = { clans: '互刷部落', members: '互刷成员', sessions: '互刷场次' }
+      const titles = { overview: this.overviewTab === 'members' ? '部落成员' : '部落概览', members: '部落成员', stats: '战营', farm: farmTitles[this.farmTab] || '互刷部落' }
       if (this.activeSection === 'clan-detail') return `苍穹联赛助手｜${this.selectedClanName || '部落详情'}`
       return `苍穹联赛助手｜${titles[this.activeSection] || '部落概览'}`
     },
@@ -164,6 +179,7 @@ export default {
       const section = this.activeSection === 'members' ? 'overview' : this.activeSection
       let query = `section=${section}`
       if (section === 'overview' && this.overviewTab === 'members') query += '&overview_tab=members'
+      if (this.activeSection === 'farm' && this.farmTab !== 'clans') query += `&farm_tab=${encodeURIComponent(this.farmTab)}`
       if (this.activeSection === 'clan-detail' && this.selectedClanTag) query += `&clan_tag=${encodeURIComponent(this.selectedClanTag)}`
       const alliance = allianceQuery()
       if (alliance) query += `&${alliance}`
