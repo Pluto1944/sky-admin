@@ -962,8 +962,8 @@ def test_postgres_migrated_api_routes_use_core_dependency(monkeypatch):
         assert login_response.status_code == 200
         assert login_response.json()["user"]["openid"] == "pg-core-api-created-user"
         assert login_response.json()["user"]["role"] == "member"
-        assert profile_response.status_code == 200
-        assert profile_response.json()["user"]["nickname"] == "PG API 测试"
+        assert "nickname" not in login_response.json()["user"]
+        assert profile_response.status_code == 410
         assert farm_login_response.status_code == 200
         assert farm_login_response.json()["account"]["username"] == "pg.farm@example.com"
         assert farm_me_response.status_code == 200
@@ -1027,8 +1027,9 @@ def test_postgres_migrated_api_routes_use_core_dependency(monkeypatch):
         assert bind_response.status_code == 200
         assert bind_response.json()["user"]["account_name"] == "PG 测试账号"
         assert bind_response.json()["user"]["player_tag"] == "#PGTEST"
+        assert "nickname" not in bind_response.json()["user"]
         assert me_response.status_code == 200
-        assert me_response.json()["nickname"] == "PG API 测试"
+        assert "nickname" not in me_response.json()
         assert alliances_response.status_code == 200
         assert alliances_response.json()["alliances"][0]["name"] == "PostgreSQL API 联盟"
         assert alliances_response.json()["browsed_alliances"] == []

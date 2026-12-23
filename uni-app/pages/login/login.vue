@@ -81,13 +81,10 @@ export default {
                 duration: 1500
               })
 
-              // 4. 首次登录先让用户主动选择小程序昵称，再按需绑定游戏账号
+              // 4. 登录后按需绑定游戏账号；不再收集小程序昵称
               setTimeout(() => {
                 const needsBinding = res.user && !res.user.account_name && !res.user.player_tag
-                if (res.user && !res.user.nickname) {
-                  const next = needsBinding ? 'bind' : 'settings'
-                  uni.redirectTo({ url: `/pages/profile/nickname?mode=onboarding&next=${next}` })
-                } else if (needsBinding) {
+                if (needsBinding) {
                   // 未绑定，跳转绑定页
                   uni.redirectTo({ url: '/pages/bind/bind' })
                 } else {

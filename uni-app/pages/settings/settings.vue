@@ -38,9 +38,6 @@
               </view>
               <text v-else class="user-empty">暂未绑定 COC 账号</text>
             </view>
-            <button class="nickname-edit" size="mini" @tap="openNicknameProfile">
-              {{ userInfo && userInfo.nickname ? '修改昵称' : '设置昵称' }}
-            </button>
           </view>
           <view v-if="userInfo && userInfo.openid" class="account-id-row">
             <view class="account-id-copy">
@@ -230,9 +227,6 @@ export default {
       return Boolean(this.allianceFeatures.platform_admin && this.allianceFeatures.platform_admin.allowed)
     },
     displayName() {
-      if (this.userInfo && this.userInfo.nickname) {
-        return this.userInfo.nickname
-      }
       return '微信用户'
     }
   },
@@ -259,9 +253,6 @@ export default {
     },
     openPlatformManagement() {
       uni.navigateTo({ url: '/pages/settings/platform-management' })
-    },
-    openNicknameProfile() {
-      uni.navigateTo({ url: '/pages/profile/nickname?mode=edit&next=settings' })
     },
     refreshLoginState() {
       const token = uni.getStorageSync('token')
@@ -331,10 +322,7 @@ export default {
 
               const needsBinding = res.user && !res.user.account_name && !res.user.player_tag
               setTimeout(() => {
-                if (res.user && !res.user.nickname) {
-                  const next = needsBinding ? 'bind' : 'settings'
-                  uni.navigateTo({ url: `/pages/profile/nickname?mode=onboarding&next=${next}` })
-                } else if (needsBinding) {
+                if (needsBinding) {
                   this.pageState = 'bind'
                 } else {
                   allianceFlow.finally(() => restorePendingAllianceShareRoute())
@@ -597,22 +585,6 @@ export default {
 .user-detail {
   flex: 1;
   min-width: 0;
-}
-
-.nickname-edit {
-  flex-shrink: 0;
-  margin: 0 0 0 20rpx;
-  padding: 0 20rpx;
-  color: #92c6ff;
-  background: rgba(74, 144, 217, 0.08);
-  border: 1rpx solid #385072;
-  border-radius: 22rpx;
-  font-size: 20rpx;
-  line-height: 46rpx;
-}
-
-.nickname-edit::after {
-  border: 0;
 }
 
 .username {

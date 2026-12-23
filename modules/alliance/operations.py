@@ -95,7 +95,11 @@ def _clan_tag(value: str) -> str:
 
 
 def _user(conn, openid: str) -> dict:
-    row = _one(conn, "SELECT * FROM wechat_users WHERE openid=:openid", {"openid": openid})
+    row = _one(
+        conn,
+        "SELECT id, openid, role FROM wechat_users WHERE openid=:openid",
+        {"openid": openid},
+    )
     if row is None:
         raise AllianceOperationError("微信账号不存在，请重新登录", status_code=401)
     return row
@@ -1415,7 +1419,7 @@ def list_join_requests(
     rows = _all(
         conn,
         """SELECT requests.id, requests.status, requests.created_at, requests.updated_at,
-                  users.nickname, users.account_name, users.player_tag
+                  users.account_name, users.player_tag
            FROM alliance_join_requests AS requests
            JOIN wechat_users AS users ON users.id=requests.user_id
            WHERE requests.alliance_id=:alliance_id
@@ -1429,7 +1433,7 @@ def list_join_requests(
             {
                 "id": int(row["id"]), "status": row["status"],
                 "created_at": row["created_at"], "updated_at": row["updated_at"],
-                "display_name": row["nickname"] or row["account_name"] or f"微信用户{row['id']}",
+                "display_name": row["account_name"] or f"成员{row['id']}",
                 "player_tag": row["player_tag"],
             }
             for row in rows
@@ -1614,7 +1618,7 @@ def list_alliance_members(
     rows = _all(
         conn,
         """SELECT members.id, members.role, members.status, members.joined_at,
-                  users.nickname, users.account_name, users.player_tag
+                  users.account_name, users.player_tag
            FROM alliance_members AS members
            JOIN wechat_users AS users ON users.id=members.user_id
            WHERE members.alliance_id=:alliance_id
@@ -1629,7 +1633,7 @@ def list_alliance_members(
             {
                 "id": int(row["id"]), "role": row["role"], "status": row["status"],
                 "joined_at": row["joined_at"],
-                "display_name": row["nickname"] or row["account_name"] or f"微信用户{row['id']}",
+                "display_name": row["account_name"] or f"成员{row['id']}",
                 "player_tag": row["player_tag"],
             }
             for row in rows
@@ -2502,7 +2506,7 @@ def platform_alliance_detail(
     members = _all(
         conn,
         """SELECT members.id, members.role, members.status, members.joined_at,
-                  users.openid, users.nickname, users.account_name, users.player_tag
+                  users.openid, users.account_name, users.player_tag
            FROM alliance_members AS members
            JOIN wechat_users AS users ON users.id=members.user_id
            WHERE members.alliance_id=:alliance_id

@@ -575,6 +575,30 @@ def test_only_alliance_management_can_list_user_members(ops):
         list_alliance_members(db.conn, "member", alliance_id)
 
 
+def test_alliance_member_display_uses_game_name_not_legacy_wechat_nickname(ops):
+    db, ids = ops
+    alliance_id = _alliance(db, ids["owner"], "member-display-name")
+    share = create_share_link(db.conn, "owner", alliance_id, now=NOW)
+    join_from_share(db.conn, "member", share["token"], now=NOW)
+    db.conn.execute(
+        "UPDATE wechat_users SET nickname='旧微信昵称', account_name='COC 游戏昵称' WHERE id=?",
+        (ids["owner"],),
+    )
+    db.conn.execute(
+        "UPDATE wechat_users SET nickname='另一个旧昵称' WHERE id=?",
+        (ids["member"],),
+    )
+    db.conn.commit()
+
+    result = list_alliance_members(db.conn, "owner", alliance_id)
+    names = {member["display_name"] for member in result["members"]}
+
+    assert "COC 游戏昵称" in names
+    assert "旧微信昵称" not in names
+    assert "另一个旧昵称" not in names
+    assert any(name.startswith("成员") for name in names)
+
+
 def test_member_can_leave_and_rejoin_but_leader_must_transfer_first(ops):
     db, ids = ops
     alliance_id = _alliance(db, ids["owner"], "leave-a")

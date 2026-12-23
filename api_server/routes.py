@@ -1587,7 +1587,7 @@ def wechat_login(payload: dict, db: CoreDatabaseSession = Depends(get_core_db)):
     """微信登录。
 
     入参：{ "code": "微信 wx.login() 返回的 code" }
-    出参：{ "token": "xxx", "user": { "openid", "nickname", "role", "account_name", "player_tag" } }
+    出参：{ "token": "xxx", "user": { "openid", "role", "account_name", "player_tag" } }
 
     首次登录自动创建用户记录（role=member, 未绑定）。
     """
@@ -1606,7 +1606,6 @@ def wechat_login(payload: dict, db: CoreDatabaseSession = Depends(get_core_db)):
         "token": token,
         "user": {
             "openid": row["openid"],
-            "nickname": row["nickname"],
             "role": row["role"],
             "account_name": row["account_name"],
             "player_tag": row["player_tag"],
@@ -1620,7 +1619,8 @@ def _get_or_create_wechat_user(db: CoreDatabaseSession, openid: str, now: str) -
     with transaction_scope(db.conn):
         row = _fetchone_dict(
             db.conn,
-            "SELECT * FROM wechat_users WHERE openid = :openid",
+            """SELECT openid, role, account_name, player_tag
+               FROM wechat_users WHERE openid = :openid""",
             {"openid": openid},
         )
         if row is None:
@@ -1634,7 +1634,8 @@ def _get_or_create_wechat_user(db: CoreDatabaseSession, openid: str, now: str) -
             # A concurrent login may have created the same openid first.
             row = _fetchone_dict(
                 db.conn,
-                "SELECT * FROM wechat_users WHERE openid = :openid",
+                """SELECT openid, role, account_name, player_tag
+                   FROM wechat_users WHERE openid = :openid""",
                 {"openid": openid},
             )
     return row
@@ -1649,15 +1650,14 @@ def wechat_me(user: dict = Depends(require_user), db: CoreDatabaseSession = Depe
     openid = user["openid"]
     row = _fetchone_dict(
         db.conn,
-        "SELECT * FROM wechat_users WHERE openid = :openid",
+        """SELECT openid, role, account_name, player_tag, created_at
+           FROM wechat_users WHERE openid = :openid""",
         {"openid": openid},
     )
     if not row:
         raise HTTPException(status_code=404, detail="用户不存在")
     return {
         "openid": row["openid"],
-        "nickname": row["nickname"],
-        "avatar_url": row["avatar_url"],
         "role": row["role"],
         "account_name": row["account_name"],
         "player_tag": row["player_tag"],
@@ -1666,59 +1666,9 @@ def wechat_me(user: dict = Depends(require_user), db: CoreDatabaseSession = Depe
 
 
 @router.patch("/wechat/profile")
-@retry_postgres_deadlock
-def update_wechat_profile(
-    payload: dict,
-    user: dict = Depends(require_user),
-    db: CoreDatabaseSession = Depends(get_core_db),
-):
-    """更新当前用户主动填写的小程序昵称。
-
-    昵称仅用于页面展示，不参与登录、联盟权限或平台管理员识别。
-    """
-    raw_nickname = payload.get("nickname")
-    if not isinstance(raw_nickname, str):
-        raise HTTPException(status_code=400, detail="缺少昵称")
-    nickname = raw_nickname.strip()
-    if not nickname:
-        raise HTTPException(status_code=400, detail="昵称不能为空")
-    if len(nickname) > 20:
-        raise HTTPException(status_code=400, detail="昵称不能超过 20 个字符")
-    if any(ord(char) < 32 for char in nickname):
-        raise HTTPException(status_code=400, detail="昵称包含不支持的字符")
-
-    row = _fetchone_dict(
-        db.conn,
-        "SELECT * FROM wechat_users WHERE openid = :openid",
-        {"openid": user["openid"]},
-    )
-    if row is None:
-        raise HTTPException(status_code=404, detail="用户不存在，请先登录")
-
-    from shared.db.connection import now_iso
-    with transaction_scope(db.conn):
-        execute_sql(
-            db.conn,
-            "UPDATE wechat_users SET nickname = :nickname, updated_at = :updated_at "
-            "WHERE openid = :openid",
-            {"nickname": nickname, "updated_at": now_iso(), "openid": user["openid"]},
-        )
-    row = _fetchone_dict(
-        db.conn,
-        "SELECT * FROM wechat_users WHERE openid = :openid",
-        {"openid": user["openid"]},
-    )
-    return {
-        "success": True,
-        "user": {
-            "openid": row["openid"],
-            "nickname": row["nickname"],
-            "avatar_url": row["avatar_url"],
-            "role": row["role"],
-            "account_name": row["account_name"],
-            "player_tag": row["player_tag"],
-        },
-    }
+def update_wechat_profile():
+    """保留旧客户端路径兼容；小程序昵称采集功能已停用。"""
+    raise HTTPException(status_code=410, detail="小程序昵称设置功能已停用")
 
 
 @router.post("/wechat/bind")
@@ -1744,7 +1694,8 @@ def wechat_bind(
     # 查用户是否存在
     row = _fetchone_dict(
         db.conn,
-        "SELECT * FROM wechat_users WHERE openid = :openid",
+        """SELECT openid, role, account_name, player_tag
+           FROM wechat_users WHERE openid = :openid""",
         {"openid": openid},
     )
     if not row:
@@ -1774,14 +1725,14 @@ def wechat_bind(
     # 返回更新后的用户信息
     row = _fetchone_dict(
         db.conn,
-        "SELECT * FROM wechat_users WHERE openid = :openid",
+        """SELECT openid, role, account_name, player_tag
+           FROM wechat_users WHERE openid = :openid""",
         {"openid": openid},
     )
     return {
         "success": True,
         "user": {
             "openid": row["openid"],
-            "nickname": row["nickname"],
             "role": row["role"],
             "account_name": row["account_name"],
             "player_tag": row["player_tag"],

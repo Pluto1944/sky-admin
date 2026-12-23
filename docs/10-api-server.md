@@ -316,7 +316,6 @@ POST /api/wechat/login
   "token": "eyJhbGciOiJI...",
   "user": {
     "openid": "oXXXX-xxx",
-    "nickname": "微信用户",
     "role": "member",
     "account_name": "游戏昵称",
     "player_tag": "#ABC123"
@@ -330,7 +329,6 @@ POST /api/wechat/login
   "token": "eyJhbGciOiJI...",
   "user": {
     "openid": "oXXXX-xxx",
-    "nickname": null,
     "role": "member",
     "account_name": null,
     "player_tag": null
@@ -362,8 +360,6 @@ GET /api/wechat/me
 ```json
 {
   "openid": "oXXXX-xxx",
-  "nickname": "微信用户",
-  "avatar_url": null,
   "role": "member",
   "account_name": "游戏昵称",
   "player_tag": "#ABC123",
@@ -375,24 +371,14 @@ GET /api/wechat/me
 - `401` — Token 无效或已过期
 - `404` — 用户不存在
 
-### 4.1 更新当前用户昵称
+### 4.1 已停用的小程序昵称接口
 
 ```
 PATCH /api/wechat/profile
 ```
 
-**需要认证**：`Authorization: Bearer <token>`
-
-请求体仅接受用户主动选择或填写的小程序昵称：
-
-```json
-{
-  "nickname": "Pluto"
-}
-```
-
-服务端去除首尾空白并限制为 1～20 个字符。昵称只用于页面展示，不参与微信登录、联盟角色或
-平台管理员判断；客户端通过 `input type="nickname"` 提供微信昵称快捷填写，也允许用户自行输入。
+旧路径为兼容旧版小程序而保留，现返回 `410 Gone`，不会写入用户昵称。当前小程序不收集微信昵称，
+成员和申请列表使用已绑定的 COC 游戏昵称，未绑定时使用系统生成的成员名称。
 
 ### 4.2 互刷系统独立认证（F1）
 
@@ -748,7 +734,6 @@ POST /api/wechat/bind
   "success": true,
   "user": {
     "openid": "oXXXX-xxx",
-    "nickname": "微信用户",
     "role": "member",
     "account_name": "游戏昵称",
     "player_tag": "#ABC123"
@@ -796,8 +781,8 @@ def me(user: dict = Depends(require_user)):
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `openid` | TEXT PK | 微信用户唯一标识 |
-| `nickname` | TEXT | 用户主动选择或填写的小程序昵称 |
-| `avatar_url` | TEXT | 头像 URL |
+| `nickname` | TEXT | 旧小程序昵称字段；保留历史值兼容，当前接口不返回、不更新、不用于成员展示 |
+| `avatar_url` | TEXT | 旧头像字段；保留历史值兼容，当前接口不返回、不更新 |
 | `role` | TEXT | 角色：admin / moderator / member |
 | `account_name` | TEXT | 绑定的游戏昵称 |
 | `player_tag` | TEXT | 绑定的玩家标签 |

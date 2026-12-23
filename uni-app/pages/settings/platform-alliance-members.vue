@@ -117,7 +117,7 @@ export default {
         }
       })
     },
-    displayName(member) { return member.nickname || member.account_name || `微信用户${member.id}` },
+    displayName(member) { return member.account_name || `成员${member.id}` },
     roleIndex(value) { const index = this.roleOptions.findIndex(item => item.key === value); return index < 0 ? 0 : index },
     roleLabel(value) { return ({ leader: '首领', admin: '管理员', member: '成员' }[value] || value) },
     statusLabel(value) { return ({ active: '有效', removed: '已移除', blocked: '已封禁', left: '已离开', invited: '待加入' }[value] || value) }

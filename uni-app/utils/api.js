@@ -318,15 +318,10 @@ export function wechatLogin(code) {
 
 /**
  * 获取当前用户信息
- * @returns {Promise} { openid, nickname, role, account_name, player_tag, ... }
+ * @returns {Promise} { openid, role, account_name, player_tag, ... }
  */
 export function getMyInfo() {
   return request('/api/wechat/me', 'GET', {}, true)
-}
-
-/** 保存用户主动选择或填写的小程序昵称。 */
-export function updateWechatProfile(nickname) {
-  return request('/api/wechat/profile', 'PATCH', { nickname }, true)
 }
 
 /** 获取当前用户可以访问的联盟。 */

@@ -58,9 +58,6 @@ export default {
   },
   computed: {
     displayName() {
-      if (this.userInfo && this.userInfo.nickname) {
-        return this.userInfo.nickname
-      }
       return '微信用户'
     },
     roleText() {

@@ -144,51 +144,53 @@ def test_sky_join_grants_admin_once_but_never_repromotes_or_restores(db):
 
 def test_wechat_login_does_not_auto_join_sky_alliance(db, monkeypatch):
     apply_sky_migration(db.conn, CLANS, now=NOW)
+    user_id = _user(db, "login-user")
+    db.conn.execute(
+        "UPDATE wechat_users SET nickname='旧微信昵称', avatar_url='legacy-avatar' WHERE id=?",
+        (user_id,),
+    )
+    db.conn.commit()
     monkeypatch.setattr(legacy_routes, "_wechat_code2openid", lambda _code: "login-user")
 
     response = legacy_routes.wechat_login({"code": "test-code"}, db)
-    user_id = db.conn.execute(
-        "SELECT id FROM wechat_users WHERE openid='login-user'"
-    ).fetchone()[0]
     membership = db.conn.execute(
         "SELECT role FROM alliance_members WHERE user_id = ?", (user_id,)
     ).fetchone()
     assert response["token"]
+    assert "nickname" not in response["user"]
+    assert "avatar_url" not in response["user"]
     assert membership is None
     legacy_routes.wechat_login({"code": "test-code"}, db)
     assert db.conn.execute(
         "SELECT role FROM alliance_members WHERE user_id = ?", (user_id,)
     ).fetchone() is None
 
+    profile = legacy_routes.wechat_me({"openid": "login-user"}, db)
+    assert "nickname" not in profile
+    assert "avatar_url" not in profile
 
-def test_user_can_update_own_wechat_nickname(db):
-    user_id = _user(db, "profile-user")
-
-    response = legacy_routes.update_wechat_profile(
-        {"nickname": "  Pluto  "}, user={"openid": "profile-user"}, db=db,
+    bound = legacy_routes.wechat_bind(
+        {"account_name": "COC 游戏昵称"}, user={"openid": "login-user"}, db=db,
     )
+    assert "nickname" not in bound["user"]
+    assert "avatar_url" not in bound["user"]
 
-    assert response["success"] is True
-    assert response["user"]["nickname"] == "Pluto"
+
+def test_legacy_wechat_nickname_endpoint_is_gone(db):
+    user_id = _user(db, "profile-user")
+    db.conn.execute(
+        "UPDATE wechat_users SET nickname='旧微信昵称' WHERE id=?", (user_id,),
+    )
+    db.conn.commit()
+
+    with pytest.raises(HTTPException) as error:
+        legacy_routes.update_wechat_profile()
+
+    assert error.value.status_code == 410
+    assert "已停用" in error.value.detail
     assert db.conn.execute(
         "SELECT nickname FROM wechat_users WHERE id=?", (user_id,),
-    ).fetchone()[0] == "Pluto"
-
-
-def test_wechat_nickname_validation_rejects_empty_and_too_long(db):
-    _user(db, "profile-user")
-
-    with pytest.raises(HTTPException) as empty:
-        legacy_routes.update_wechat_profile(
-            {"nickname": "   "}, user={"openid": "profile-user"}, db=db,
-        )
-    assert empty.value.status_code == 400
-
-    with pytest.raises(HTTPException) as too_long:
-        legacy_routes.update_wechat_profile(
-            {"nickname": "长" * 21}, user={"openid": "profile-user"}, db=db,
-        )
-    assert too_long.value.status_code == 400
+    ).fetchone()[0] == "旧微信昵称"
 
 
 def test_context_uses_per_alliance_roles_and_caps_unverified_admin(db):
